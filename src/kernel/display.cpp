@@ -212,6 +212,21 @@ static bool poll_physical_gamepad(
     uint8_t& out_l2, uint8_t& out_r2)
 {
     static bool s_backend_logged = false;
+    static int s_active_xinput_port = -1; // -1 = inconnu/aucun
+    static bool s_active_winmm = false;
+    static auto s_last_scan = std::chrono::steady_clock::time_point{};
+
+    bool do_full_scan = false;
+    if (s_active_xinput_port < 0 && !s_active_winmm) {
+        auto now = std::chrono::steady_clock::now();
+        if (s_last_scan.time_since_epoch().count() == 0 ||
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - s_last_scan).count() >= 2000) {
+            do_full_scan = true;
+            s_last_scan = now;
+        } else {
+            return false;
+        }
+    }
 
     using PFN_XInputGetState = uint32_t (WINAPI*)(uint32_t, RawXInputState*);
     static PFN_XInputGetState pXInputGetState = []() -> PFN_XInputGetState {
@@ -227,10 +242,13 @@ static bool poll_physical_gamepad(
     }();
 
     // 1. Priorite XInput (Xbox / DS4Windows / Steam)
-    if (pXInputGetState) {
-        for (uint32_t pad_idx = 0; pad_idx < 4; ++pad_idx) {
+    if (pXInputGetState && (do_full_scan || s_active_xinput_port >= 0)) {
+        uint32_t start_idx = (s_active_xinput_port >= 0) ? static_cast<uint32_t>(s_active_xinput_port) : 0u;
+        uint32_t end_idx   = (s_active_xinput_port >= 0) ? (start_idx + 1u) : 4u;
+        for (uint32_t pad_idx = start_idx; pad_idx < end_idx; ++pad_idx) {
             RawXInputState state{};
             if (pXInputGetState(pad_idx, &state) == 0) {
+                s_active_xinput_port = static_cast<int>(pad_idx);
                 if (!s_backend_logged) {
                     std::cout << "[Pad] Manette XInput active (port " << pad_idx << ").\n";
                     s_backend_logged = true;
@@ -265,6 +283,7 @@ static bool poll_physical_gamepad(
                 return true;
             }
         }
+        s_active_xinput_port = -1;
     }
 
     // 2. Fallback WinMM (DualShock 4 / DualSense native USB ou Bluetooth)
@@ -277,7 +296,7 @@ static bool poll_physical_gamepad(
         return nullptr;
     }();
 
-    if (pJoyGetPosEx) {
+    if (pJoyGetPosEx && (do_full_scan || s_active_winmm)) {
         RawJoyInfoEx joy{};
         joy.dwSize = sizeof(RawJoyInfoEx);
         joy.dwFlags = 0x000000FF;
@@ -288,6 +307,7 @@ static bool poll_physical_gamepad(
         joy.dwRpos = 32768;
 
         if (pJoyGetPosEx(0, &joy) == 0) {
+            s_active_winmm = true;
             if (!s_backend_logged) {
                 std::cout << "[Pad] Manette WinMM/HID active (port 0).\n";
                 s_backend_logged = true;
@@ -328,6 +348,7 @@ static bool poll_physical_gamepad(
             out_r2 = static_cast<uint8_t>(joy.dwVpos >> 8);
             return true;
         }
+        s_active_winmm = false;
     }
 
     return false;

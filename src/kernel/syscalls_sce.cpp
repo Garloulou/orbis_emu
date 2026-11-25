@@ -1,5 +1,6 @@
 #include "kernel/syscalls.h"
 #include "kernel/display.h"
+#include "kernel/d3d11_backend.h"
 #include "kernel/gnm.h"
 #include "kernel/videodec.h"
 #include "loader/elf.h"
@@ -13,6 +14,8 @@
 #include <thread>
 #include <algorithm>
 #include <cmath>
+
+extern std::atomic<uint64_t> g_veh_fs_restore_count;
 #include <unordered_map>
 #include <memory>
 
@@ -192,13 +195,36 @@ static int32_t SYSV_ABI hle_sceGnmSubmitAndFlipCommandBuffers(uint32_t count, vo
                                                               uint32_t flipMode, int64_t flipArg) {
     (void)videoOutHandle; (void)flipMode;
     static std::atomic<uint64_t> s_flips{0};
+    extern std::thread::id g_render_thread_id;
+    extern std::atomic<uint64_t> g_render_sleep_us;
     uint64_t n = ++s_flips;
-    if (n <= 3 || (n % 60 == 0)) {
-        std::cout << "[HLE - sceGnmSubmitAndFlipCommandBuffers] Flip #" << n << " (buf=" << displayBufferIndex << ")\n";
-    }
+    g_render_thread_id = std::this_thread::get_id();
+    static std::atomic<uint64_t> s_sum_gnm_us{0};
+    static std::atomic<uint64_t> s_sum_disp_us{0};
+    auto t0 = std::chrono::steady_clock::now();
     GnmProcessor::instance().submit_command_buffers(count, dcbGpuAddrs, dcbSizesInBytes, ccbGpuAddrs, ccbSizesInBytes);
+    auto t1 = std::chrono::steady_clock::now();
     g_last_flip_arg = static_cast<uint64_t>(flipArg);
     DisplayManager::instance().submit_flip(static_cast<int>(displayBufferIndex));
+    auto t2 = std::chrono::steady_clock::now();
+    s_sum_gnm_us.fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count(), std::memory_order_relaxed);
+    s_sum_disp_us.fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1).count(), std::memory_order_relaxed);
+    if (n <= 3 || (n % 60 == 0)) {
+        extern std::atomic<uint64_t> g_prof_sleep_us;
+        extern std::atomic<uint64_t> g_render_sync_us;
+        static auto s_prev_flip = t0;
+        auto dt_total = std::chrono::duration_cast<std::chrono::milliseconds>(t2 - s_prev_flip).count();
+        auto sum_gnm  = s_sum_gnm_us.exchange(0, std::memory_order_relaxed) / 1000;
+        auto sum_disp = s_sum_disp_us.exchange(0, std::memory_order_relaxed) / 1000;
+        auto sum_slp  = g_prof_sleep_us.exchange(0, std::memory_order_relaxed) / 1000;
+        auto sum_rslp = g_render_sleep_us.exchange(0, std::memory_order_relaxed) / 1000;
+        auto sum_rsync = g_render_sync_us.exchange(0, std::memory_order_relaxed) / 1000;
+        s_prev_flip = t2;
+        std::cout << "[HLE - sceGnmSubmitAndFlipCommandBuffers] Flip #" << n << " (buf=" << displayBufferIndex
+                  << ", sum_gnm=" << sum_gnm << "ms, sum_disp=" << sum_disp
+                  << "ms, r_sync=" << sum_rsync << "ms, r_sleep=" << sum_rslp
+                  << "ms, all_sleep=" << sum_slp << "ms, total_60f=" << dt_total << "ms)\n";
+    }
     notify_gnm_eop_events();
     notify_flip_events(flipArg);
     restore_current_tcb_fs();
@@ -506,6 +532,43 @@ static int SYSV_ABI hle_scePadReadState(int32_t handle, ScePadData* pData) {
     }
     ScePadData host_pad{};
     DisplayManager::instance().get_pad_data(&host_pad);
+
+    uint64_t call_idx = D3D11Backend::instance().frame_count();
+    if (const char* auto_env = std::getenv("ORBIS_AUTO_PAD")) {
+        // Format: "start-end:btn,start-end:btn" (ex: "180-190:right,210-220:cross")
+        std::string spec(auto_env);
+        size_t pos = 0;
+        while (pos < spec.size()) {
+            size_t comma = spec.find(',', pos);
+            std::string item = (comma == std::string::npos) ? spec.substr(pos) : spec.substr(pos, comma - pos);
+            size_t dash = item.find('-');
+            size_t colon = item.find(':');
+            if (dash != std::string::npos && colon != std::string::npos && dash < colon) {
+                uint64_t t0 = std::strtoull(item.substr(0, dash).c_str(), nullptr, 10);
+                uint64_t t1 = std::strtoull(item.substr(dash + 1, colon - dash - 1).c_str(), nullptr, 10);
+                std::string btn = item.substr(colon + 1);
+                if (call_idx >= t0 && call_idx <= t1) {
+                    uint32_t mask = 0;
+                    if (btn == "cross") mask = 0x00004000U;
+                    else if (btn == "circle") mask = 0x00002000U;
+                    else if (btn == "square") mask = 0x00008000U;
+                    else if (btn == "triangle") mask = 0x00001000U;
+                    else if (btn == "left") mask = 0x00000080U;
+                    else if (btn == "right") mask = 0x00000020U;
+                    else if (btn == "up") mask = 0x00000010U;
+                    else if (btn == "down") mask = 0x00000040U;
+                    else if (btn == "options") mask = 0x00000008U;
+                    uint32_t cur = 0;
+                    std::memcpy(&cur, &host_pad, sizeof(uint32_t));
+                    cur |= mask;
+                    std::memcpy(&host_pad, &cur, sizeof(uint32_t));
+                }
+            }
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+    }
+
     write_safe_ps4_pad_data(pData, host_pad);
     return 0;
 }

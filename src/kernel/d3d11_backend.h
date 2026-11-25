@@ -40,13 +40,14 @@ public:
                         bool z_write_en,
                         uint32_t z_func,
                         const uint32_t* tsharp_uv = nullptr,
-                        bool color_write_en = true,
+                        uint32_t color_write_mask = 0xFU,
                         const int* scissor_rect = nullptr,
                         uint32_t blend0_reg = 0,
                         uint32_t cull_mode = 0);
 
     // Dessine le compteur FPS en overlay GPU puis présente l'image à l'écran
     void present(uint32_t fps_x10);
+    uint64_t frame_count() const { return m_frame_count.load(std::memory_order_relaxed); }
 
     // Invalide les textures en cache dans une plage mémoire (ex: frames vidéo)
     void invalidate_texture_range(uint64_t addr, size_t size);
@@ -63,6 +64,7 @@ private:
     std::mutex        m_mtx;
     std::atomic<bool> m_initialized{false};
     std::atomic<bool> m_has_gpu_draws{false};
+    std::atomic<uint64_t> m_frame_count{0};
     int               m_width = 1280;
     int               m_height = 720;
 

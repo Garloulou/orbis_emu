@@ -1321,7 +1321,25 @@ static int SYSV_ABI hle_scePthreadCondInit(void* cond, const void* attr, const c
     return hle_pthread_cond_init(cond, attr) == 0 ? 0 : -0x7FFDFFEA;
 }
 
+std::atomic<uint64_t> g_render_sync_us{0};
+extern std::thread::id g_render_thread_id;
+
+struct RenderSyncScope {
+    std::chrono::steady_clock::time_point t0;
+    bool active;
+    RenderSyncScope() : active(std::this_thread::get_id() == g_render_thread_id) {
+        if (active) t0 = std::chrono::steady_clock::now();
+    }
+    ~RenderSyncScope() {
+        if (active) {
+            auto us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+            g_render_sync_us.fetch_add(us, std::memory_order_relaxed);
+        }
+    }
+};
+
 static int SYSV_ABI hle_pthread_cond_wait(void* cond, void* mutex) {
+    RenderSyncScope rss;
     if (!cond || !mutex) return 22;
     auto c = get_cond_obj(cond);
     auto m = get_mutex_obj(mutex);
@@ -1356,6 +1374,7 @@ static int SYSV_ABI hle_scePthreadCondWait(void* cond, void* mutex) {
 }
 
 static int SYSV_ABI hle_pthread_cond_timedwait(void* cond, void* mutex, const void* abstime) {
+    RenderSyncScope rss;
     if (!cond || !mutex) return 22;
     if (!abstime) return hle_pthread_cond_wait(cond, mutex);
     auto c = get_cond_obj(cond);
@@ -1633,6 +1652,7 @@ static int SYSV_ABI hle_sceKernelCreateSema(uintptr_t* outSema, const char* name
 }
 
 static int SYSV_ABI hle_sceKernelWaitSema(uintptr_t sem, int needCount, uint32_t* pTimeout) {
+    RenderSyncScope rss;
     std::shared_ptr<HostSemaObj> s;
     {
         std::lock_guard<std::mutex> lock(g_sync_map_mutex);
@@ -1777,6 +1797,7 @@ static int SYSV_ABI hle_sceKernelClearEventFlag(uintptr_t ef, uint64_t bitPatter
 }
 
 static int SYSV_ABI hle_sceKernelWaitEventFlag(uintptr_t ef, uint64_t bitPattern, uint32_t waitMode, uint64_t* resultPat, uint32_t* pTimeout) {
+    RenderSyncScope rss;
     std::shared_ptr<HostEventFlagObj> obj;
     {
         std::lock_guard<std::mutex> lock(g_sync_map_mutex);
@@ -1896,6 +1917,7 @@ static int SYSV_ABI hle_sceKernelDeleteEqueue(int eq) {
 }
 
 static int SYSV_ABI hle_sceKernelWaitEqueue(int eq, SceKernelEvent* ev, int num, int* out, const uint32_t* timeoutUs) {
+    RenderSyncScope rss;
     std::shared_ptr<HostEqueueObj> obj;
     {
         std::lock_guard<std::mutex> lock(g_sync_map_mutex);
@@ -1911,6 +1933,7 @@ static int SYSV_ABI hle_sceKernelWaitEqueue(int eq, SceKernelEvent* ev, int num,
         ? (std::chrono::steady_clock::now() + std::chrono::microseconds(*timeoutUs))
         : (std::chrono::steady_clock::now() + std::chrono::milliseconds(16));
 
+    auto t_eq0 = std::chrono::steady_clock::now();
     std::unique_lock<std::mutex> lk(obj->mtx);
     while (obj->events.empty()) {
         if (has_pending_exception()) {
@@ -1935,6 +1958,12 @@ static int SYSV_ABI hle_sceKernelWaitEqueue(int eq, SceKernelEvent* ev, int num,
     }
 
     if (obj->events.empty()) {
+        auto dt_eq = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_eq0).count();
+        static std::atomic<int> s_eq_to_logs{0};
+        if (dt_eq >= 5 && s_eq_to_logs.fetch_add(1) < 15) {
+            std::cout << "[EQUEUE_TIMEOUT] eq=0x" << std::hex << eq << std::dec
+                      << " dt=" << dt_eq << "ms has_timeout=" << (timeoutUs ? 1 : 0) << "\n";
+        }
         if (timeoutUs) {
             if (out) *out = 0;
             restore_current_tcb_fs();
@@ -2757,11 +2786,24 @@ static int SYSV_ABI hle_pthread_cleanup_pop(int execute) { (void)execute; return
 // Time, Timers, TSC & Sleep
 // =========================================================================
 
+std::atomic<uint64_t> g_prof_sleep_us{0};
+std::atomic<uint64_t> g_render_sleep_us{0};
+std::thread::id g_render_thread_id{};
+
 static void interruptible_sleep_ns(std::chrono::nanoseconds dur) {
     if (dur.count() <= 0) return;
+    auto t0 = std::chrono::steady_clock::now();
+    bool is_render = (std::this_thread::get_id() == g_render_thread_id);
+    static std::atomic<int> s_rlog{0};
+    if (is_render && s_rlog.fetch_add(1) < 10) {
+        std::cout << "[RENDER_SLEEP] ns=" << dur.count() << "\n";
+    }
     auto self = t_this_thread;
     if (!self) {
         std::this_thread::sleep_for(dur);
+        auto dt = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+        g_prof_sleep_us.fetch_add(dt, std::memory_order_relaxed);
+        if (is_render) g_render_sleep_us.fetch_add(dt, std::memory_order_relaxed);
         return;
     }
     auto deadline = std::chrono::steady_clock::now() + dur;
@@ -2788,6 +2830,9 @@ static void interruptible_sleep_ns(std::chrono::nanoseconds dur) {
         }
         if (std::chrono::steady_clock::now() >= deadline) break;
     }
+    auto dt = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+    g_prof_sleep_us.fetch_add(dt, std::memory_order_relaxed);
+    if (is_render) g_render_sleep_us.fetch_add(dt, std::memory_order_relaxed);
 }
 
 static int SYSV_ABI hle_sceKernelUsleep(unsigned int usec) {

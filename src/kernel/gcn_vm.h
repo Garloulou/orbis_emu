@@ -30,6 +30,8 @@ public:
                                       uint32_t vertex_id,
                                       uint32_t instance_id);
 
+    static void trace_compute_shader(const GpuState& state, uint64_t cs_pc);
+
     // Exécute un Pixel Shader avec paramètres interpolés (barycentriques perspectifs)
     static PsOutput run_pixel_shader(const GpuState& state,
                                      uint64_t ps_pc,
