@@ -1,0 +1,1569 @@
+#include "kernel/gnm.h"
+#include "kernel/gcn_vm.h"
+#include "kernel/d3d11_backend.h"
+#include "kernel/videodec.h"
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <iostream>
+#include <unordered_map>
+#include <vector>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
+namespace Kernel {
+
+// =========================================================================
+// Helpers de sécurité mémoire & encodage PM4
+// =========================================================================
+
+static constexpr uint64_t kMinGpuAddr = 0x400000ULL;
+static constexpr uint64_t kMaxGpuAddr = 0x7FFFFFFFFFFFULL;
+
+static bool is_valid_gpu_ptr(uint64_t addr, size_t size = 4) {
+    if (size == 0 || addr < kMinGpuAddr || addr > kMaxGpuAddr) return false;
+    if (size > (kMaxGpuAddr - addr + 1ULL)) return false;
+#ifdef _WIN32
+    // Fast-path: cache multi-entrées des régions mémoire valides (évite VirtualQuery répété)
+    struct RegionCache { uintptr_t b, e; };
+    static thread_local RegionCache s_cache[16]{};
+    static thread_local int s_next = 0;
+
+    const uintptr_t end_addr = static_cast<uintptr_t>(addr) + size;
+    for (int i = 0; i < 16; ++i) {
+        if (addr >= s_cache[i].b && end_addr <= s_cache[i].e) {
+            return true;
+        }
+    }
+
+    uintptr_t cur = static_cast<uintptr_t>(addr);
+    while (cur < end_addr) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi)) == 0) {
+            return false;
+        }
+        if (mbi.State != MEM_COMMIT) return false;
+        if ((mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
+        const DWORD p = mbi.Protect & 0xFFU;
+        const bool readable = (p == PAGE_READWRITE || p == PAGE_READONLY ||
+                               p == PAGE_EXECUTE_READ || p == PAGE_EXECUTE_READWRITE ||
+                               p == PAGE_WRITECOPY || p == PAGE_EXECUTE_WRITECOPY);
+        if (!readable) return false;
+
+        const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        const uintptr_t region_end = base + mbi.RegionSize;
+        if (region_end <= cur) return false;
+
+        s_cache[s_next] = {base, region_end};
+        s_next = (s_next + 1) & 15;
+        cur = region_end;
+    }
+#endif
+    return true;
+}
+
+static bool is_writable_gpu_ptr(uint64_t addr, size_t size = 4) {
+    if (size == 0 || addr < kMinGpuAddr || addr > kMaxGpuAddr) return false;
+    if (size > (kMaxGpuAddr - addr + 1ULL)) return false;
+#ifdef _WIN32
+    static thread_local uintptr_t s_last_wbase = 0;
+    static thread_local uintptr_t s_last_wend  = 0;
+
+    const uintptr_t end_addr = static_cast<uintptr_t>(addr) + size;
+    if (addr >= s_last_wbase && end_addr <= s_last_wend) {
+        return true;
+    }
+
+    uintptr_t cur = static_cast<uintptr_t>(addr);
+    while (cur < end_addr) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi)) == 0) {
+            return false;
+        }
+        if (mbi.State != MEM_COMMIT) return false;
+        if ((mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
+        const DWORD p = mbi.Protect & 0xFFU;
+        const bool writable = (p == PAGE_READWRITE || p == PAGE_EXECUTE_READWRITE ||
+                               p == PAGE_WRITECOPY || p == PAGE_EXECUTE_WRITECOPY);
+        if (!writable) return false;
+
+        const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        const uintptr_t region_end = base + mbi.RegionSize;
+        if (region_end <= cur) return false;
+
+        s_last_wbase = base;
+        s_last_wend  = region_end;
+        cur = region_end;
+    }
+#endif
+    return true;
+}
+
+static inline uint32_t pm4_type3_header(uint8_t opcode, uint32_t payload_dwords) {
+    // Bit 31:30 = 3 (Type 3), Bit 29:16 = count - 1 (max 0x3FFF), Bit 15:8 = opcode
+    uint32_t cnt = (payload_dwords > 0) ? (payload_dwords - 1) : 0;
+    return (3U << 30) | ((cnt & 0x3FFFU) << 16) | (static_cast<uint32_t>(opcode) << 8);
+}
+
+static inline uint32_t pm4_type2_nop() {
+    return 0x80000000U;
+}
+
+static void fill_pm4_nops(uint32_t* cmdBuffer, uint32_t numDwords) {
+    if (!cmdBuffer || numDwords == 0) return;
+    // Un paquet Type-3 IT_NOP encode au maximum 16384 dwords de payload (16385 dwords au total)
+    constexpr uint32_t kMaxNopPacketDwords = 16385U;
+    uint32_t offset = 0;
+    while (offset < numDwords) {
+        uint32_t rem = numDwords - offset;
+        if (rem == 1) {
+            cmdBuffer[offset] = pm4_type2_nop();
+            break;
+        }
+        uint32_t chunk = std::min(rem, kMaxNopPacketDwords);
+        cmdBuffer[offset] = pm4_type3_header(IT_NOP, chunk - 1U);
+        std::memset(cmdBuffer + offset + 1, 0, static_cast<size_t>(chunk - 1U) * sizeof(uint32_t));
+        offset += chunk;
+    }
+}
+
+static void pad_remaining_nops(uint32_t* cmdBuffer, uint32_t usedDwords, uint32_t totalDwords) {
+    if (usedDwords >= totalDwords) return;
+    fill_pm4_nops(cmdBuffer + usedDwords, totalDwords - usedDwords);
+}
+
+// =========================================================================
+// Encodeurs PM4 HLE (libSceGnmDriver)
+// =========================================================================
+
+int32_t GNM_SYSV_ABI hle_sceGnmDrawInitDefaultHardwareState(uint32_t* cmdBuffer, uint32_t numDwords) {
+    if (!cmdBuffer || numDwords == 0) return -1;
+    fill_pm4_nops(cmdBuffer, numDwords);
+    return 0;
+}
+
+int32_t GNM_SYSV_ABI hle_sceGnmDispatchInitDefaultHardwareState(uint32_t* cmdBuffer, uint32_t numDwords) {
+    if (!cmdBuffer || numDwords == 0) return -1;
+    fill_pm4_nops(cmdBuffer, numDwords);
+    return 0;
+}
+
+int32_t GNM_SYSV_ABI hle_sceGnmSetVsShader(uint32_t* cmdBuffer, uint32_t numDwords,
+                                           const VsStageRegisters* vsRegs, uint32_t shaderModifier) {
+    (void)shaderModifier;
+    if (!cmdBuffer || numDwords == 0) return -1;
+    if (!vsRegs || numDwords < 6) {
+        fill_pm4_nops(cmdBuffer, numDwords);
+        return 0;
+    }
+    // Encode SET_SH_REG pour SPI_SHADER_PGM_LO_VS (0x048, 4 dwords: LO, HI, RSRC1, RSRC2)
+    cmdBuffer[0] = pm4_type3_header(IT_SET_SH_REG, 5);
+    cmdBuffer[1] = SH_SPI_SHADER_PGM_LO_VS;
+    cmdBuffer[2] = vsRegs->spiShaderPgmLoVs;
+    cmdBuffer[3] = vsRegs->spiShaderPgmHiVs;
+    cmdBuffer[4] = vsRegs->spiShaderPgmRsrc1Vs;
+    cmdBuffer[5] = vsRegs->spiShaderPgmRsrc2Vs;
+    pad_remaining_nops(cmdBuffer, 6, numDwords);
+    return 0;
+}
+
+int32_t GNM_SYSV_ABI hle_sceGnmUpdateVsShader(uint32_t* cmdBuffer, uint32_t numDwords,
+                                              const VsStageRegisters* vsRegs, uint32_t shaderModifier) {
+    return hle_sceGnmSetVsShader(cmdBuffer, numDwords, vsRegs, shaderModifier);
+}
+
+int32_t GNM_SYSV_ABI hle_sceGnmSetPsShader350(uint32_t* cmdBuffer, uint32_t numDwords,
+                                              const PsStageRegisters* psRegs) {
+    if (!cmdBuffer || numDwords == 0) return -1;
+    if (!psRegs || numDwords < 6) {
+        fill_pm4_nops(cmdBuffer, numDwords);
+        return 0;
+    }
+    // Encode SET_SH_REG pour SPI_SHADER_PGM_LO_PS (0x008, 4 dwords)
+    uint32_t pos = 0;
+    cmdBuffer[pos++] = pm4_type3_header(IT_SET_SH_REG, 5);
+    cmdBuffer[pos++] = SH_SPI_SHADER_PGM_LO_PS;
+    cmdBuffer[pos++] = psRegs->spiShaderPgmLoPs;
+    cmdBuffer[pos++] = psRegs->spiShaderPgmHiPs;
+    cmdBuffer[pos++] = psRegs->spiShaderPgmRsrc1Ps;
+    cmdBuffer[pos++] = psRegs->spiShaderPgmRsrc2Ps;
+
+    if (pos + 4 <= numDwords) {
+        cmdBuffer[pos++] = pm4_type3_header(IT_SET_CONTEXT_REG, 3);
+        cmdBuffer[pos++] = CTX_SPI_PS_INPUT_ENA;
+        cmdBuffer[pos++] = psRegs->spiPsInputEna;
+        cmdBuffer[pos++] = psRegs->spiPsInputAddr;
+    }
+    if (pos + 3 <= numDwords) {
+        cmdBuffer[pos++] = pm4_type3_header(IT_SET_CONTEXT_REG, 2);
+        cmdBuffer[pos++] = CTX_SPI_SHADER_COL_FORMAT;
+        cmdBuffer[pos++] = psRegs->spiShaderColFormat;
+    }
+    pad_remaining_nops(cmdBuffer, pos, numDwords);
+    return 0;
+}
+
+int32_t GNM_SYSV_ABI hle_sceGnmUpdatePsShader350(uint32_t* cmdBuffer, uint32_t numDwords,
+                                                 const PsStageRegisters* psRegs) {
+    return hle_sceGnmSetPsShader350(cmdBuffer, numDwords, psRegs);
+}
+
+int32_t GNM_SYSV_ABI hle_sceGnmSetCsShaderWithModifier(uint32_t* cmdBuffer, uint32_t numDwords,
+                                                       const CsStageRegisters* csRegs, uint32_t shaderModifier) {
+    (void)shaderModifier;
+    if (!cmdBuffer || numDwords == 0) return -1;
+    if (!csRegs || numDwords < 4) {
+        fill_pm4_nops(cmdBuffer, numDwords);
+        return 0;
+    }
+    cmdBuffer[0] = pm4_type3_header(IT_SET_SH_REG, 3);
+    cmdBuffer[1] = SH_SPI_SHADER_PGM_LO_CS;
+    cmdBuffer[2] = csRegs->computePgmLo;
+    cmdBuffer[3] = csRegs->computePgmHi;
+    pad_remaining_nops(cmdBuffer, 4, numDwords);
+    return 0;
+}
+
+int32_t GNM_SYSV_ABI hle_sceGnmSetEmbeddedVsShader(uint32_t* cmdBuffer, uint32_t numDwords,
+                                                   uint32_t shaderId, uint32_t shaderModifier) {
+    (void)shaderId; (void)shaderModifier;
+    if (!cmdBuffer || numDwords == 0) return -1;
+    fill_pm4_nops(cmdBuffer, numDwords);
+    return 0;
+}
+
+int32_t GNM_SYSV_ABI hle_sceGnmSetEmbeddedPsShader(uint32_t* cmdBuffer, uint32_t numDwords,
+                                                   uint32_t shaderId, uint32_t shaderModifier) {
+    (void)shaderId; (void)shaderModifier;
+    if (!cmdBuffer || numDwords == 0) return -1;
+    fill_pm4_nops(cmdBuffer, numDwords);
+    return 0;
+}
+
+int32_t GNM_SYSV_ABI hle_sceGnmDrawIndex(uint32_t* cmdBuffer, uint32_t numDwords,
+                                         uint32_t indexCount, const void* indexAddr,
+                                         uint32_t predAndMod, uint32_t inlineMode) {
+    (void)predAndMod; (void)inlineMode;
+    if (!cmdBuffer || numDwords == 0) return -1;
+    if (numDwords < 6) {
+        fill_pm4_nops(cmdBuffer, numDwords);
+        return 0;
+    }
+    uint64_t addr = reinterpret_cast<uint64_t>(indexAddr);
+    // Format standard IT_DRAW_INDEX_2 (0x27) : 5 dwords payload
+    // [0] maxSize (indexCount), [1] indexBaseLo, [2] indexBaseHi, [3] indexCount, [4] drawInitiator
+    cmdBuffer[0] = pm4_type3_header(IT_DRAW_INDEX_2, 5);
+    cmdBuffer[1] = indexCount;
+    cmdBuffer[2] = static_cast<uint32_t>(addr & 0xFFFFFFFFULL);
+    cmdBuffer[3] = static_cast<uint32_t>((addr >> 32) & 0xFFFFULL);
+    cmdBuffer[4] = indexCount;
+    cmdBuffer[5] = 0; // DI_SRC_SEL_DMA
+    pad_remaining_nops(cmdBuffer, 6, numDwords);
+    return 0;
+}
+
+int32_t GNM_SYSV_ABI hle_sceGnmDrawIndexAuto(uint32_t* cmdBuffer, uint32_t numDwords,
+                                             uint32_t indexCount, uint32_t predAndMod) {
+    (void)predAndMod;
+    if (!cmdBuffer || numDwords == 0) return -1;
+    if (numDwords < 3) {
+        fill_pm4_nops(cmdBuffer, numDwords);
+        return 0;
+    }
+    // IT_DRAW_INDEX_AUTO (0x2D) : 2 dwords payload [0] indexCount, [1] drawInitiator
+    cmdBuffer[0] = pm4_type3_header(IT_DRAW_INDEX_AUTO, 2);
+    cmdBuffer[1] = indexCount;
+    cmdBuffer[2] = 2; // DI_SRC_SEL_AUTO_INDEX
+    pad_remaining_nops(cmdBuffer, 3, numDwords);
+    return 0;
+}
+
+int32_t GNM_SYSV_ABI hle_sceGnmDrawIndexOffset(uint32_t* cmdBuffer, uint32_t numDwords,
+                                               uint32_t indexOffset, uint32_t indexCount, uint32_t predAndMod) {
+    (void)predAndMod;
+    if (!cmdBuffer || numDwords == 0) return -1;
+    if (numDwords < 5) {
+        fill_pm4_nops(cmdBuffer, numDwords);
+        return 0;
+    }
+    // IT_DRAW_INDEX_OFFSET_2 (0x24) : 1 header + 4 dwords payload = 5 dwords
+    cmdBuffer[0] = pm4_type3_header(IT_DRAW_INDEX_OFFSET_2, 4);
+    cmdBuffer[1] = indexCount;
+    cmdBuffer[2] = indexOffset;
+    cmdBuffer[3] = indexCount;
+    cmdBuffer[4] = 0; // DI_SRC_SEL_DMA
+    pad_remaining_nops(cmdBuffer, 5, numDwords);
+    return 0;
+}
+
+int32_t GNM_SYSV_ABI hle_sceGnmDrawIndexIndirect(uint32_t* cmdBuffer, uint32_t numDwords,
+                                                 uint32_t dataOffsetInBytes, uint32_t predAndMod) {
+    (void)dataOffsetInBytes; (void)predAndMod;
+    if (!cmdBuffer || numDwords == 0) return -1;
+    fill_pm4_nops(cmdBuffer, numDwords);
+    return 0;
+}
+
+int32_t GNM_SYSV_ABI hle_sceGnmDrawIndexMultiInstanced(uint32_t* cmdBuffer, uint32_t numDwords,
+                                                       uint32_t indexCount, const void* indexAddr,
+                                                       uint32_t predAndMod, uint32_t inlineMode) {
+    return hle_sceGnmDrawIndex(cmdBuffer, numDwords, indexCount, indexAddr, predAndMod, inlineMode);
+}
+
+int32_t GNM_SYSV_ABI hle_sceGnmDrawIndirect(uint32_t* cmdBuffer, uint32_t numDwords,
+                                            uint32_t dataOffsetInBytes, uint32_t predAndMod) {
+    (void)dataOffsetInBytes; (void)predAndMod;
+    if (!cmdBuffer || numDwords == 0) return -1;
+    fill_pm4_nops(cmdBuffer, numDwords);
+    return 0;
+}
+
+int32_t GNM_SYSV_ABI hle_sceGnmDrawOpaqueAuto(uint32_t* cmdBuffer, uint32_t numDwords,
+                                              uint32_t predAndMod) {
+    (void)predAndMod;
+    if (!cmdBuffer || numDwords == 0) return -1;
+    fill_pm4_nops(cmdBuffer, numDwords);
+    return 0;
+}
+
+int32_t GNM_SYSV_ABI hle_sceGnmDispatchDirect(uint32_t* cmdBuffer, uint32_t numDwords,
+                                              uint32_t threadGroupX, uint32_t threadGroupY, uint32_t threadGroupZ,
+                                              uint32_t pred) {
+    (void)pred;
+    if (!cmdBuffer || numDwords == 0) return -1;
+    if (numDwords < 5) {
+        fill_pm4_nops(cmdBuffer, numDwords);
+        return 0;
+    }
+    cmdBuffer[0] = pm4_type3_header(IT_DISPATCH_DIRECT, 4);
+    cmdBuffer[1] = threadGroupX;
+    cmdBuffer[2] = threadGroupY;
+    cmdBuffer[3] = threadGroupZ;
+    cmdBuffer[4] = 1; // dispatchInitiator
+    pad_remaining_nops(cmdBuffer, 5, numDwords);
+    return 0;
+}
+
+int32_t GNM_SYSV_ABI hle_sceGnmDispatchIndirect(uint32_t* cmdBuffer, uint32_t numDwords,
+                                                uint32_t dataOffsetInBytes, uint32_t pred) {
+    (void)dataOffsetInBytes; (void)pred;
+    if (!cmdBuffer || numDwords == 0) return -1;
+    fill_pm4_nops(cmdBuffer, numDwords);
+    return 0;
+}
+
+int32_t GNM_SYSV_ABI hle_sceGnmSetVgtControl(uint32_t* cmdBuffer, uint32_t numDwords,
+                                            uint32_t primGroupSizeMinusOne, uint32_t partialVsWaveMode,
+                                            uint32_t wdSwitchOnlyOnEopMode) {
+    (void)primGroupSizeMinusOne; (void)partialVsWaveMode; (void)wdSwitchOnlyOnEopMode;
+    if (!cmdBuffer || numDwords == 0) return -1;
+    fill_pm4_nops(cmdBuffer, numDwords);
+    return 0;
+}
+
+int32_t GNM_SYSV_ABI hle_sceGnmResetVgtControl(uint32_t* cmdBuffer, uint32_t numDwords) {
+    if (!cmdBuffer || numDwords == 0) return -1;
+    fill_pm4_nops(cmdBuffer, numDwords);
+    return 0;
+}
+
+int32_t GNM_SYSV_ABI hle_sceGnmInsertMarkerNop(uint32_t* cmdBuffer, uint32_t numDwords) {
+    if (!cmdBuffer || numDwords == 0) return -1;
+    fill_pm4_nops(cmdBuffer, numDwords);
+    return 0;
+}
+
+int32_t GNM_SYSV_ABI hle_sceGnmInsertWaitFlipDone(uint32_t* cmdBuffer, uint32_t numDwords,
+                                                  int32_t videoOutHandle, uint32_t displayBufferIndex) {
+    (void)videoOutHandle; (void)displayBufferIndex;
+    if (!cmdBuffer || numDwords == 0) return -1;
+    fill_pm4_nops(cmdBuffer, numDwords);
+    return 0;
+}
+
+int32_t GNM_SYSV_ABI hle_sceGnmRequestFlipAndSubmitDone(uint32_t* cmdBuffer, uint32_t numDwords,
+                                                        int32_t videoOutHandle, uint32_t displayBufferIndex,
+                                                        uint32_t flipMode, int64_t flipArg) {
+    (void)videoOutHandle; (void)displayBufferIndex; (void)flipMode; (void)flipArg;
+    if (!cmdBuffer || numDwords == 0) return -1;
+    fill_pm4_nops(cmdBuffer, numDwords);
+    return 0;
+}
+
+// =========================================================================
+// Décodeur & Processeur de commandes PM4 (GnmProcessor)
+// =========================================================================
+
+GnmProcessor& GnmProcessor::instance() {
+    static GnmProcessor s_instance;
+    return s_instance;
+}
+
+void GnmProcessor::set_display_buffers(void* const* addrs, int count) {
+    std::lock_guard<std::mutex> lock(m_mtx);
+    if (!addrs || count <= 0) {
+        m_display_buffer_count = 0;
+        return;
+    }
+    m_display_buffer_count = std::min(count, 4);
+    for (int i = 0; i < m_display_buffer_count; ++i) {
+        m_display_buffers[i] = addrs[i];
+    }
+}
+
+void GnmProcessor::submit_command_buffers(uint32_t count,
+                                          void* const* dcb_addrs,
+                                          const uint32_t* dcb_sizes,
+                                          void* const* ccb_addrs,
+                                          const uint32_t* ccb_sizes) {
+    (void)ccb_addrs; (void)ccb_sizes;
+    if (!dcb_addrs || !dcb_sizes || count == 0) return;
+
+    std::lock_guard<std::mutex> lock(m_mtx);
+
+    static std::atomic<uint64_t> s_submit_count{0};
+    uint64_t sub_idx = ++s_submit_count;
+
+    uint64_t draws_before = m_state.total_draws;
+    uint64_t dma_before   = m_state.total_dma;
+    m_cleared_rts_this_submit.clear();
+    auto t0 = std::chrono::steady_clock::now();
+
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!dcb_addrs[i] || dcb_sizes[i] < 4) continue;
+        uint64_t ptr = reinterpret_cast<uint64_t>(dcb_addrs[i]);
+        if (!is_valid_gpu_ptr(ptr, dcb_sizes[i])) continue;
+
+        process_dcb(static_cast<const uint32_t*>(dcb_addrs[i]), dcb_sizes[i] / 4U, 0);
+    }
+
+    if (sub_idx == 2 || sub_idx == 60) {
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        uint64_t cb0_base = static_cast<uint64_t>(m_state.context_regs[CTX_CB_COLOR0_BASE]) << 8;
+        uint64_t vs_addr  = (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_HI_VS] & 0xFFU) << 40) |
+                            (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_LO_VS]) << 8);
+        uint64_t ps_addr  = (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_HI_PS] & 0xFFU) << 40) |
+                            (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_LO_PS]) << 8);
+        std::cout << "[GNM] Submit #" << sub_idx << " (" << ms << " ms)"
+                  << " | draws=" << (m_state.total_draws - draws_before)
+                  << " dma=" << (m_state.total_dma - dma_before)
+                  << " | CB_COLOR0_BASE=0x" << std::hex << cb0_base
+                  << " VS=0x" << vs_addr
+                  << " PS=0x" << ps_addr
+                  << std::dec << "\n";
+    }
+}
+
+void GnmProcessor::process_dcb(const uint32_t* dwords, uint32_t num_dwords, int depth) {
+    if (!dwords || num_dwords == 0 || depth > 4) return;
+
+    uint32_t i = 0;
+    while (i < num_dwords) {
+        uint32_t hdr = dwords[i];
+        if (hdr == 0) {
+            ++i;
+            continue;
+        }
+        uint32_t ptype = (hdr >> 30) & 0x3U;
+        if (ptype == 3) {
+            uint32_t cnt = ((hdr >> 16) & 0x3FFFU) + 1U;
+            uint8_t op   = static_cast<uint8_t>((hdr >> 8) & 0xFFU);
+            if (1ULL + cnt > static_cast<uint64_t>(num_dwords - i)) {
+                break;
+            }
+            if (op == IT_INDIRECT_BUFFER && cnt >= 3) {
+                uint64_t ib_addr = static_cast<uint64_t>(dwords[i + 1] & ~3U) |
+                                   (static_cast<uint64_t>(dwords[i + 2] & 0xFFFFU) << 32);
+                uint32_t ib_dwords = dwords[i + 3] & 0xFFFFFU;
+                if (ib_dwords > 0 && is_valid_gpu_ptr(ib_addr, static_cast<size_t>(ib_dwords) * 4U)) {
+                    process_dcb(reinterpret_cast<const uint32_t*>(ib_addr), ib_dwords, depth + 1);
+                }
+            } else {
+                handle_type3(op, hdr, dwords + i + 1, cnt);
+            }
+            i += 1U + cnt;
+        } else if (ptype == 2) {
+            ++i;
+        } else if (ptype == 0) {
+            uint32_t cnt = ((hdr >> 16) & 0x3FFFU) + 1U;
+            if (1ULL + cnt > static_cast<uint64_t>(num_dwords - i)) break;
+            i += 1U + cnt;
+        } else {
+            // Type 1 invalide dans flux linéaire — avancer d'un dword
+            ++i;
+        }
+    }
+}
+
+void GnmProcessor::handle_type3(uint8_t opcode, uint32_t header, const uint32_t* payload, uint32_t count) {
+    (void)header;
+    switch (opcode) {
+        case IT_NOP: {
+            if (count >= 4 && payload[0] == 0x68750778U) {
+                uint64_t addr = static_cast<uint64_t>(payload[1]) |
+                                (static_cast<uint64_t>(payload[2] & 0xFFFFU) << 32);
+                if (addr != 0 && is_writable_gpu_ptr(addr, 4)) {
+                    std::memcpy(reinterpret_cast<void*>(addr), &payload[3], 4);
+                }
+            }
+            break;
+        }
+
+        case IT_SET_CONTEXT_REG: {
+            if (count >= 2) {
+                uint32_t reg_offset = payload[0] & 0xFFFFU;
+                for (uint32_t k = 1; k < count; ++k) {
+                    uint32_t reg = reg_offset + (k - 1);
+                    if (reg < 1024) {
+                        m_state.context_regs[reg] = payload[k];
+                    }
+                }
+            }
+            break;
+        }
+
+        case IT_SET_SH_REG: {
+            if (count >= 2) {
+                uint32_t reg_offset = payload[0] & 0xFFFFU;
+                for (uint32_t k = 1; k < count; ++k) {
+                    uint32_t reg = reg_offset + (k - 1);
+                    if (reg < 1024) {
+                        m_state.sh_regs[reg] = payload[k];
+                    }
+                }
+            }
+            break;
+        }
+
+        case IT_SET_UCONFIG_REG: {
+            if (count >= 2) {
+                uint32_t reg_offset = payload[0] & 0xFFFFU;
+                for (uint32_t k = 1; k < count; ++k) {
+                    uint32_t reg = reg_offset + (k - 1);
+                    if (reg < 1024) {
+                        m_state.uconfig_regs[reg] = payload[k];
+                    }
+                    if (reg == CTX_VGT_PRIMITIVE_TYPE) {
+                        m_state.primitive_type = payload[k] & 0x3FU;
+                    }
+                }
+            }
+            break;
+        }
+
+        case IT_NUM_INSTANCES: {
+            if (count >= 1) {
+                m_state.num_instances = payload[0] ? payload[0] : 1;
+            }
+            break;
+        }
+
+        case IT_INDEX_TYPE: {
+            if (count >= 1) {
+                m_state.index_type = payload[0] & 0x3U;
+            }
+            break;
+        }
+
+        case IT_INDEX_BASE: {
+            if (count >= 2) {
+                m_state.index_base = static_cast<uint64_t>(payload[0] & ~1U) |
+                                     (static_cast<uint64_t>(payload[1] & 0xFFFFU) << 32);
+            }
+            break;
+        }
+
+        case IT_DMA_DATA: {
+            exec_dma_data(payload, count);
+            break;
+        }
+
+        case IT_EVENT_WRITE_EOP: {
+            exec_event_write_eop(payload, count);
+            break;
+        }
+
+        case IT_DRAW_INDEX_2: {
+            if (count >= 4) {
+                uint64_t idx_addr = static_cast<uint64_t>(payload[1]) |
+                                    (static_cast<uint64_t>(payload[2] & 0xFFFFU) << 32);
+                uint32_t idx_cnt  = payload[3];
+                exec_draw_index(idx_cnt, idx_addr, false);
+            }
+            break;
+        }
+
+        case IT_DRAW_INDEX_AUTO: {
+            if (count >= 1) {
+                exec_draw_index(payload[0], 0, true);
+            }
+            break;
+        }
+
+        case IT_DRAW_INDEX_OFFSET_2: {
+            if (count >= 3) {
+                uint32_t idx_off = payload[1];
+                uint32_t idx_cnt = payload[2];
+                uint64_t elem_sz = (m_state.index_type == 1) ? 4ULL : 2ULL;
+                uint64_t idx_addr = (m_state.index_base != 0)
+                                        ? (m_state.index_base + static_cast<uint64_t>(idx_off) * elem_sz)
+                                        : 0ULL;
+                exec_draw_index(idx_cnt, idx_addr, false);
+            }
+            break;
+        }
+
+        case IT_DISPATCH_DIRECT: {
+            ++m_state.total_dispatches;
+            break;
+        }
+
+        case IT_WRITE_DATA: {
+            if (count >= 4) {
+                uint32_t dst_sel = (payload[0] >> 8) & 0xFU;
+                if (dst_sel == 2 || dst_sel == 5) {
+                    uint64_t addr = static_cast<uint64_t>(payload[1] & ~3U) |
+                                    (static_cast<uint64_t>(payload[2] & 0xFFFFU) << 32);
+                    uint32_t ndw = count - 3;
+                    if (addr != 0 && ndw > 0 && is_writable_gpu_ptr(addr, static_cast<size_t>(ndw) * 4U)) {
+                        std::memcpy(reinterpret_cast<void*>(addr), &payload[3], static_cast<size_t>(ndw) * 4U);
+                    }
+                }
+            }
+            break;
+        }
+
+        default:
+            break;
+    }
+}
+
+void GnmProcessor::exec_dma_data(const uint32_t* payload, uint32_t count) {
+    if (count < 6) return;
+    ++m_state.total_dma;
+
+    uint32_t dma_ctrl = payload[0];
+    uint32_t src_sel  = (dma_ctrl >> 29) & 0x3U; // 0=SRC_ADDR, 1=GDS, 2=DATA, 3=SRC_ADDR_USING_L2
+    uint32_t dst_sel  = (dma_ctrl >> 20) & 0x3U; // 0=DST_ADDR, 1=GDS, 2=NOWHERE, 3=DST_ADDR_USING_L2
+
+    uint64_t src_addr = static_cast<uint64_t>(payload[1]) |
+                        (static_cast<uint64_t>(payload[2] & 0xFFFFU) << 32);
+    uint64_t dst_addr = static_cast<uint64_t>(payload[3]) |
+                        (static_cast<uint64_t>(payload[4] & 0xFFFFU) << 32);
+    uint32_t byte_cnt = payload[5] & 0x1FFFFFU;
+
+    if (byte_cnt == 0 || dst_sel == 1 /* GDS */ || dst_sel == 2 /* NOWHERE */) return;
+    if (!is_writable_gpu_ptr(dst_addr, byte_cnt)) return;
+
+    bool wrote = false;
+    if (src_sel == 2 /* DATA (constant fill) */) {
+        uint32_t fill_val = payload[1];
+        uint8_t* dst8     = reinterpret_cast<uint8_t*>(dst_addr);
+        uint32_t dwords   = byte_cnt / 4U;
+        for (uint32_t i = 0; i < dwords; ++i) {
+            std::memcpy(dst8 + static_cast<size_t>(i) * 4U, &fill_val, 4);
+        }
+        uint32_t rem = byte_cnt % 4U;
+        if (rem > 0) {
+            std::memcpy(dst8 + static_cast<size_t>(dwords) * 4U, &fill_val, rem);
+        }
+        wrote = true;
+    } else if (src_sel == 0 || src_sel == 3 /* SRC_ADDR / SRC_ADDR_USING_L2 */) {
+        if (is_valid_gpu_ptr(src_addr, byte_cnt)) {
+            std::memmove(reinterpret_cast<void*>(dst_addr),
+                         reinterpret_cast<const void*>(src_addr),
+                         byte_cnt);
+            wrote = true;
+        }
+    }
+
+    if (wrote) {
+        GcnVm::invalidate_texture_range(dst_addr, byte_cnt);
+        D3D11Backend::instance().invalidate_texture_range(dst_addr, byte_cnt);
+    }
+}
+
+void GnmProcessor::exec_event_write_eop(const uint32_t* payload, uint32_t count) {
+    if (count < 5) return;
+    uint32_t addr_lo  = payload[1] & ~3U;
+    uint32_t ctl_hi   = payload[2];
+    uint64_t addr     = static_cast<uint64_t>(addr_lo) |
+                        (static_cast<uint64_t>(ctl_hi & 0xFFFFU) << 32);
+    uint32_t data_sel = (ctl_hi >> 29) & 0x7U;
+
+    if (data_sel == 0 || addr == 0) return;
+    if (data_sel == 1 && is_writable_gpu_ptr(addr, 4)) {
+        uint32_t val = payload[3];
+        std::memcpy(reinterpret_cast<void*>(addr), &val, 4);
+    } else if (data_sel == 2 && is_writable_gpu_ptr(addr, 8)) {
+        uint64_t val = static_cast<uint64_t>(payload[3]) |
+                       (static_cast<uint64_t>(payload[4]) << 32);
+        std::memcpy(reinterpret_cast<void*>(addr), &val, 8);
+    } else if ((data_sel == 3 || data_sel == 4) && is_writable_gpu_ptr(addr, 8)) {
+        // Horloge/compteur GPU 64 bits (évite le blocage des jeux qui attendent un timestamp non nul)
+        uint64_t ts = static_cast<uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+        if (ts == 0) ts = 1;
+        std::memcpy(reinterpret_cast<void*>(addr), &ts, 8);
+    }
+}
+
+static bool eval_z_test(uint32_t z_func, float z, float zbuf_val) {
+    switch (z_func & 7U) {
+        case 0: return false;              // NEVER
+        case 1: return z < zbuf_val;       // LESS
+        case 2: return z == zbuf_val;      // EQUAL
+        case 3: return z <= zbuf_val;      // LESS_EQUAL
+        case 4: return z > zbuf_val;       // GREATER
+        case 5: return z != zbuf_val;      // NOT_EQUAL
+        case 6: return z >= zbuf_val;      // GREATER_EQUAL
+        case 7: return true;               // ALWAYS
+        default: return z <= zbuf_val;
+    }
+}
+
+void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bool auto_index) {
+    ++m_state.total_draws;
+    uint64_t cb0_base = static_cast<uint64_t>(m_state.context_regs[CTX_CB_COLOR0_BASE]) << 8;
+
+    // Vérifier si le Render Target actif est l'un des Display Buffers enregistrés
+    bool is_disp = false;
+    for (int b = 0; b < m_display_buffer_count; ++b) {
+        if (reinterpret_cast<uint64_t>(m_display_buffers[b]) == cb0_base) {
+            is_disp = true;
+            break;
+        }
+    }
+    const bool use_d3d = D3D11Backend::instance().is_initialized();
+    if (!is_disp && !use_d3d) {
+        return;
+    }
+    if (cb0_base == 0) {
+        return;
+    }
+    // En mode GPU D3D11, on n'écrit pas dans cb0_base sur CPU (évite aussi de rejeter un display buffer 720p)
+    if (!use_d3d && !is_writable_gpu_ptr(cb0_base, 1920ULL * 1080ULL * 4ULL)) {
+        return;
+    }
+
+    float xscale = 960.0f, xoff = 960.0f, yscale = -540.0f, yoff = 540.0f;
+    std::memcpy(&xscale, &m_state.context_regs[CTX_PA_SC_VPORT_XSCALE_0], 4);
+    std::memcpy(&xoff,   &m_state.context_regs[CTX_PA_SC_VPORT_XOFFSET_0], 4);
+    std::memcpy(&yscale, &m_state.context_regs[CTX_PA_SC_VPORT_YSCALE_0], 4);
+    std::memcpy(&yoff,   &m_state.context_regs[CTX_PA_SC_VPORT_YOFFSET_0], 4);
+    if (!std::isfinite(xscale) || !std::isfinite(xoff) ||
+        !std::isfinite(yscale) || !std::isfinite(yoff) ||
+        xscale == 0.0f || yscale == 0.0f) {
+        xscale = 960.0f; xoff = 960.0f; yscale = -540.0f; yoff = 540.0f;
+    }
+
+    if (use_d3d) {
+        if (is_disp) {
+            D3D11Backend::instance().set_render_target(0, 0, 0);
+        } else {
+            uint32_t rt_w = static_cast<uint32_t>(std::clamp<long>(std::lround(std::fabs(xscale) * 2.0f), 64L, 4096L));
+            uint32_t rt_h = static_cast<uint32_t>(std::clamp<long>(std::lround(std::fabs(yscale) * 2.0f), 64L, 4096L));
+            D3D11Backend::instance().set_render_target(cb0_base, rt_w, rt_h);
+        }
+    }
+
+    uint32_t* fb = reinterpret_cast<uint32_t*>(cb0_base);
+    static std::vector<float> s_zbuf(1920 * 1080, 1.0f);
+
+    // Détecter la texture T# (table udPS[8..9] en priorité, sinon inline udPS[0..7])
+    uint32_t tsharp_local[8]{};
+    const uint32_t* tsharp_ptr = nullptr;
+    uint32_t tsharp_uv_local[8]{};
+    const uint32_t* tsharp_uv_ptr = nullptr;
+    auto is_supported_tsharp = [](const uint32_t* ts) -> bool {
+        uint64_t ta = (static_cast<uint64_t>(ts[0]) << 8) |
+                      (static_cast<uint64_t>(ts[1] & 0x3FU) << 40);
+        uint32_t df = (ts[1] >> 20) & 0x3FU;
+        uint32_t w  = (ts[2] & 0x3FFFU) + 1U;
+        uint32_t h  = ((ts[2] >> 14) & 0x3FFFU) + 1U;
+        if (ta == 0 || w > 16384 || h > 16384) return false;
+        if (!(df == 1 || df == 3 || df == 9 || df == 10 || df == 12 || df == 14 ||
+              df == 19 || df == 20 || df == 21 || df == 35 || df == 36 || df == 37 ||
+              df == 38 || df == 39 || df == 41)) return false;
+        return is_valid_gpu_ptr(ta, 4);
+    };
+    {
+        uint64_t tt = static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_USER_DATA_PS0 + 8]) |
+                      (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_USER_DATA_PS0 + 9] & 0xFFFFU) << 32);
+        if (is_valid_gpu_ptr(tt, 32)) {
+            uint64_t best_score = 0;
+            // Candidats plan UV (R8G8) : on attend d'avoir choisi le plan Y pour apparier
+            // celui dont la taille vaut la moitie de Y (NV12), au lieu de prendre le premier venu.
+            uint32_t uv_cands[16][8];
+            uint32_t uv_cand_n = 0;
+            for (uint32_t s = 0; s < 16; ++s) {
+                if (!is_valid_gpu_ptr(tt + s * 32ULL, 32)) break;
+                const uint32_t* cand = reinterpret_cast<const uint32_t*>(tt + s * 32ULL);
+                if (is_supported_tsharp(cand)) {
+                    uint64_t w = (cand[2] & 0x3FFFU) + 1U;
+                    uint64_t h = ((cand[2] >> 14) & 0x3FFFU) + 1U;
+                    uint32_t df = (cand[1] >> 20) & 0x3FU;
+                    uint32_t nf = (cand[1] >> 26) & 0xFU;
+                    if (df == 3 && w > 4 && h > 4 && uv_cand_n < 16) {
+                        std::memcpy(uv_cands[uv_cand_n++], cand, 32);
+                    }
+                    // Ignorer BC4/BC5 (normal/mask maps) et formats masque/HDR pour le choix de l'albedo
+                    uint64_t area = w * h;
+                    uint64_t score = area;
+                    if (w > 4 && h > 4) {
+                        if (nf == 9) score += (1ULL << 40); // Priorité aux textures sRGB (Albedo)
+                        if (df == 38 || df == 39 || df == 1 || df == 3 || df == 12 || df == 14) {
+                            score = area / 16ULL;
+                        }
+                    }
+                    if (!tsharp_ptr || score > best_score) {
+                        std::memcpy(tsharp_local, cand, 32);
+                        tsharp_ptr = tsharp_local;
+                        best_score = score;
+                    }
+                }
+            }
+            if (tsharp_ptr && ((tsharp_ptr[1] >> 20) & 0x3FU) == 1 && uv_cand_n > 0) {
+                const uint32_t yw = (tsharp_ptr[2] & 0x3FFFU) + 1U;
+                const uint32_t yh = ((tsharp_ptr[2] >> 14) & 0x3FFFU) + 1U;
+                int pick = -1;
+                for (uint32_t i = 0; i < uv_cand_n; ++i) {
+                    const uint32_t uw = (uv_cands[i][2] & 0x3FFFU) + 1U;
+                    const uint32_t uh = ((uv_cands[i][2] >> 14) & 0x3FFFU) + 1U;
+                    if (uw == (yw + 1U) / 2U && uh == (yh + 1U) / 2U) { pick = static_cast<int>(i); break; }
+                }
+                if (pick < 0) pick = 0; // comportement historique : premier candidat R8G8
+                std::memcpy(tsharp_uv_local, uv_cands[pick], 32);
+                tsharp_uv_ptr = tsharp_uv_local;
+            } else {
+                tsharp_uv_ptr = nullptr;
+            }
+        }
+        if (!tsharp_ptr) {
+            uint32_t inline_ts[8];
+            for (int k = 0; k < 8; ++k) inline_ts[k] = m_state.sh_regs[SH_SPI_SHADER_USER_DATA_PS0 + k];
+            if (is_supported_tsharp(inline_ts)) {
+                std::memcpy(tsharp_local, inline_ts, 32);
+                tsharp_ptr = tsharp_local;
+                if (((inline_ts[1] >> 20) & 0x3FU) == 1) {
+                    uint32_t inline_uv[8];
+                    for (int k = 0; k < 8; ++k) inline_uv[k] = m_state.sh_regs[SH_SPI_SHADER_USER_DATA_PS0 + 8 + k];
+                    if (is_supported_tsharp(inline_uv) && ((inline_uv[1] >> 20) & 0x3FU) == 3) {
+                        std::memcpy(tsharp_uv_local, inline_uv, 32);
+                        tsharp_uv_ptr = tsharp_uv_local;
+                    }
+                }
+            }
+        }
+    }
+
+    // Video NV12 : le jeu ne fournit pas de T# pour le plan UV (le plan Y seul, en R8, serait
+    // dessine en rouge). Le decodeur produit toujours Y puis UV entrelace (R8G8) juste apres,
+    // a pitch * hauteur octets : on reconstruit donc le T# UV a partir du T# Y, uniquement si
+    // le plan Y a exactement la surface du decodeur actif (lineaire, 8 bits).
+    bool uv_synth = false;
+    if (tsharp_ptr && !tsharp_uv_ptr && ((tsharp_ptr[1] >> 20) & 0x3FU) == 1) {
+        uint32_t surf_w = 0, surf_h = 0, surf_pitch = 0;
+        const uint32_t yw = (tsharp_ptr[2] & 0x3FFFU) + 1U;
+        const uint32_t yh = ((tsharp_ptr[2] >> 14) & 0x3FFFU) + 1U;
+        uint32_t ypitch = ((tsharp_ptr[4] >> 13) & 0x3FFFU) + 1U;
+        if (ypitch < yw) ypitch = yw;
+        const uint32_t ytile = (tsharp_ptr[3] >> 20) & 0x1FU;
+        if (videodec_active_surface(surf_w, surf_h, surf_pitch) &&
+            (ytile == 8 || ytile == 31) &&
+            yw == surf_w && yh == surf_h && ypitch == surf_pitch) {
+            const uint64_t y_base = (static_cast<uint64_t>(tsharp_ptr[0]) << 8) |
+                                    (static_cast<uint64_t>(tsharp_ptr[1] & 0xFFU) << 40);
+            const uint64_t uv_base = y_base + static_cast<uint64_t>(ypitch) * yh;
+            const uint32_t uw = (yw + 1U) / 2U;
+            const uint32_t uh = (yh + 1U) / 2U;
+            const uint32_t upitch = (ypitch + 1U) / 2U; // en texels R8G8 (2 octets chacun)
+            if ((uv_base & 0xFFULL) == 0 &&
+                is_valid_gpu_ptr(uv_base, static_cast<size_t>(ypitch) * uh)) {
+                uint32_t* u = tsharp_uv_local;
+                std::memcpy(u, tsharp_ptr, 32);
+                u[0] = static_cast<uint32_t>(uv_base >> 8);
+                u[1] = (u[1] & ~0xFFU) | static_cast<uint32_t>((uv_base >> 40) & 0xFFU);
+                u[1] = (u[1] & ~(0x3FU << 20)) | (3U << 20);                 // data format 8_8
+                u[2] = (u[2] & ~0x0FFFFFFFU) | ((uw - 1U) & 0x3FFFU) | (((uh - 1U) & 0x3FFFU) << 14);
+                u[3] = (u[3] & ~0xFFFU) | 4U | (5U << 3) | (0U << 6) | (1U << 9); // (R, G, 0, 1)
+                u[4] = (u[4] & ~(0x3FFFU << 13)) | (((upitch - 1U) & 0x3FFFU) << 13);
+                tsharp_uv_ptr = tsharp_uv_local;
+                uv_synth = true;
+            }
+        }
+    }
+
+    // Diagnostic video : un plan Y (R8) sans plan UV est dessine comme une texture R8 brute,
+    // c'est-a-dire en rouge. On logge a chaque changement de configuration Y/UV.
+    if (tsharp_ptr && ((tsharp_ptr[1] >> 20) & 0x3FU) == 1) {
+        static uint64_t s_last_yuv_key = ~0ULL;
+        const uint64_t y_base = static_cast<uint64_t>(tsharp_ptr[0]) << 8;
+        const uint64_t uv_base = tsharp_uv_ptr ? (static_cast<uint64_t>(tsharp_uv_ptr[0]) << 8) : 0ULL;
+        // La base du plan Y change a chaque frame (pool de buffers) : elle n'entre pas dans la cle.
+        const uint64_t key = (static_cast<uint64_t>(tsharp_ptr[2]) << 8) ^ (tsharp_uv_ptr ? 1ULL : 0ULL) ^
+                             (uv_synth ? 2ULL : 0ULL) ^ (static_cast<uint64_t>(tsharp_ptr[3] & 0xFFFU) << 40);
+        if (key != s_last_yuv_key) {
+            s_last_yuv_key = key;
+            auto dim_w = [](const uint32_t* t) { return (t[2] & 0x3FFFU) + 1U; };
+            auto dim_h = [](const uint32_t* t) { return ((t[2] >> 14) & 0x3FFFU) + 1U; };
+            auto pitch_of = [](const uint32_t* t) { return ((t[4] >> 13) & 0x3FFFU) + 1U; };
+            auto tile_of = [](const uint32_t* t) { return (t[3] >> 20) & 0x1FU; };
+            std::cout << std::hex << "[GNM] Video Y: base=0x" << y_base << std::dec
+                      << " " << dim_w(tsharp_ptr) << "x" << dim_h(tsharp_ptr)
+                      << " pitch=" << pitch_of(tsharp_ptr) << " tile=" << tile_of(tsharp_ptr)
+                      << std::hex << " dst_sel=0x" << (tsharp_ptr[3] & 0xFFFU) << std::dec;
+            if (tsharp_uv_ptr) {
+                std::cout << std::hex << " | UV: base=0x" << uv_base << std::dec
+                          << " " << dim_w(tsharp_uv_ptr) << "x" << dim_h(tsharp_uv_ptr)
+                          << " pitch=" << pitch_of(tsharp_uv_ptr) << " tile=" << tile_of(tsharp_uv_ptr)
+                          << std::hex << " dst_sel=0x" << (tsharp_uv_ptr[3] & 0xFFFU) << std::dec
+                          << " (UV-Y=" << static_cast<int64_t>(uv_base - y_base) << ", attendu "
+                          << static_cast<uint64_t>(pitch_of(tsharp_ptr)) * dim_h(tsharp_ptr) << ")"
+                          << (uv_synth ? " [UV reconstruit depuis le decodeur]" : "");
+            } else {
+                std::cout << " | UV: ABSENT -> le backend dessinera Y seul (rouge)";
+            }
+            std::cout << "\n";
+        }
+    }
+
+    // Clear initial uniquement par Render Target (les RECTLIST suivants avec texture sont des quads post-process/vidéo)
+    if (m_state.primitive_type == 17 && index_count == 3) {
+        bool already_cleared = (std::find(m_cleared_rts_this_submit.begin(),
+                                          m_cleared_rts_this_submit.end(),
+                                          cb0_base) != m_cleared_rts_this_submit.end());
+        if (!already_cleared && !tsharp_ptr) {
+            m_cleared_rts_this_submit.push_back(cb0_base);
+            if (std::find(m_zbuf_needs_init_rts.begin(), m_zbuf_needs_init_rts.end(), cb0_base) == m_zbuf_needs_init_rts.end()) {
+                m_zbuf_needs_init_rts.push_back(cb0_base);
+            }
+            if (use_d3d) {
+                uint32_t dctl = m_state.context_regs[CTX_DB_DEPTH_CONTROL];
+                uint32_t zf = (dctl >> 4) & 0x7U;
+                float cz = (zf == 6 || zf == 4) ? 0.0f : 1.0f;
+                if (is_disp) D3D11Backend::instance().clear(0.08f, 0.11f, 0.16f, 1.0f, cz);
+                else         D3D11Backend::instance().clear(0.0f, 0.0f, 0.0f, 1.0f, cz);
+            } else {
+                const uint32_t clear_rgba = 0xFF281C14U;
+                std::fill_n(fb, 1920ULL * 1080ULL, clear_rgba);
+            }
+            return;
+        }
+        if (!tsharp_ptr) return;
+    }
+
+    // Géométrie Triangle List (4), Triangle Fan (5), Triangle Strip (6), ou Rect List (17) texturé
+    const uint32_t prim = m_state.primitive_type;
+    if ((prim != 4 && prim != 5 && prim != 6 && prim != 17) || index_count < 3) {
+        return;
+    }
+
+    // Extraire les matrices Unity (ObjectToWorld dans CB_TBL[1] v0..3, MatrixVP dans CB_TBL[2] v17..20)
+    bool has_mvp = false;
+    float m_obj[16]{};
+    float m_vp[16]{};
+    uint64_t cb_table = static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_USER_DATA_VS0 + 12]) |
+                        (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_USER_DATA_VS0 + 13] & 0xFFFFU) << 32);
+    if (is_valid_gpu_ptr(cb_table, 48)) {
+        const uint32_t* tbl = reinterpret_cast<const uint32_t*>(cb_table);
+        uint64_t obj_addr = static_cast<uint64_t>(tbl[4]) | (static_cast<uint64_t>(tbl[5] & 0xFFFFU) << 32);
+        uint32_t obj_nrec = tbl[6];
+        uint64_t vp_addr  = static_cast<uint64_t>(tbl[8]) | (static_cast<uint64_t>(tbl[9] & 0xFFFFU) << 32);
+        uint32_t vp_nrec  = tbl[10];
+        if (obj_nrec >= 4 && vp_nrec >= 21 &&
+            is_valid_gpu_ptr(obj_addr, 64) && is_valid_gpu_ptr(vp_addr, 21 * 16)) {
+            std::memcpy(m_obj, reinterpret_cast<const void*>(obj_addr), 64);
+            std::memcpy(m_vp, reinterpret_cast<const float*>(vp_addr) + 17 * 4, 64);
+            // Vérifier que la matrice VP est non-nulle et finie
+            float vp_sum = 0.0f;
+            bool finite_ok = true;
+            for (int k = 0; k < 16; ++k) {
+                if (!std::isfinite(m_vp[k]) || !std::isfinite(m_obj[k])) { finite_ok = false; break; }
+                vp_sum += std::fabs(m_vp[k]);
+            }
+            if (finite_ok && vp_sum > 1e-4f) {
+                has_mvp = true;
+            }
+        }
+    }
+
+    // Lire le descripteur V#0 depuis la table pointée par USER_DATA_VS[2..3]
+    uint64_t vs_pc = (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_HI_VS] & 0xFFU) << 40) |
+                     (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_LO_VS]) << 8);
+    bool use_vs_vm = (!has_mvp && vs_pc != 0 && gcn_is_valid_ptr(vs_pc, 8));
+
+    uint64_t vtable_addr = static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_USER_DATA_VS0 + 2]) |
+                           (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_USER_DATA_VS0 + 3] & 0xFFFFU) << 32);
+    uint64_t vb_addr = 0;
+    uint32_t vb_stride = 0;
+    uint32_t vb_num_records = 0;
+    bool has_vb = false;
+    if (is_valid_gpu_ptr(vtable_addr, 16)) {
+        const uint32_t* vdesc = reinterpret_cast<const uint32_t*>(vtable_addr);
+        vb_addr = static_cast<uint64_t>(vdesc[0]) |
+                  (static_cast<uint64_t>(vdesc[1] & 0xFFFFU) << 32);
+        vb_stride = (vdesc[1] >> 16) & 0x3FFFU;
+        vb_num_records = vdesc[2];
+        has_vb = (vb_stride >= 12 && vb_num_records > 0 && is_valid_gpu_ptr(vb_addr, vb_stride));
+    }
+    if (!has_vb) {
+        if (!use_vs_vm) return;
+        vb_num_records = index_count;
+    }
+
+    if (!auto_index) {
+        size_t idx_elem_sz = (m_state.index_type == 1) ? 4U : 2U;
+        if (index_addr == 0 || !is_valid_gpu_ptr(index_addr, static_cast<size_t>(index_count) * idx_elem_sz)) {
+            return;
+        }
+    }
+
+    uint32_t base_vtx = m_state.context_regs[CTX_VGT_INDX_OFFSET];
+    auto fetch_index = [&](uint32_t i) -> uint32_t {
+        if (auto_index) return i + base_vtx;
+        if (m_state.index_type == 1) {
+            return reinterpret_cast<const uint32_t*>(index_addr)[i] + base_vtx;
+        }
+        return static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(index_addr)[i]) + base_vtx;
+    };
+
+    // Extraire V#1..V#5 (Couleur RGBA8, Normale FLOAT3/SNORM4, UV float2/float16x2) si présents dans la table V#
+    uint64_t col_addr  = 0; uint32_t col_stride  = 0; uint32_t col_dfmt  = 0; uint32_t col_nrec  = 0;
+    uint64_t norm_addr = 0; uint32_t norm_stride = 0; uint32_t norm_dfmt = 0; uint32_t norm_nfmt = 7; uint32_t norm_nrec = 0;
+    uint64_t uv_addr   = 0; uint32_t uv_stride   = 0; uint32_t uv_dfmt   = 0; uint32_t uv_nfmt   = 7; uint32_t uv_nrec   = 0;
+    if (has_vb) {
+        for (uint32_t k = 1; k <= 5; ++k) {
+            if (!is_valid_gpu_ptr(vtable_addr + k * 16ULL, 16)) break;
+            const uint32_t* vk = reinterpret_cast<const uint32_t*>(vtable_addr + k * 16ULL);
+            uint64_t a = static_cast<uint64_t>(vk[0]) | (static_cast<uint64_t>(vk[1] & 0xFFFFU) << 32);
+            uint32_t s = (vk[1] >> 16) & 0x3FFFU;
+            uint32_t nr = vk[2];
+            uint32_t d = (vk[3] >> 15) & 0xFU;
+            uint32_t n = (vk[3] >> 12) & 0x7U;
+            if (col_addr == 0 && d == 10 && n == 0 && s >= 4 && is_valid_gpu_ptr(a, s)) {
+                col_addr = a; col_stride = s; col_dfmt = d; col_nrec = nr;
+            } else if (norm_addr == 0 && (((d == 13 || (d == 14 && k == 1)) && n == 7 && s >= 12) || (d == 10 && n == 1 && s >= 4)) && is_valid_gpu_ptr(a, s)) {
+                norm_addr = a; norm_stride = s; norm_dfmt = d; norm_nfmt = n; norm_nrec = nr;
+            } else if (uv_addr == 0 && (d == 11 || d == 13 || d == 14) && s >= 8 && is_valid_gpu_ptr(a, s)) {
+                uv_addr = a; uv_stride = s; uv_dfmt = d; uv_nfmt = n; uv_nrec = nr;
+            } else if (uv_addr == 0 && d == 5 && s >= 4 && is_valid_gpu_ptr(a, s)) {
+                uv_addr = a; uv_stride = s; uv_dfmt = d; uv_nfmt = n; uv_nrec = nr;
+            }
+        }
+    }
+
+    const uint32_t* tex_pixels = nullptr;
+    uint32_t tex_w = 0, tex_h = 0;
+    if (!use_d3d && tsharp_ptr) {
+        tex_pixels = GcnVm::get_decoded_texture(tsharp_ptr, tex_w, tex_h);
+    }
+    bool has_tex = (tex_pixels != nullptr && tex_w > 0 && tex_h > 0);
+
+    // État Blend (CB_BLEND0_CONTROL bit 30) & Depth (DB_DEPTH_CONTROL)
+    uint32_t blend0 = m_state.context_regs[CTX_CB_BLEND0_CONTROL];
+    bool blend_en   = (blend0 & (1U << 30)) != 0;
+    uint32_t depth_ctl = m_state.context_regs[CTX_DB_DEPTH_CONTROL];
+    bool z_test_en  = (depth_ctl & (1U << 1)) != 0;
+    bool z_write_en = (depth_ctl & (1U << 2)) != 0;
+    uint32_t z_func = (depth_ctl >> 4) & 0x7U; // 3=LEQUAL, 6=GEQUAL (Reversed-Z), 7=ALWAYS
+    if (depth_ctl == 0) { z_test_en = true; z_write_en = true; z_func = 3; }
+    if (z_func == 7) z_test_en = false;
+
+    auto zinit_it = std::find(m_zbuf_needs_init_rts.begin(), m_zbuf_needs_init_rts.end(), cb0_base);
+    if (zinit_it != m_zbuf_needs_init_rts.end() && z_test_en) {
+        m_zbuf_needs_init_rts.erase(zinit_it);
+        float z_clear = (z_func == 6 || z_func == 4) ? 0.0f : 1.0f;
+        if (use_d3d) {
+            D3D11Backend::instance().clear_depth(z_clear);
+        } else {
+            std::fill(s_zbuf.begin(), s_zbuf.end(), z_clear);
+        }
+    }
+
+    // Cache plat de sommets (Position clip + UV + Couleur + Normale)
+    struct SimpleVert { float x, y, z, w, u, v, r, g, b, a, nx, ny, nz; };
+    static std::vector<SimpleVert> s_vcache;
+    static std::vector<uint32_t>   s_vstamp;
+    static uint32_t s_draw_stamp = 1;
+    if (++s_draw_stamp == 0) {
+        std::fill(s_vstamp.begin(), s_vstamp.end(), 0);
+        s_draw_stamp = 1;
+    }
+    if (vb_num_records > s_vcache.size() && vb_num_records <= 4194304U) {
+        s_vcache.resize(vb_num_records);
+        s_vstamp.resize(vb_num_records, 0);
+    }
+
+    auto transform_vert = [&](uint32_t v_idx) -> SimpleVert {
+        if (v_idx < s_vcache.size() && s_vstamp[v_idx] == s_draw_stamp) {
+            return s_vcache[v_idx];
+        }
+        SimpleVert sv{0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f};
+        bool vm_ok = false;
+        if (use_vs_vm) {
+            VsOutput vo = GcnVm::run_vertex_shader(m_state, vs_pc, v_idx, 0);
+            if (std::isfinite(vo.pos[3]) && std::fabs(vo.pos[3]) > 1e-6f &&
+                !(vo.pos[0] == 0.0f && vo.pos[1] == 0.0f && vo.pos[2] == 0.0f && vo.pos[3] == 1.0f)) {
+                sv.x = vo.pos[0]; sv.y = vo.pos[1]; sv.z = vo.pos[2]; sv.w = vo.pos[3];
+                if (!uv_addr && std::isfinite(vo.params[0][0]) && std::isfinite(vo.params[0][1])) {
+                    sv.u = vo.params[0][0];
+                    sv.v = vo.params[0][1];
+                }
+                vm_ok = true;
+            }
+        }
+        if (!vm_ok && has_vb) {
+            uint64_t p_addr = vb_addr + static_cast<uint64_t>(v_idx) * vb_stride;
+            if (is_valid_gpu_ptr(p_addr, 12)) {
+                const float* p = reinterpret_cast<const float*>(p_addr);
+                float x = p[0], y = p[1], z = p[2];
+                if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) {
+                    if (has_mvp) {
+                        float wx = m_obj[0]*x + m_obj[4]*y + m_obj[8]*z  + m_obj[12];
+                        float wy = m_obj[1]*x + m_obj[5]*y + m_obj[9]*z  + m_obj[13];
+                        float wz = m_obj[2]*x + m_obj[6]*y + m_obj[10]*z + m_obj[14];
+                        float ww = m_obj[3]*x + m_obj[7]*y + m_obj[11]*z + m_obj[15];
+                        sv.x = m_vp[0]*wx + m_vp[4]*wy + m_vp[8]*wz  + m_vp[12]*ww;
+                        sv.y = m_vp[1]*wx + m_vp[5]*wy + m_vp[9]*wz  + m_vp[13]*ww;
+                        sv.z = m_vp[2]*wx + m_vp[6]*wy + m_vp[10]*wz + m_vp[14]*ww;
+                        sv.w = m_vp[3]*wx + m_vp[7]*wy + m_vp[11]*wz + m_vp[15]*ww;
+                    } else {
+                        sv.x = x; sv.y = y; sv.z = z; sv.w = 1.0f;
+                    }
+                }
+            }
+        }
+        if (uv_addr && (uv_nrec == 0 || v_idx < uv_nrec)) {
+            uint64_t ua = uv_addr + static_cast<uint64_t>(v_idx) * uv_stride;
+            if ((uv_dfmt == 11 || uv_dfmt == 13 || uv_dfmt == 14) && is_valid_gpu_ptr(ua, 8)) {
+                const float* uv = reinterpret_cast<const float*>(ua);
+                if (std::isfinite(uv[0]) && std::isfinite(uv[1])) { sv.u = uv[0]; sv.v = uv[1]; }
+            } else if (uv_dfmt == 5 && is_valid_gpu_ptr(ua, 4)) {
+                const uint16_t* uv = reinterpret_cast<const uint16_t*>(ua);
+                auto decode_u16 = [uv_nfmt](uint16_t h) -> float {
+                    if (uv_nfmt == 0) return static_cast<float>(h) / 65535.0f;
+                    if (uv_nfmt == 1) return static_cast<float>(static_cast<int16_t>(h)) / 32767.0f;
+                    uint32_t sign = (h & 0x8000U) << 16;
+                    uint32_t exp  = (h >> 10) & 0x1FU;
+                    uint32_t mant = h & 0x3FFU;
+                    uint32_t bits = 0;
+                    if (exp == 0) {
+                        if (mant == 0) bits = sign;
+                        else {
+                            exp = 113;
+                            while ((mant & 0x400U) == 0) { mant <<= 1; --exp; }
+                            mant &= 0x3FFU;
+                            bits = sign | (exp << 23) | (mant << 13);
+                        }
+                    } else if (exp == 31) {
+                        bits = sign | 0x7F800000U | (mant << 13);
+                    } else {
+                        bits = sign | ((exp + 112U) << 23) | (mant << 13);
+                    }
+                    float f;
+                    std::memcpy(&f, &bits, 4);
+                    return f;
+                };
+                float u = decode_u16(uv[0]), v = decode_u16(uv[1]);
+                if (std::isfinite(u) && std::isfinite(v)) { sv.u = u; sv.v = v; }
+            }
+        }
+        if (col_addr && col_dfmt == 10 && (col_nrec == 0 || v_idx < col_nrec)) {
+            uint64_t ca = col_addr + static_cast<uint64_t>(v_idx) * col_stride;
+            if (is_valid_gpu_ptr(ca, 4)) {
+                const uint8_t* c = reinterpret_cast<const uint8_t*>(ca);
+                sv.r = c[0] / 255.0f; sv.g = c[1] / 255.0f; sv.b = c[2] / 255.0f; sv.a = c[3] / 255.0f;
+            }
+        }
+        if (norm_addr && (norm_nrec == 0 || v_idx < norm_nrec)) {
+            uint64_t na = norm_addr + static_cast<uint64_t>(v_idx) * norm_stride;
+            float lx = 0.0f, ly = 0.0f, lz = 0.0f;
+            if ((norm_dfmt == 13 || norm_dfmt == 14) && is_valid_gpu_ptr(na, 12)) {
+                const float* n = reinterpret_cast<const float*>(na);
+                if (std::isfinite(n[0]) && std::isfinite(n[1]) && std::isfinite(n[2])) {
+                    lx = n[0]; ly = n[1]; lz = n[2];
+                }
+            } else if (norm_dfmt == 10 && norm_nfmt == 1 && is_valid_gpu_ptr(na, 4)) {
+                const int8_t* n = reinterpret_cast<const int8_t*>(na);
+                lx = n[0] / 127.0f; ly = n[1] / 127.0f; lz = n[2] / 127.0f;
+            }
+            if (has_mvp) {
+                sv.nx = m_obj[0]*lx + m_obj[4]*ly + m_obj[8]*lz;
+                sv.ny = m_obj[1]*lx + m_obj[5]*ly + m_obj[9]*lz;
+                sv.nz = m_obj[2]*lx + m_obj[6]*ly + m_obj[10]*lz;
+            } else {
+                sv.nx = lx; sv.ny = ly; sv.nz = lz;
+            }
+        }
+        if (v_idx < s_vcache.size()) {
+            s_vcache[v_idx] = sv;
+            s_vstamp[v_idx] = s_draw_stamp;
+        }
+        return sv;
+    };
+
+    uint32_t h = static_cast<uint32_t>(m_state.total_draws * 2654435761U);
+    uint8_t base_r = 80 + ((h >> 0) & 0x9F);
+    uint8_t base_g = 80 + ((h >> 8) & 0x9F);
+    uint8_t base_b = 80 + ((h >> 16) & 0x9F);
+
+    float zscale = 1.0f, zoffset = 0.0f;
+    std::memcpy(&zscale,  &m_state.context_regs[CTX_PA_SC_VPORT_ZSCALE_0], 4);
+    std::memcpy(&zoffset, &m_state.context_regs[CTX_PA_SC_VPORT_ZOFFSET_0], 4);
+    const bool gl_clip_z = (std::isfinite(zscale) && std::isfinite(zoffset) &&
+                            std::fabs(zscale - 0.5f) < 0.01f && std::fabs(zoffset - 0.5f) < 0.01f);
+
+    // Reconstruit les 4 coins (a, b, c, v3) d'un RECTLIST à partir de 3 sommets
+    auto build_rect_quad = [](const SimpleVert& v0, const SimpleVert& v1, const SimpleVert& v2,
+                              SimpleVert& a, SimpleVert& b, SimpleVert& c, SimpleVert& v3) {
+        float d0 = std::fabs((v1.x - v0.x)*(v2.x - v0.x) + (v1.y - v0.y)*(v2.y - v0.y));
+        float d1 = std::fabs((v0.x - v1.x)*(v2.x - v1.x) + (v0.y - v1.y)*(v2.y - v1.y));
+        float d2 = std::fabs((v0.x - v2.x)*(v1.x - v2.x) + (v0.y - v2.y)*(v1.y - v2.y));
+        if (d0 <= d1 && d0 <= d2) {
+            a = v0; b = v1; c = v2;
+        } else if (d1 <= d0 && d1 <= d2) {
+            a = v1; b = v0; c = v2;
+        } else {
+            a = v2; b = v0; c = v1;
+        }
+        v3 = SimpleVert{
+            b.x + c.x - a.x, b.y + c.y - a.y, b.z + c.z - a.z, b.w + c.w - a.w,
+            b.u + c.u - a.u, b.v + c.v - a.v,
+            std::clamp(b.r + c.r - a.r, 0.0f, 1.0f),
+            std::clamp(b.g + c.g - a.g, 0.0f, 1.0f),
+            std::clamp(b.b + c.b - a.b, 0.0f, 1.0f),
+            std::clamp(b.a + c.a - a.a, 0.0f, 1.0f),
+            b.nx + c.nx - a.nx, b.ny + c.ny - a.ny, b.nz + c.nz - a.nz
+        };
+    };
+
+    const uint32_t raw_tris = (prim == 4)  ? (index_count / 3U)
+                            : (prim == 17) ? ((index_count / 3U) * 2U)
+                                           : (index_count - 2U);
+    const uint32_t num_tris = std::min<uint32_t>(raw_tris, 2000000U);
+
+    auto get_tri_indices = [&](uint32_t t, uint32_t& i0, uint32_t& i1, uint32_t& i2) {
+        if (prim == 5) { // TRIFAN
+            i0 = fetch_index(0);
+            i1 = fetch_index(t + 1);
+            i2 = fetch_index(t + 2);
+        } else if (prim == 6) { // TRISTRIP
+            if ((t & 1U) == 0) {
+                i0 = fetch_index(t + 0);
+                i1 = fetch_index(t + 1);
+                i2 = fetch_index(t + 2);
+            } else {
+                i0 = fetch_index(t + 1);
+                i1 = fetch_index(t + 0);
+                i2 = fetch_index(t + 2);
+            }
+        } else { // TRILIST
+            i0 = fetch_index(t * 3 + 0);
+            i1 = fetch_index(t * 3 + 1);
+            i2 = fetch_index(t * 3 + 2);
+        }
+    };
+
+    const bool color_write_en = (m_state.context_regs[CTX_CB_TARGET_MASK] & 0xFU) != 0;
+
+    // Fast-path GPU matériel Direct3D 11
+    if (use_d3d) {
+        static std::vector<D3D11Vertex> s_d3d_verts;
+        s_d3d_verts.clear();
+        s_d3d_verts.reserve(static_cast<size_t>(num_tris) * 3U);
+
+        const float dr = base_r / 255.0f, dg = base_g / 255.0f, db = base_b / 255.0f;
+        if (prim == 17) {
+            const uint32_t num_rects = std::min<uint32_t>(index_count / 3U, 1000000U);
+            for (uint32_t r = 0; r < num_rects; ++r) {
+                uint32_t i0 = fetch_index(r * 3U + 0U);
+                uint32_t i1 = fetch_index(r * 3U + 1U);
+                uint32_t i2 = fetch_index(r * 3U + 2U);
+                if (i0 >= vb_num_records || i1 >= vb_num_records || i2 >= vb_num_records) continue;
+                SimpleVert a{}, b{}, c{}, v3{};
+                build_rect_quad(transform_vert(i0), transform_vert(i1), transform_vert(i2), a, b, c, v3);
+                if (gl_clip_z) {
+                    a.z = (a.z + a.w) * 0.5f; b.z = (b.z + b.w) * 0.5f;
+                    c.z = (c.z + c.w) * 0.5f; v3.z = (v3.z + v3.w) * 0.5f;
+                }
+                s_d3d_verts.push_back({a.x, a.y, a.z, a.w, a.u, a.v, a.r, a.g, a.b, a.a, 0.0f, 0.0f, 0.0f});
+                s_d3d_verts.push_back({b.x, b.y, b.z, b.w, b.u, b.v, b.r, b.g, b.b, b.a, 0.0f, 0.0f, 0.0f});
+                s_d3d_verts.push_back({c.x, c.y, c.z, c.w, c.u, c.v, c.r, c.g, c.b, c.a, 0.0f, 0.0f, 0.0f});
+                s_d3d_verts.push_back({b.x, b.y, b.z, b.w, b.u, b.v, b.r, b.g, b.b, b.a, 0.0f, 0.0f, 0.0f});
+                s_d3d_verts.push_back({v3.x, v3.y, v3.z, v3.w, v3.u, v3.v, v3.r, v3.g, v3.b, v3.a, 0.0f, 0.0f, 0.0f});
+                s_d3d_verts.push_back({c.x, c.y, c.z, c.w, c.u, c.v, c.r, c.g, c.b, c.a, 0.0f, 0.0f, 0.0f});
+            }
+        } else {
+            for (uint32_t t = 0; t < num_tris; ++t) {
+                uint32_t i0 = 0, i1 = 0, i2 = 0;
+                get_tri_indices(t, i0, i1, i2);
+                if (i0 >= vb_num_records || i1 >= vb_num_records || i2 >= vb_num_records) continue;
+
+                SimpleVert v0 = transform_vert(i0);
+                SimpleVert v1 = transform_vert(i1);
+                SimpleVert v2 = transform_vert(i2);
+                if (gl_clip_z) {
+                    v0.z = (v0.z + v0.w) * 0.5f;
+                    v1.z = (v1.z + v1.w) * 0.5f;
+                    v2.z = (v2.z + v2.w) * 0.5f;
+                }
+                if (!tsharp_ptr) {
+                    v0.r *= dr; v0.g *= dg; v0.b *= db;
+                    v1.r *= dr; v1.g *= dg; v1.b *= db;
+                    v2.r *= dr; v2.g *= dg; v2.b *= db;
+                }
+                s_d3d_verts.push_back({v0.x, v0.y, v0.z, v0.w, v0.u, v0.v, v0.r, v0.g, v0.b, v0.a, v0.nx, v0.ny, v0.nz});
+                s_d3d_verts.push_back({v1.x, v1.y, v1.z, v1.w, v1.u, v1.v, v1.r, v1.g, v1.b, v1.a, v1.nx, v1.ny, v1.nz});
+                s_d3d_verts.push_back({v2.x, v2.y, v2.z, v2.w, v2.u, v2.v, v2.r, v2.g, v2.b, v2.a, v2.nx, v2.ny, v2.nz});
+            }
+        }
+        if (!s_d3d_verts.empty()) {
+            int sc_rect[4]{};
+            const int* sc_ptr = nullptr;
+            uint32_t wtl = m_state.context_regs[CTX_PA_SC_WINDOW_SCISSOR_TL];
+            uint32_t wbr = m_state.context_regs[CTX_PA_SC_WINDOW_SCISSOR_BR];
+            int sl = static_cast<int>(wtl & 0x7FFFU);
+            int st = static_cast<int>((wtl >> 16) & 0x7FFFU);
+            int sr = static_cast<int>(wbr & 0x7FFFU);
+            int sb = static_cast<int>((wbr >> 16) & 0x7FFFU);
+            if (sr > sl && sb > st) {
+                int vp_w = static_cast<int>(std::lround(std::fabs(xscale) * 2.0f));
+                int vp_h = static_cast<int>(std::lround(std::fabs(yscale) * 2.0f));
+                if (is_disp && vp_w > 0 && vp_h > 0 && (vp_w != 1280 || vp_h != 720)) {
+                    sl = (sl * 1280) / vp_w;
+                    sr = (sr * 1280) / vp_w;
+                    st = (st * 720)  / vp_h;
+                    sb = (sb * 720)  / vp_h;
+                }
+                sc_rect[0] = sl; sc_rect[1] = st; sc_rect[2] = sr; sc_rect[3] = sb;
+                sc_ptr = sc_rect;
+            }
+            D3D11Backend::instance().draw_triangles(
+                s_d3d_verts.data(),
+                static_cast<uint32_t>(s_d3d_verts.size()),
+                tsharp_ptr,
+                blend_en,
+                z_test_en,
+                z_write_en,
+                z_func,
+                tsharp_uv_ptr,
+                color_write_en,
+                sc_ptr,
+                blend0,
+                m_state.context_regs[CTX_PA_SU_SC_MODE_CNTL] & 0x7U
+            );
+        }
+        return;
+    }
+
+    // Fallback rasterizer CPU (1920x1080)
+    int sc_min_x = 0, sc_min_y = 0, sc_max_x = 1919, sc_max_y = 1079;
+    {
+        uint32_t wtl = m_state.context_regs[CTX_PA_SC_WINDOW_SCISSOR_TL];
+        uint32_t wbr = m_state.context_regs[CTX_PA_SC_WINDOW_SCISSOR_BR];
+        int sl = static_cast<int>(wtl & 0x7FFFU);
+        int st = static_cast<int>((wtl >> 16) & 0x7FFFU);
+        int sr = static_cast<int>(wbr & 0x7FFFU);
+        int sb = static_cast<int>((wbr >> 16) & 0x7FFFU);
+        if (sr > sl && sb > st) {
+            sc_min_x = std::clamp(sl, 0, 1919);
+            sc_min_y = std::clamp(st, 0, 1079);
+            sc_max_x = std::clamp(sr - 1, sc_min_x, 1919);
+            sc_max_y = std::clamp(sb - 1, sc_min_y, 1079);
+        }
+    }
+
+    auto raster_tri = [&](SimpleVert v0, SimpleVert v1, SimpleVert v2, uint32_t i0, uint32_t i1, uint32_t i2) {
+        if (gl_clip_z) {
+            v0.z = (v0.z + v0.w) * 0.5f;
+            v1.z = (v1.z + v1.w) * 0.5f;
+            v2.z = (v2.z + v2.w) * 0.5f;
+        }
+        if (v0.w <= 0.01f || v1.w <= 0.01f || v2.w <= 0.01f) return;
+
+        float iw0 = 1.0f / v0.w, iw1 = 1.0f / v1.w, iw2 = 1.0f / v2.w;
+        float ndc_z0 = v0.z * iw0, ndc_z1 = v1.z * iw1, ndc_z2 = v2.z * iw2;
+        if (ndc_z0 < 0.0f || ndc_z0 > 1.0f || ndc_z1 < 0.0f || ndc_z1 > 1.0f || ndc_z2 < 0.0f || ndc_z2 > 1.0f) {
+            return;
+        }
+
+        float x0 = xoff + (v0.x * iw0) * xscale;
+        float y0 = yoff + (v0.y * iw0) * yscale;
+        float x1 = xoff + (v1.x * iw1) * xscale;
+        float y1 = yoff + (v1.y * iw1) * yscale;
+        float x2 = xoff + (v2.x * iw2) * xscale;
+        float y2 = yoff + (v2.y * iw2) * yscale;
+
+        int min_x = std::max(sc_min_x, static_cast<int>(std::floor(std::min({x0, x1, x2}))));
+        int max_x = std::min(sc_max_x, static_cast<int>(std::ceil(std::max({x0, x1, x2}))));
+        int min_y = std::max(sc_min_y, static_cast<int>(std::floor(std::min({y0, y1, y2}))));
+        int max_y = std::min(sc_max_y, static_cast<int>(std::ceil(std::max({y0, y1, y2}))));
+        if (min_x > max_x || min_y > max_y) return;
+
+        float area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+        if (std::fabs(area) < 0.01f) return;
+        float inv_area = 1.0f / area;
+
+        // Ombrage directionnel si pas de texture
+        uint32_t flat_col = 0xFF000000U;
+        if (!has_tex) {
+            float shade = 0.55f;
+            if (has_vb) {
+                uint64_t a0 = vb_addr + static_cast<uint64_t>(i0) * vb_stride;
+                uint64_t a1 = vb_addr + static_cast<uint64_t>(i1) * vb_stride;
+                uint64_t a2 = vb_addr + static_cast<uint64_t>(i2) * vb_stride;
+                if (is_valid_gpu_ptr(a0, 12) && is_valid_gpu_ptr(a1, 12) && is_valid_gpu_ptr(a2, 12)) {
+                    const float* p0 = reinterpret_cast<const float*>(a0);
+                    const float* p1 = reinterpret_cast<const float*>(a1);
+                    const float* p2 = reinterpret_cast<const float*>(a2);
+                    float ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
+                    float vx = p2[0] - p0[0], vy = p2[1] - p0[1], vz = p2[2] - p0[2];
+                    float nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+                    float nlen = std::sqrt(nx * nx + ny * ny + nz * nz);
+                    if (nlen > 1e-6f) {
+                        shade = 0.35f + 0.65f * std::min(1.0f, std::fabs((nx * 0.3f + ny * 0.7f + nz * 0.6f) / nlen));
+                    }
+                }
+            }
+            flat_col = 0xFF000000U |
+                       (static_cast<uint32_t>(base_b * shade) << 16) |
+                       (static_cast<uint32_t>(base_g * shade) << 8) |
+                       static_cast<uint32_t>(base_r * shade);
+        }
+
+        // Rendu 1x1 net pour les scènes légères / 2D, 2x2 pour les très grands triangles 3D
+        int bw = max_x - min_x;
+        int bh = max_y - min_y;
+        int step_xy = (index_count <= 2000) ? 1 : ((bw > 96 || bh > 96) ? 2 : 1);
+
+        const float dx01 = x1 - x0, dy01 = y1 - y0;
+        const float dx12 = x2 - x1, dy12 = y2 - y1;
+        const float dx20 = x0 - x2, dy20 = y0 - y2;
+        const float dw0_dx = -dy01 * inv_area * step_xy, dw0_dy = dx01 * inv_area * step_xy;
+        const float dw1_dx = -dy12 * inv_area * step_xy, dw1_dy = dx12 * inv_area * step_xy;
+        const float dw2_dx = -dy20 * inv_area * step_xy, dw2_dy = dx20 * inv_area * step_xy;
+        const float start_fx = static_cast<float>(min_x) + 0.5f;
+        const float start_fy = static_cast<float>(min_y) + 0.5f;
+        float row_w0 = (dx01 * (start_fy - y0) - dy01 * (start_fx - x0)) * inv_area;
+        float row_w1 = (dx12 * (start_fy - y1) - dy12 * (start_fx - x1)) * inv_area;
+        float row_w2 = (dx20 * (start_fy - y2) - dy20 * (start_fx - x2)) * inv_area;
+
+        const bool affine_uv = (std::fabs(iw0 - iw1) < 1e-4f && std::fabs(iw0 - iw2) < 1e-4f);
+        const bool uniform_vcol = (v0.r == v1.r && v0.r == v2.r && v0.g == v1.g && v0.g == v2.g &&
+                                   v0.b == v1.b && v0.b == v2.b && v0.a == v1.a && v0.a == v2.a);
+        const uint32_t ur0 = static_cast<uint32_t>(std::clamp(v0.r, 0.0f, 1.0f) * 255.0f);
+        const uint32_t ug0 = static_cast<uint32_t>(std::clamp(v0.g, 0.0f, 1.0f) * 255.0f);
+        const uint32_t ub0 = static_cast<uint32_t>(std::clamp(v0.b, 0.0f, 1.0f) * 255.0f);
+        const uint32_t ua0 = static_cast<uint32_t>(std::clamp(v0.a, 0.0f, 1.0f) * 255.0f);
+        const float ftex_w = static_cast<float>(tex_w);
+        const float ftex_h = static_cast<float>(tex_h);
+
+        for (int py = min_y; py <= max_y; py += step_xy) {
+            float w0 = row_w0, w1 = row_w1, w2 = row_w2;
+            for (int px = min_x; px <= max_x; px += step_xy) {
+                if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
+                    float z = w1 * ndc_z0 + w2 * ndc_z1 + w0 * ndc_z2;
+                    size_t pidx = static_cast<size_t>(py) * 1920U + static_cast<size_t>(px);
+                    bool z_pass = !z_test_en || eval_z_test(z_func, z, s_zbuf[pidx]);
+                    if (z_pass) {
+                        uint32_t out_col = flat_col;
+                        bool skip_pix = false;
+                        if (has_tex) {
+                            float u, v;
+                            uint32_t vr = ur0, vg = ug0, vb = ub0, va = ua0;
+                            if (affine_uv) {
+                                u = w1 * v0.u + w2 * v1.u + w0 * v2.u;
+                                v = w1 * v0.v + w2 * v1.v + w0 * v2.v;
+                                if (!uniform_vcol) {
+                                    vr = static_cast<uint32_t>(std::clamp(w1 * v0.r + w2 * v1.r + w0 * v2.r, 0.0f, 1.0f) * 255.0f);
+                                    vg = static_cast<uint32_t>(std::clamp(w1 * v0.g + w2 * v1.g + w0 * v2.g, 0.0f, 1.0f) * 255.0f);
+                                    vb = static_cast<uint32_t>(std::clamp(w1 * v0.b + w2 * v1.b + w0 * v2.b, 0.0f, 1.0f) * 255.0f);
+                                    va = static_cast<uint32_t>(std::clamp(w1 * v0.a + w2 * v1.a + w0 * v2.a, 0.0f, 1.0f) * 255.0f);
+                                }
+                            } else {
+                                float inv_wi = w1 * iw0 + w2 * iw1 + w0 * iw2;
+                                float wi = (inv_wi > 1e-6f) ? (1.0f / inv_wi) : 1.0f;
+                                u = (w1 * v0.u * iw0 + w2 * v1.u * iw1 + w0 * v2.u * iw2) * wi;
+                                v = (w1 * v0.v * iw0 + w2 * v1.v * iw1 + w0 * v2.v * iw2) * wi;
+                                if (!uniform_vcol) {
+                                    vr = static_cast<uint32_t>(std::clamp((w1 * v0.r * iw0 + w2 * v1.r * iw1 + w0 * v2.r * iw2) * wi, 0.0f, 1.0f) * 255.0f);
+                                    vg = static_cast<uint32_t>(std::clamp((w1 * v0.g * iw0 + w2 * v1.g * iw1 + w0 * v2.g * iw2) * wi, 0.0f, 1.0f) * 255.0f);
+                                    vb = static_cast<uint32_t>(std::clamp((w1 * v0.b * iw0 + w2 * v1.b * iw1 + w0 * v2.b * iw2) * wi, 0.0f, 1.0f) * 255.0f);
+                                    va = static_cast<uint32_t>(std::clamp((w1 * v0.a * iw0 + w2 * v1.a * iw1 + w0 * v2.a * iw2) * wi, 0.0f, 1.0f) * 255.0f);
+                                }
+                            }
+                            u = std::isfinite(u) ? (u - std::floor(u)) : 0.0f;
+                            v = std::isfinite(v) ? (v - std::floor(v)) : 0.0f;
+                            uint32_t tx = std::min(tex_w - 1U, static_cast<uint32_t>(std::clamp(u, 0.0f, 0.999999f) * ftex_w));
+                            uint32_t ty = std::min(tex_h - 1U, static_cast<uint32_t>(std::clamp(v, 0.0f, 0.999999f) * ftex_h));
+                            uint32_t tc = tex_pixels[static_cast<size_t>(ty) * tex_w + tx];
+
+                            uint32_t r = ((tc & 0xFFU) * vr + 127U) / 255U;
+                            uint32_t g = (((tc >> 8) & 0xFFU) * vg + 127U) / 255U;
+                            uint32_t b = (((tc >> 16) & 0xFFU) * vb + 127U) / 255U;
+                            uint32_t a = (((tc >> 24) & 0xFFU) * va + 127U) / 255U;
+
+                            if (blend_en) {
+                                if (a < 3U) {
+                                    skip_pix = true;
+                                } else if (a < 252U) {
+                                    uint32_t dst = fb[pidx];
+                                    uint32_t ia = 255U - a;
+                                    r = (r * a + (dst & 0xFFU) * ia + 127U) / 255U;
+                                    g = (g * a + ((dst >> 8) & 0xFFU) * ia + 127U) / 255U;
+                                    b = (b * a + ((dst >> 16) & 0xFFU) * ia + 127U) / 255U;
+                                }
+                            }
+                            out_col = (a << 24) | (b << 16) | (g << 8) | r;
+                        }
+                        if (!skip_pix) {
+                            if (step_xy == 1) {
+                                if (z_write_en) s_zbuf[pidx] = z;
+                                if (color_write_en) fb[pidx] = out_col;
+                            } else {
+                                for (int sy = 0; sy < step_xy && (py + sy) <= max_y; ++sy) {
+                                    for (int sx = 0; sx < step_xy && (px + sx) <= max_x; ++sx) {
+                                        size_t dst_idx = static_cast<size_t>(py + sy) * 1920U + static_cast<size_t>(px + sx);
+                                        if (z_write_en) s_zbuf[dst_idx] = z;
+                                        if (color_write_en) fb[dst_idx] = out_col;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                w0 += dw0_dx; w1 += dw1_dx; w2 += dw2_dx;
+            }
+            row_w0 += dw0_dy; row_w1 += dw1_dy; row_w2 += dw2_dy;
+        }
+    };
+
+    if (prim == 17) {
+        const uint32_t num_rects = std::min<uint32_t>(index_count / 3U, 1000000U);
+        for (uint32_t r = 0; r < num_rects; ++r) {
+            uint32_t i0 = fetch_index(r * 3U + 0U);
+            uint32_t i1 = fetch_index(r * 3U + 1U);
+            uint32_t i2 = fetch_index(r * 3U + 2U);
+            if (i0 >= vb_num_records || i1 >= vb_num_records || i2 >= vb_num_records) continue;
+            SimpleVert a{}, b{}, c{}, v3{};
+            build_rect_quad(transform_vert(i0), transform_vert(i1), transform_vert(i2), a, b, c, v3);
+            raster_tri(a, b, c, i0, i1, i2);
+            raster_tri(b, v3, c, i1, i2, i0);
+        }
+    } else {
+        for (uint32_t t = 0; t < num_tris; ++t) {
+            uint32_t i0 = 0, i1 = 0, i2 = 0;
+            get_tri_indices(t, i0, i1, i2);
+            if (i0 >= vb_num_records || i1 >= vb_num_records || i2 >= vb_num_records) continue;
+            raster_tri(transform_vert(i0), transform_vert(i1), transform_vert(i2), i0, i1, i2);
+        }
+    }
+}
+
+} // namespace Kernel

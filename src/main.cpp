@@ -1,0 +1,509 @@
+#include "kernel/memory.h"
+#include "kernel/syscalls.h"
+#include "loader/loader.h"
+#include <iostream>
+#include <fstream>
+#include <iomanip>
+#include <vector>
+#include <cstring>
+#include <cstdio>
+#include <chrono>
+
+// Flux fichier global dans le dossier de la ROM chargee
+static std::ofstream g_log_file;
+
+// Duplique std::cout et std::cerr vers la console ET vers le fichier .log
+class TeeStreambuf : public std::streambuf {
+public:
+    TeeStreambuf(std::streambuf* console_buf, std::streambuf* file_buf)
+        : console_buf_(console_buf), file_buf_(file_buf) {}
+
+protected:
+    int overflow(int c) override {
+        if (c == EOF) return !EOF;
+        char ch = static_cast<char>(c);
+        if (console_buf_ && console_buf_->sputc(ch) == EOF) return EOF;
+        if (file_buf_) {
+            file_buf_->sputc(ch);
+            if (ch == '\n') {
+                file_buf_->pubsync(); // Flush immediat a chaque ligne (anti-perte sur crash)
+            }
+        }
+        return c;
+    }
+
+    int sync() override {
+        int r1 = console_buf_ ? console_buf_->pubsync() : 0;
+        int r2 = file_buf_ ? file_buf_->pubsync() : 0;
+        return (r1 == 0 && r2 == 0) ? 0 : -1;
+    }
+
+private:
+    std::streambuf* console_buf_;
+    std::streambuf* file_buf_;
+};
+
+#define LOG_INFO(tag, msg) \
+    std::cout << "[" << tag << "] " << msg << "\n"
+
+#define LOG_HEX(tag, label, val) \
+    std::cout << "[" << tag << "] " << label << " : 0x" << std::hex << (val) << std::dec << "\n"
+
+#define LOG_ERR(tag, msg) \
+    std::cerr << "[" << tag << "][ERREUR] " << msg << "\n"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <atomic>
+
+static std::atomic<uint64_t> g_veh_fs_restore_count{0};
+
+static LONG WINAPI crash_handler(EXCEPTION_POINTERS* ep) {
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+
+    // Laisser passer silencieusement les exceptions C++ (MSVC/MinGW), SetThreadName (0x406D1388) et logs de debug Windows
+    if (code == 0xE06D7363 || code == 0x20474343 || code == 0x21474343 ||
+        code == 0xE0474343 || code == 0x40010006 || code == 0x4001000A || code == 0x406D1388) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    if (code == EXCEPTION_STACK_OVERFLOW) {
+        std::cerr << "[VEH] STACK OVERFLOW RIP=0x" << std::hex << ep->ContextRecord->Rip << " RSP=0x" << ep->ContextRecord->Rsp << std::dec << "\n";
+        std::cerr.flush();
+    }
+    // Restauration rapide et silencieuse de FS_BASE (aucune E/S ici)
+    if (code == EXCEPTION_ACCESS_VIOLATION) {
+        uintptr_t target_tcb = Kernel::t_tcb_addr ? Kernel::t_tcb_addr : Kernel::g_main_tcb_addr;
+        if (target_tcb != 0 && Kernel::get_current_fs_base() == 0) {
+            Kernel::set_current_fs_base(target_tcb);
+            if (Kernel::get_current_fs_base() == target_tcb) {
+                g_veh_fs_restore_count.fetch_add(1, std::memory_order_relaxed);
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+        }
+    }
+
+    // Émulation SSE4a (AMD Jaguar PS4) : INSERTQ (F2 0F 78 modrm ib ib) & EXTRQ (66 0F 78 modrm ib ib)
+    if (code == EXCEPTION_ILLEGAL_INSTRUCTION) {
+        const uint8_t* ip = reinterpret_cast<const uint8_t*>(ep->ContextRecord->Rip);
+        if ((ip[0] == 0xF2 || ip[0] == 0x66) && ip[1] == 0x0F && ip[2] == 0x78 && ((ip[3] & 0xC0) == 0xC0)) {
+            M128A* xmms = &ep->ContextRecord->Xmm0;
+            uint8_t modrm = ip[3];
+            uint8_t dst_reg = (modrm >> 3) & 7;
+            uint8_t src_reg = modrm & 7;
+            uint8_t len = ip[4] & 0x3F;
+            uint8_t idx = ip[5] & 0x3F;
+            uint64_t mask = (len == 0) ? ~0ULL : ((1ULL << len) - 1ULL);
+            if (ip[0] == 0xF2) { // INSERTQ xmm_dst, xmm_src, len, idx
+                uint64_t dst_lo = xmms[dst_reg].Low;
+                uint64_t src_lo = xmms[src_reg].Low & mask;
+                dst_lo = (dst_lo & ~(mask << idx)) | (src_lo << idx);
+                xmms[dst_reg].Low = dst_lo;
+            } else { // EXTRQ xmm_dst, len, idx (src_reg == dst_reg)
+                uint64_t dst_lo = xmms[src_reg].Low;
+                xmms[src_reg].Low = (dst_lo >> idx) & mask;
+            }
+            ep->ContextRecord->Rip += 6;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+
+    // Ecrit a la fois dans la console et dans <rom>.log grace a TeeStreambuf
+    std::cerr << "\n=================== CRASH DETECTE ===================\n";
+    std::cerr << "  Code Exception   : 0x" << std::hex << code << std::dec << "\n";
+    std::cerr << "  Adresse RIP      : 0x" << std::hex << ep->ContextRecord->Rip << std::dec;
+    if (Kernel::SyscallManager::instance() && Kernel::SyscallManager::instance()->get_module_loader()) {
+        if (const auto* m = Kernel::SyscallManager::instance()->get_module_loader()->find_module_by_addr(ep->ContextRecord->Rip)) {
+            std::cerr << " (" << m->name << "+0x" << std::hex << (ep->ContextRecord->Rip - m->base_address) << std::dec << ")";
+        }
+    }
+    std::cerr << "\n";
+    MEMORY_BASIC_INFORMATION mbi_rip{};
+    if (ep->ContextRecord->Rip >= 0x10000 &&
+        VirtualQuery(reinterpret_cast<const void*>(ep->ContextRecord->Rip - 16), &mbi_rip, sizeof(mbi_rip)) &&
+        mbi_rip.State == MEM_COMMIT) {
+        const uint8_t* ip = reinterpret_cast<const uint8_t*>(ep->ContextRecord->Rip);
+        std::cerr << "  Bytes @ RIP-16   : ";
+        for (int k = -16; k < 16; ++k) {
+            if (k == 0) std::cerr << "| ";
+            std::cerr << std::setw(2) << std::setfill('0') << std::hex << (int)ip[k] << " ";
+        }
+        std::cerr << std::dec << "\n";
+    }
+    std::cerr << "  RSP              : 0x" << std::hex << ep->ContextRecord->Rsp << std::dec << "\n";
+    std::cerr << "  FS_BASE actuel   : 0x" << std::hex << Kernel::get_current_fs_base() << std::dec << "\n";
+    std::cerr << "  Restaurations FS : " << g_veh_fs_restore_count.load(std::memory_order_relaxed) << "\n";
+    std::cerr << "  RAX              : 0x" << std::hex << ep->ContextRecord->Rax << std::dec << "\n";
+    std::cerr << "  RBX              : 0x" << std::hex << ep->ContextRecord->Rbx << std::dec << "\n";
+    std::cerr << "  RCX              : 0x" << std::hex << ep->ContextRecord->Rcx << std::dec << "\n";
+    std::cerr << "  RDX              : 0x" << std::hex << ep->ContextRecord->Rdx << std::dec << "\n";
+    std::cerr << "  RSI              : 0x" << std::hex << ep->ContextRecord->Rsi << std::dec << "\n";
+    std::cerr << "  RDI              : 0x" << std::hex << ep->ContextRecord->Rdi << std::dec << "\n";
+    std::cerr << "  RBP              : 0x" << std::hex << ep->ContextRecord->Rbp << std::dec << "\n";
+    std::cerr << "  R12 / R14 / R15  : 0x" << std::hex << ep->ContextRecord->R12
+              << " / 0x" << ep->ContextRecord->R14
+              << " / 0x" << ep->ContextRecord->R15 << std::dec << "\n";
+    auto try_str = [&](const char* lbl, uint64_t ptr) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (ptr >= 0x10000 && VirtualQuery(reinterpret_cast<const void*>(ptr), &mbi, sizeof(mbi)) &&
+            mbi.State == MEM_COMMIT && (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE))) {
+            const char* s = reinterpret_cast<const char*>(ptr);
+            std::string out;
+            for (int i = 0; i < 96 && s[i] >= 0x20 && s[i] < 0x7F; ++i) out.push_back(s[i]);
+            if (out.size() >= 4) std::cerr << "  " << lbl << " str      : \"" << out << "\"\n";
+        }
+    };
+    try_str("RDI", ep->ContextRecord->Rdi);
+    try_str("R15", ep->ContextRecord->R15);
+    if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2) {
+        std::cerr << "  Acces memoire a  : 0x" << std::hex << ep->ExceptionRecord->ExceptionInformation[1]
+                  << " (" << (ep->ExceptionRecord->ExceptionInformation[0] == 1 ? "ECRITURE" : "LECTURE") << ")\n";
+    }
+    std::cerr << "\n  --- DUMP DE LA PILE (CALLSTACK) ---\n";
+    uint64_t* sp = reinterpret_cast<uint64_t*>(ep->ContextRecord->Rsp);
+    MEMORY_BASIC_INFORMATION mbi_sp{};
+    if (sp && VirtualQuery(sp, &mbi_sp, sizeof(mbi_sp)) && mbi_sp.State == MEM_COMMIT) {
+        for (int i = 0; i < 16; ++i) {
+            std::cerr << "  [RSP+" << std::setw(2) << std::setfill('0') << std::hex << (i * 8) << "] : 0x"
+                      << sp[i] << "\n";
+        }
+    }
+    std::cerr << "=====================================================\n";
+    std::cerr.flush();
+
+    if (g_log_file.is_open()) {
+        g_log_file.flush();
+        g_log_file.close();
+    }
+    std::exit(1);
+}
+#endif
+
+static void print_banner() {
+    std::cout << "====================================================\n";
+    std::cout << "       ORBIS MINIMAL PS4 EMULATOR (MVP)            \n";
+    std::cout << "  Architecture: x86-64 | OS: Orbis OS (FreeBSD)     \n";
+    std::cout << "  Formats: ELF64, PS4 SELF & PRX Multi-Modules      \n";
+    std::cout << "  Standards: C++20 | SysV AMD64 ABI Bridge          \n";
+    std::cout << "====================================================\n\n";
+}
+
+static int run_ps4_binary(Kernel::VirtualMemoryManager& vm, uintptr_t entry_point, uintptr_t stack_top, uintptr_t args_ptr) {
+    LOG_INFO("Execution", "Preparation du pont d'appel (ABI Bridge)...");
+    Kernel::install_guest_debug_hooks();
+    LOG_HEX("Execution", "Point d'entree guest (_start)", entry_point);
+    LOG_HEX("Execution", "Stack Pointer initial (RSP)", stack_top);
+    LOG_HEX("Execution", "Structure arguments/auxv (RDI)", args_ptr);
+
+#ifdef _WIN32
+    LOG_INFO("ABI-Bridge", "Branche active : WINDOWS x64 (RCX/RDX/R8) -> PS4 SysV AMD64 (RDI/RSI=0/RDX=0)");
+    const uint8_t thunk[] = {
+        0x55,                                           // push rbp
+        0x41, 0x57,                                     // push r15
+        0x41, 0x56,                                     // push r14
+        0x41, 0x55,                                     // push r13
+        0x41, 0x54,                                     // push r12
+        0x57,                                           // push rdi
+        0x56,                                           // push rsi
+        0x53,                                           // push rbx
+        0x49, 0x89, 0xE7,                               // mov r15, rsp
+        0x48, 0x89, 0xD4,                               // mov rsp, rdx (stack_top)
+        0x4C, 0x89, 0xC7,                               // mov rdi, r8  (args_ptr)
+        0x48, 0x31, 0xF6,                               // xor rsi, rsi (cleanup = NULL)
+        0x48, 0x31, 0xD2,                               // xor rdx, rdx (envp)
+        0x48, 0x31, 0xC0,                               // xor rax, rax
+        0xFF, 0xD1,                                     // call rcx     (entry_point)
+        0x4C, 0x89, 0xFC,                               // mov rsp, r15
+        0x5B,                                           // pop rbx
+        0x5E,                                           // pop rsi
+        0x5F,                                           // pop rdi
+        0x41, 0x5C,                                     // pop r12
+        0x41, 0x5D,                                     // pop r13
+        0x41, 0x5E,                                     // pop r14
+        0x41, 0x5F,                                     // pop r15
+        0x5D,                                           // pop rbp
+        0xC3                                            // ret
+    };
+#else
+    LOG_INFO("ABI-Bridge", "Branche active : LINUX/POSIX x64 (RDI/RSI/RDX) -> PS4 SysV AMD64 (RDI/RSI=0/RDX=0)");
+    const uint8_t thunk[] = {
+        0x55,                                           // push rbp
+        0x41, 0x57,                                     // push r15
+        0x41, 0x56,                                     // push r14
+        0x41, 0x55,                                     // push r13
+        0x41, 0x54,                                     // push r12
+        0x53,                                           // push rbx
+        0x49, 0x89, 0xE7,                               // mov r15, rsp
+        0x48, 0x89, 0xF4,                               // mov rsp, rsi (stack_top)
+        0x48, 0x89, 0xD0,                               // mov rax, rdx
+        0x49, 0x89, 0xFB,                               // mov r11, rdi
+        0x48, 0x89, 0xC7,                               // mov rdi, rax (args_ptr)
+        0x48, 0x31, 0xF6,                               // xor rsi, rsi (cleanup = NULL)
+        0x48, 0x31, 0xD2,                               // xor rdx, rdx
+        0x48, 0x31, 0xC0,                               // xor rax, rax
+        0x41, 0xFF, 0xD3,                               // call r11     (entry_point)
+        0x4C, 0x89, 0xFC,                               // mov rsp, r15
+        0x5B,                                           // pop rbx
+        0x41, 0x5C,                                     // pop r12
+        0x41, 0x5D,                                     // pop r13
+        0x41, 0x5E,                                     // pop r14
+        0x41, 0x5F,                                     // pop r15
+        0x5D,                                           // pop rbp
+        0xC3                                            // ret
+    };
+#endif
+
+    void* exec_page = vm.allocate(0, Kernel::VirtualMemoryManager::PAGE_SIZE, Kernel::MemoryProtection::ReadWriteExecute);
+    if (!exec_page) {
+        LOG_ERR("ABI-Bridge", "Impossible d'allouer le trampoline d'execution.");
+        return -1;
+    }
+
+    LOG_HEX("ABI-Bridge", "Page trampoline RWX allouee a", reinterpret_cast<uintptr_t>(exec_page));
+    LOG_INFO("ABI-Bridge", "Copie du shellcode bridge (" + std::to_string(sizeof(thunk)) + " octets)...");
+    std::memcpy(exec_page, thunk, sizeof(thunk));
+
+    using BridgeFunc = int (*)(uintptr_t entry, uintptr_t stack, uintptr_t args);
+    auto bridge = reinterpret_cast<BridgeFunc>(exec_page);
+
+    LOG_INFO("Execution", ">>> SAUT DANS LE CODE GUEST PS4 (_start) <<<\n");
+    auto t_start = std::chrono::steady_clock::now();
+    int return_code = bridge(entry_point, stack_top, args_ptr);
+    auto t_end = std::chrono::steady_clock::now();
+    auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t_end - t_start).count();
+
+    LOG_INFO("Execution", "<<< RETOUR DU CODE GUEST PS4 (duree: " + std::to_string(elapsed_ms) + " ms) >>>");
+#ifdef _WIN32
+    LOG_INFO("VEH", "Restaurations automatiques de FS_BASE effectuees : " +
+             std::to_string(g_veh_fs_restore_count.load(std::memory_order_relaxed)));
+#endif
+
+    vm.free(exec_page, Kernel::VirtualMemoryManager::PAGE_SIZE);
+    LOG_INFO("ABI-Bridge", "Page trampoline RWX liberee.");
+    return return_code;
+}
+
+int main(int argc, char** argv) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    setvbuf(stderr, nullptr, _IONBF, 0);
+    std::cout << std::unitbuf;
+    std::cerr << std::unitbuf;
+
+    if (argc < 2) {
+        print_banner();
+        std::cerr << "Usage :\n";
+        std::cerr << "  " << argv[0] << " <chemin_vers_fichier.elf | eboot.bin>\n\n";
+        std::cerr << "Exemple :\n";
+        std::cerr << "  " << argv[0] << " eboot.bin\n";
+        return 1;
+    }
+
+    const std::string elf_path = argv[1];
+
+    // Ouverture du fichier de log directement dans le dossier de la ROM chargee (ex: eboot.bin.log)
+    const std::string log_path = elf_path + ".log";
+    g_log_file.open(log_path, std::ios::out | std::ios::trunc);
+
+    std::streambuf* orig_cout = std::cout.rdbuf();
+    std::streambuf* orig_cerr = std::cerr.rdbuf();
+    TeeStreambuf tee_cout(orig_cout, g_log_file.is_open() ? g_log_file.rdbuf() : nullptr);
+    TeeStreambuf tee_cerr(orig_cerr, g_log_file.is_open() ? g_log_file.rdbuf() : nullptr);
+
+    if (g_log_file.is_open()) {
+        std::cout.rdbuf(&tee_cout);
+        std::cerr.rdbuf(&tee_cerr);
+    }
+
+    print_banner();
+
+    if (g_log_file.is_open()) {
+        LOG_INFO("Log", "Fichier de log actif : " + log_path);
+    } else {
+        std::cerr << "[Log][AVERTISSEMENT] Impossible de creer le fichier : " << log_path << "\n";
+    }
+
+#ifdef _WIN32
+    LOG_INFO("Platform", "Systeme hote detecte : Windows (_WIN32)");
+    AddVectoredExceptionHandler(1, crash_handler);
+    SetUnhandledExceptionFilter(crash_handler);
+    LOG_INFO("VEH", "Vectored Exception Handler (crash + auto-fix FS_BASE silencieux) enregistre.");
+#else
+    LOG_INFO("Platform", "Systeme hote detecte : Linux / Unix (non-_WIN32)");
+#endif
+
+    LOG_INFO("Args", "Cible demandee : " + elf_path);
+
+    LOG_INFO("Kernel", "Initialisation du gestionnaire de memoire virtuelle...");
+    Kernel::VirtualMemoryManager vm;
+
+    LOG_INFO("Kernel", "Initialisation des tables HLE et NID PS4...");
+    Kernel::SyscallManager syscalls(vm);
+
+    std::string game_root = ".";
+    size_t last_slash = elf_path.find_last_of("\\/");
+    if (last_slash != std::string::npos) {
+        game_root = elf_path.substr(0, last_slash);
+    }
+    LOG_INFO("VFS", "Racine du jeu (/app0) resolue vers : " + game_root);
+    syscalls.set_game_root(game_root);
+
+    LOG_INFO("Loader", "Chargement du binaire : " + elf_path);
+    Loader::ElfLoader loader(vm);
+    loader.set_game_root(game_root);
+
+    auto t0 = std::chrono::steady_clock::now();
+    if (!loader.load(elf_path)) {
+        LOG_ERR("Loader", "Echec du chargement du fichier.");
+        std::cout.rdbuf(orig_cout);
+        std::cerr.rdbuf(orig_cerr);
+        return 1;
+    }
+    auto t1 = std::chrono::steady_clock::now();
+    LOG_INFO("Loader", "Binaire charge avec succes (" +
+             std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count()) + " ms).");
+
+    LOG_INFO("Loader", "Application des relocations dynamiques et resolution des NID...");
+    if (!loader.apply_relocations(syscalls)) {
+        LOG_ERR("Loader", "Echec lors de l'application des relocations.");
+        std::cout.rdbuf(orig_cout);
+        std::cerr.rdbuf(orig_cerr);
+        return 1;
+    }
+    auto t2 = std::chrono::steady_clock::now();
+    LOG_INFO("Loader", "Relocations appliquees avec succes (" +
+             std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(t2 - t1).count()) + " ms).");
+
+    LOG_INFO("Loader", "Resume des segments et metadonnees du module :");
+    loader.print_info();
+
+    constexpr size_t STACK_SIZE = 8 * 1024 * 1024;
+    LOG_INFO("Memory", "Allocation de la pile du thread principal (" + std::to_string(STACK_SIZE / (1024 * 1024)) + " Mo)...");
+    void* stack_base = vm.allocate(0, STACK_SIZE, Kernel::MemoryProtection::ReadWrite);
+    if (!stack_base) {
+        LOG_ERR("Memory", "Impossible d'allouer la pile de 8 Mo.");
+        std::cout.rdbuf(orig_cout);
+        std::cerr.rdbuf(orig_cerr);
+        return 1;
+    }
+    uintptr_t stack_top = reinterpret_cast<uintptr_t>(stack_base) + STACK_SIZE;
+    LOG_HEX("Memory", "Pile allouee - Base", reinterpret_cast<uintptr_t>(stack_base));
+    LOG_HEX("Memory", "Pile allouee - Top ", stack_top);
+
+#ifdef _WIN32
+    uintptr_t old_fs = Kernel::get_current_fs_base();
+    LOG_HEX("TLS", "FS_BASE Windows d'origine sauvegarde", old_fs);
+#endif
+
+    // Initialisation du bloc TCB / TLS principal (avec copie PT_TLS de l'executable)
+    LOG_INFO("TLS", "Allocation du bloc TCB / TLS principal (PT_TLS)...");
+    uintptr_t tcb_addr = Kernel::SyscallManager::allocate_thread_tcb(vm);
+    if (tcb_addr) {
+        LOG_HEX("TLS", "Bloc TLS / TCB alloue et configure a", tcb_addr);
+    } else {
+        LOG_INFO("TLS", "Aucun bloc TCB/TLS alloue (tcb_addr == 0).");
+    }
+
+    // Reservation d'une zone au sommet de la pile pour arguments / environnement / auxv
+    constexpr size_t ARGS_SPACE = 8192;
+    uintptr_t ps4_sp = Kernel::VirtualMemoryManager::align_down(stack_top - ARGS_SPACE, 16);
+    std::memset(reinterpret_cast<void*>(ps4_sp), 0, ARGS_SPACE);
+    LOG_HEX("Stack/Auxv", "Zone arguments/auxv alignee sur 16 octets a", ps4_sp);
+
+    char* str_space = reinterpret_cast<char*>(ps4_sp + 1024);
+    std::string app_name = "/app0/eboot.bin";
+    std::memcpy(str_space, app_name.c_str(), app_name.size() + 1);
+    uintptr_t argv0_ptr = reinterpret_cast<uintptr_t>(str_space);
+
+    uint8_t* rand_space = reinterpret_cast<uint8_t*>(ps4_sp + 2048);
+    for (int i = 0; i < 16; ++i) rand_space[i] = static_cast<uint8_t>(i * 17 + 42);
+    uintptr_t rand_ptr = reinterpret_cast<uintptr_t>(rand_space);
+
+    void* phdr_space = reinterpret_cast<void*>(ps4_sp + 2080);
+    size_t phdrs_bytes = loader.get_phnum() * sizeof(Elf64_Phdr);
+    if (loader.get_phdr_table() && phdrs_bytes > 0) {
+        std::memcpy(phdr_space, loader.get_phdr_table(), phdrs_bytes);
+        LOG_INFO("Stack/Auxv", "Table PHDR copiee sur la pile (" + std::to_string(loader.get_phnum()) +
+                 " entrees, " + std::to_string(phdrs_bytes) + " octets).");
+    } else {
+        LOG_INFO("Stack/Auxv", "Aucune table PHDR disponible a copier.");
+    }
+    uintptr_t phdr_ptr = reinterpret_cast<uintptr_t>(phdr_space);
+
+    uint64_t* args_block = reinterpret_cast<uint64_t*>(ps4_sp);
+    size_t idx = 0;
+    args_block[idx++] = 1;              // argc = 1
+    args_block[idx++] = argv0_ptr;      // argv[0] = "/app0/eboot.bin"
+    args_block[idx++] = 0;              // argv NULL terminator
+    args_block[idx++] = 0;              // envp NULL terminator
+
+    auto add_auxv = [&](uint64_t type, uint64_t val) {
+        args_block[idx++] = type;
+        args_block[idx++] = val;
+    };
+
+    add_auxv(AT_PHDR, phdr_ptr);
+    add_auxv(AT_PHENT, sizeof(Elf64_Phdr));
+    add_auxv(AT_PHNUM, loader.get_phnum());
+    add_auxv(AT_PAGESZ, 4096);
+    add_auxv(AT_BASE, loader.get_base_address());
+    add_auxv(AT_FLAGS, 0);
+    add_auxv(AT_ENTRY, loader.get_entry_point());
+    add_auxv(AT_UID, 1000);
+    add_auxv(AT_EUID, 1000);
+    add_auxv(AT_GID, 1000);
+    add_auxv(AT_EGID, 1000);
+    add_auxv(AT_SECURE, 0);
+    add_auxv(AT_RANDOM, rand_ptr);
+    add_auxv(AT_EXECFN, argv0_ptr);
+    add_auxv(AT_NULL, 0);
+
+    uintptr_t args_ptr = reinterpret_cast<uintptr_t>(args_block);
+    LOG_INFO("Stack/Auxv", "Vecteur auxiliaire (auxv) construit (" + std::to_string(idx) + " qwords) :");
+    LOG_HEX("Stack/Auxv", "  AT_BASE ", loader.get_base_address());
+    LOG_HEX("Stack/Auxv", "  AT_ENTRY", loader.get_entry_point());
+    LOG_HEX("Stack/Auxv", "  AT_PHDR ", phdr_ptr);
+
+    // Initialisation des modules PRX dependants (libc.prx, libSceFios2.prx, mono-ps4.prx, etc.)
+    LOG_INFO("Modules", "Lancement de initialize_modules() (init des PRX dependants)...");
+    char* init_argv[] = { str_space, nullptr };
+    char* init_envp[] = { nullptr };
+    auto t_mod0 = std::chrono::steady_clock::now();
+    loader.initialize_modules(syscalls, 1, init_argv, init_envp);
+    auto t_mod1 = std::chrono::steady_clock::now();
+    LOG_INFO("Modules", "initialize_modules() termine (" +
+             std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(t_mod1 - t_mod0).count()) + " ms).");
+
+    LOG_INFO("Kernel", "Enregistrement de la pile principale et restauration du registre FS du TCB...");
+    Kernel::SyscallManager::set_main_thread_stack(stack_base, STACK_SIZE);
+    Kernel::restore_current_tcb_fs();
+
+    int exit_code = run_ps4_binary(vm, loader.get_entry_point(), ps4_sp - 32, args_ptr);
+
+#ifdef _WIN32
+    if (tcb_addr) {
+        LOG_HEX("TLS", "Restauration du FS_BASE Windows d'origine", old_fs);
+        Kernel::set_current_fs_base(old_fs);
+    }
+#endif
+
+    LOG_INFO("Cleanup", "Fin de l'execution du binaire PS4. Code de sortie : " + std::to_string(exit_code));
+
+    if (tcb_addr) {
+        LOG_INFO("Cleanup", "Liberation du bloc TCB / TLS...");
+        Kernel::SyscallManager::free_thread_tcb(vm, tcb_addr);
+    }
+    LOG_INFO("Cleanup", "Liberation de la pile principale...");
+    vm.free(stack_base, STACK_SIZE);
+
+    LOG_INFO("Cleanup", "Arret propre de l'emulateur.");
+
+    std::cout.rdbuf(orig_cout);
+    std::cerr.rdbuf(orig_cerr);
+    if (g_log_file.is_open()) {
+        g_log_file.close();
+    }
+    return exit_code;
+}

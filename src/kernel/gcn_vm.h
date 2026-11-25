@@ -1,0 +1,63 @@
+#pragma once
+
+#include <cstdint>
+#include <cstddef>
+#include <array>
+#include <vector>
+
+namespace Kernel {
+
+struct GpuState;
+
+// Attributs exportés par le Vertex Shader (jusqu'à 16 paramètres vec4)
+struct VsOutput {
+    float pos[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    float params[16][4]{};
+};
+
+// Résultat d'un Pixel Shader (MRT0 RGBA + discard)
+struct PsOutput {
+    float color[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    bool  discarded = false;
+};
+
+// Contexte d'exécution d'un shader AMD GCN (1 thread / invocation)
+class GcnVm {
+public:
+    // Exécute un Vertex Shader (incluant les appels S_SWAPPC_B64 vers Fetch Shader)
+    static VsOutput run_vertex_shader(const GpuState& state,
+                                      uint64_t vs_pc,
+                                      uint32_t vertex_id,
+                                      uint32_t instance_id);
+
+    // Exécute un Pixel Shader avec paramètres interpolés (barycentriques perspectifs)
+    static PsOutput run_pixel_shader(const GpuState& state,
+                                     uint64_t ps_pc,
+                                     const float params[16][4],
+                                     uint32_t num_params,
+                                     float frag_x,
+                                     float frag_y);
+
+    // Sample une texture T# (8 dwords) aux coordonnées (u, v) normalisées
+    static void sample_texture_2d(const uint32_t tsharp[8], float u, float v, float out_rgba[4]);
+
+    // Retourne un pointeur direct vers les pixels RGBA8888 pré-décodés (appelé 1 fois par draw)
+    static const uint32_t* get_decoded_texture(const uint32_t tsharp[8], uint32_t& out_w, uint32_t& out_h);
+
+    // Détile les blocs BCn (BC1..BC7) en mémoire linéaire pour upload direct D3D11
+    static bool untile_bc_texture(const uint32_t tsharp[8],
+                                  std::vector<uint8_t>& out_data,
+                                  uint32_t& out_w,
+                                  uint32_t& out_h,
+                                  uint32_t& out_dfmt,
+                                  uint32_t& out_nfmt,
+                                  uint32_t& out_row_pitch);
+
+    // Invalide les textures en cache dans une plage mémoire (ex: frames vidéo)
+    static void invalidate_texture_range(uint64_t addr, size_t size);
+};
+
+// Helper de validation mémoire partagé
+bool gcn_is_valid_ptr(uint64_t addr, size_t size = 4);
+
+} // namespace Kernel
