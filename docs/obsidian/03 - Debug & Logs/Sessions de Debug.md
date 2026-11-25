@@ -74,9 +74,14 @@ Error: .seh_handlerdata used outside of .seh_proc block
 5. **Clear Depth sur `TRISTRIP` (`src/kernel/gnm.cpp`)** :
    - Gestion du clear P4D (`prim == 6 && index_count == 3 && !tsharp_ptr`).
 
-### Découvertes pour la suite
-- **Paradoxe `0x1081c08000`** : à la frame 1380, `verts=36` donne `center_rgba=(249,54,238,255)`, mais avant le draw sur `0x10d10c0000`, `0x1081c08000` lit `(0,0,0,255)`. Probable second `submit()` dans la même frame qui appelle `clear(0,0,0,1,cz)` ou recrée le RT.
-- **Skinning Compute Shader (`IT_DISPATCH_DIRECT`)** : P4D utilise 3 Compute Shaders (`0x10d0095200` clear buffer, `0x10d0094500` skinning 60B->40B avec `BUFFER_STORE_DWORDX4` op=31 `0xe07c201c`, et `0x10d0093a00`). Sans exécution CS dans `GcnVm`, les VBs dynamiques (`0x1084784000`, etc.) restent à zéro et les personnages 3D sont collapsés en `(0,0,0,1)`.
+### Découvertes & Tests complémentaires (2026-11-26)
+- **Fix `CB_ELIMINATE_FAST_CLEAR` (`src/kernel/gnm.cpp`)** :
+  - **Cause trouvée** : à la fin des draws sur `0x1081c08000`, P4D envoie un `RECT_LIST` (`prim=17`, `idx=3`, `!tsharp_ptr`) avec `CB_COLOR_CONTROL` en mode `>= 2` (`CB_ELIMINATE_FAST_CLEAR` / `RESOLVE` / `DECOMPRESS`). Notre handler le prenait pour un clear initial et effaçait le RT à `(0,0,0,1)`.
+  - **Fix appliqué** : si `!tsharp_ptr && cb_mode >= 2` (`(CTX_CB_COLOR_CONTROL >> 4) & 0x7`), retour immédiat sans `clear()`.
+  - **Vérification** : frame 1000 (`Main Menu`, **58 FPS**) et frame 1200 (`Story Mode popup`) rendues proprement sans wipe du RT.
+- **Test Sonic Mania (`CUSA07023`)** :
+  - PKG extrait (194 Mo) via `PkgTool.exe`.
+  - `eboot.bin` charge 234 symboles (41 stubs) et 3 PRX, puis crashe à `libc.prx+0x64325` (`0xc0000005`, écriture à `0x0` sur `mov qword ptr [rsi], 0` avec `RSI=0`, juste après le formatage `"SceLibcHeap00000000102E5D08"`). Piste : initialisation `sceLibcParam` / `initialize_modules()`.
 
 ---
 

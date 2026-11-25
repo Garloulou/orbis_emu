@@ -964,6 +964,12 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
 
     // Clear initial uniquement par Render Target (les RECTLIST suivants avec texture sont des quads post-process/vidéo)
     if (m_state.primitive_type == 17 && index_count == 3) {
+        uint32_t cb_mode = (m_state.context_regs[CTX_CB_COLOR_CONTROL] >> 4) & 0x7U;
+        if (!tsharp_ptr && cb_mode >= 2) {
+            // CB_ELIMINATE_FAST_CLEAR / CB_RESOLVE / CB_DECOMPRESS / CB_FMASK_DECOMPRESS :
+            // passe de résolution matérielle en fin de RT, ne jamais effacer le contenu rendu !
+            return;
+        }
         bool already_cleared = (std::find(m_cleared_rts_this_submit.begin(),
                                           m_cleared_rts_this_submit.end(),
                                           cb0_base) != m_cleared_rts_this_submit.end());

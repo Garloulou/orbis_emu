@@ -29,6 +29,18 @@ Les symboles exportés/importés dans les binaires PS4 ne sont pas nommés en cl
 
 ---
 
+## 🌐 Projets Open-Source & Références Techniques
+
+- **`shadps4-emu/shadPS4` (C++)** : référence la plus avancée (`src/video_core/` : Texture Cache, Readbacks, recompilateur GCN → SPIR-V).
+- **`red-prig/fpPS4` (Free Pascal)** : excellente référence lisible pour la rétro-ingénierie de `libSceGnmDriver`, `libSceVideoOut`, et le support de jeux 2D/3D (Sonic Mania, Persona 4 Arena).
+- **`SysRay/psOff_public` (C++20)** : implémentation moderne de la couche Vulkan et du parsing PM4.
+- **`PS4-OpenGNM/opengnm` & `opengnm-psbc`** : réécriture open-source de GNM + compilateur Mesa NIR/ACO pour comprendre le format binaire des shaders PS4 et les registres GPU.
+- **`flatz/ps4_gpu` / `AlexAltea/orbital`** : documentation bas niveau des paquets PM4 AMD GCN.
+- **Spécificités jeux Atlus** : gros usage de passes post-process multiples (`CB_TARGET_MASK`, `CB_ELIMINATE_FAST_CLEAR`) et de surfaces swizzlées (`libSceGpuAddress` / detiling).
+- **Outil recommandé** : intégrer l'API in-application **RenderDoc** pour capturer et inspecter chaque draw call et render target.
+
+---
+
 ## 🔗 Liens
 - [[README Projet]] — Retour au projet
 - [[Architecture Technique]] — Détails d'implémentation
