@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <string>
 #include <cmath>
+#include <mutex>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -390,7 +391,8 @@ DisplayManager::~DisplayManager() {
 //  initialize : lancé depuis le thread PS4 principal
 // ─────────────────────────────────────────────────────────────
 bool DisplayManager::initialize(int width, int height, const char* title) {
-    if (m_initialized) return true;
+    std::lock_guard<std::mutex> init_lk(m_init_mutex);
+    if (m_initialized.load()) return true;
 
     m_window_width  = width;
     m_window_height = height;
@@ -532,6 +534,10 @@ void DisplayManager::ui_thread_func(int width, int height, const char* title) {
                 buttons |= ORBIS_PAD_BUTTON_SQUARE;
             if ((GetAsyncKeyState('T') & 0x8000) || (GetAsyncKeyState(VK_TAB) & 0x8000))
                 buttons |= PS4_BTN_TOUCH_PAD;
+            if (GetAsyncKeyState('Q') & 0x8000) buttons |= PS4_BTN_L1;
+            if (GetAsyncKeyState('E') & 0x8000) buttons |= PS4_BTN_R1;
+            if ((GetAsyncKeyState('I') & 0x8000) || (GetAsyncKeyState('C') & 0x8000))
+                buttons |= PS4_BTN_TRIANGLE;
         }
         m_current_buttons.store(buttons, std::memory_order_relaxed);
 
@@ -540,7 +546,9 @@ void DisplayManager::ui_thread_func(int width, int height, const char* title) {
             m_frame_ready.exchange(false, std::memory_order_acquire)) {
             {
                 std::lock_guard<std::mutex> lock(m_frame_mutex);
-                if (m_converted_frame.size() >= m_pending_frame.size()) {
+                if (m_converted_frame.size() == m_pending_frame.size()) {
+                    m_pending_frame.swap(m_converted_frame); // O(1), mutex libere aussitot
+                } else if (m_converted_frame.size() > m_pending_frame.size()) {
                     std::memcpy(m_converted_frame.data(), m_pending_frame.data(),
                                 m_pending_frame.size());
                 }
@@ -563,7 +571,8 @@ void DisplayManager::ui_thread_func(int width, int height, const char* title) {
             }
         }
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        // Attente reveillee par les messages Windows (moins de CPU qu'un sleep 1 ms)
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, 2, QS_ALLINPUT);
     }
 
     if (hdc && IsWindow(hwnd)) {
@@ -597,14 +606,14 @@ void DisplayManager::shutdown() {
 void DisplayManager::register_buffers(void* const* addresses, int count) {
     if (!addresses || count <= 0) return;
 
-    int clamped = (count > 4) ? 4 : count;
+    int clamped = (count > 16) ? 16 : count;
     {
         std::lock_guard<std::mutex> lock(m_frame_mutex);
         m_buffer_count = clamped;
         for (int i = 0; i < m_buffer_count; ++i) {
             m_buffers[i] = addresses[i];
         }
-        for (int i = m_buffer_count; i < 4; ++i) {
+        for (int i = m_buffer_count; i < 16; ++i) {
             m_buffers[i] = nullptr;
         }
     }
@@ -676,7 +685,10 @@ void DisplayManager::submit_flip(int buffer_index) {
     }
     m_next_vsync += std::chrono::microseconds(16667);
     if (m_next_vsync > now_vs) {
-        std::this_thread::sleep_until(m_next_vsync);
+        // Sommeil grossier puis attente active fine : sleep_until seul derive de plusieurs ms sous Windows
+        auto coarse = m_next_vsync - std::chrono::milliseconds(2);
+        if (coarse > now_vs) std::this_thread::sleep_until(coarse);
+        while (std::chrono::steady_clock::now() < m_next_vsync) std::this_thread::yield();
     } else {
         m_next_vsync = now_vs;
     }
@@ -694,7 +706,24 @@ void DisplayManager::get_pad_data(ScePadData* pData) {
     uint8_t lx = 128, ly = 128, rx = 128, ry = 128, l2 = 0, r2 = 0;
 
 #ifdef _WIN32
-    poll_physical_gamepad(buttons, lx, ly, rx, ry, l2, r2);
+    {
+        // Les jeux lisent le pad plusieurs fois par frame depuis plusieurs threads :
+        // on serialise (les statics de poll_physical_gamepad ne sont pas thread-safe)
+        // et on met en cache 2 ms pour eviter des appels XInput/WinMM redondants.
+        static std::mutex s_pad_mtx;
+        static std::chrono::steady_clock::time_point s_last{};
+        static uint32_t s_pb = 0;
+        static uint8_t s_lx = 128, s_ly = 128, s_rx = 128, s_ry = 128, s_l2 = 0, s_r2 = 0;
+        std::lock_guard<std::mutex> lk(s_pad_mtx);
+        auto now = std::chrono::steady_clock::now();
+        if (now - s_last >= std::chrono::milliseconds(2)) {
+            s_pb = 0; s_lx = s_ly = s_rx = s_ry = 128; s_l2 = s_r2 = 0;
+            poll_physical_gamepad(s_pb, s_lx, s_ly, s_rx, s_ry, s_l2, s_r2);
+            s_last = now;
+        }
+        buttons |= s_pb;
+        lx = s_lx; ly = s_ly; rx = s_rx; ry = s_ry; l2 = s_l2; r2 = s_r2;
+    }
 #endif
 
     auto* raw = reinterpret_cast<uint8_t*>(pData);
