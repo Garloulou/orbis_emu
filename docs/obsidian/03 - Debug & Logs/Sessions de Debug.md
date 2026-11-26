@@ -91,8 +91,9 @@ Error: .seh_handlerdata used outside of .seh_proc block
 - **Test Morbid: The Seven Acolytes (`CUSA20472`)** :
   - ⚠️ `PkgTool.exe` échoue (`inode 0 is corrupt` — PKG retail chiffré ou corrompu).
 - **Test Catherine: Full Body (`CUSA15036` — Atlus)** :
-  - ✅ Extraction `.pkg` (13.12 Go, fallback `--passcode 0000...`), chargement `libSceFios2.prx` & `libc.prx`, passage de `sceSystemServiceHideSplashScreen`, `scePadInit`, `sceUserServiceGetInitialUser`, `sceSysmoduleLoadModule(0x98, 0x99)`.
-  - ❌ Crash ensuite à `eboot.bin+0x9ed63` (`0xc0000005` lecture `0x1127fe0053`) juste après une série de ~22 stubs non résolus `#M#N` (`whrS4oksXc4`, `n590hj5Oe-k`, `SsRbbCiWoGw`, `WaSFJoRWXaI`, `3G4zhgKuxE8`, etc.).
+  - ✅ Extraction `.pkg` (13.12 Go, fallback `--passcode 0000...`), chargement `libSceFios2.prx` & `libc.prx`.
+  - ✅ Ajout des stubs HLE **`libSceFont`** (`src/kernel/syscalls_sce.cpp`) : `sceFontMemoryInit`, `sceFontCreateLibraryWithEdition`, `sceFontOpenFontMemory`, `sceFontCreateRendererWithEdition`, `sceFontOpenFontInstance`, `sceFontGetHorizontalLayout` (2 args), `sceFontRenderSurfaceInit`, `sceFontRenderCharGlyphImage` (5 args, `metrics` en `R8`), etc.
+  - ✅ **Résultat** : Catherine passe l'init `libSceFont`, lance `cvModelSetupThread`, `CriManaDecodeThread`, `CRI MPV Worker`, `Unlock Thread`, `FileSeqThread` et rend ses **10+ premières frames** (`Flip #1..#10`, `draws=18`, `frame_10.bmp` à 18 FPS), avant un `int 0x44` dans `libc.prx+0x21c44` (`SceLibc`).
 
 ---
 
