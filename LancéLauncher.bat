@@ -1,5 +1,5 @@
 @echo off
-setlocal EnableExtensions EnableDelayedExpansion
+setlocal EnableExtensions
 cd /d "%~dp0"
 title orbis_emu - PlayStation 4 Emulator Launcher
 
@@ -15,7 +15,7 @@ set "C_WHT=%ESC%[97m"
 
 if not "%~1"=="" (
     if not exist "%~dp0build\orbis_emu.exe" (
-        echo %C_RED%[ERREUR]%C_RST% build\orbis_emu.exe introuvable. Compilez d'abord ^(option 3^).
+        echo %C_RED%[ERREUR]%C_RST% build\orbis_emu.exe introuvable. Compilez d'abord [option 3].
         pause
         exit /b 1
     )
@@ -29,25 +29,25 @@ if not "%~1"=="" (
 cls
 echo.
 echo   %C_CYN%+==============================================================+%C_RST%
-echo   %C_CYN%^|%C_RST%   %C_MAG% ___  ____  ____  ___ ____    _____ __  __ _   _%C_RST%          %C_CYN%^|%C_RST%
-echo   %C_CYN%^|%C_RST%   %C_MAG%/ _ \^|  _ \^| __ ^)^|_ _/ ___^|  ^| ____^|  \/  ^| ^| ^| ^|%C_RST%         %C_CYN%^|%C_RST%
-echo   %C_CYN%^|%C_RST%  %C_MAG%^| ^| ^| ^| ^|_^) ^|  _ \ ^| ^|\___ \  ^|  _^| ^| ^|\^/| ^| ^| ^| ^|%C_RST%         %C_CYN%^|%C_RST%
-echo   %C_CYN%^|%C_RST%  %C_MAG%^| ^|_^| ^|  _ ^<^| ^|_^) ^|^| ^| ___) ^| ^| ^|___^| ^|  ^| ^| ^|_^| ^|%C_RST%         %C_CYN%^|%C_RST%
-echo   %C_CYN%^|%C_RST%   %C_MAG%\___/^|_^| \_\____/___^|____/  ^|_____^|_^|  ^|_^|\___/%C_RST%          %C_CYN%^|%C_RST%
+echo   %C_MAG%    ___  ____  ____  ___ ____    _____ __  __ _   _%C_RST%
+echo   %C_MAG%   / _ \/ _  \/ _  \/  _/ ___/  / ____/  \/  / / / /%C_RST%
+echo   %C_MAG%  / / / / /_// /_/ // / \__ \  / /___/ /\/ / / / / /%C_RST%
+echo   %C_MAG% / /_/ / _  / /_/ // / ___/ / / /___/ /  / / /_/ /%C_RST%
+echo   %C_MAG% \____/_/ \_/____/___//____/  \____/_/  /_/\____/%C_RST%
 echo   %C_CYN%+==============================================================+%C_RST%
-echo   %C_CYN%^|%C_RST%  %C_WHT%PS4 HLE Emulator%C_RST% %C_DIM%- Direct3D 11 - GCN VM - Support .PKG%C_RST%     %C_CYN%^|%C_RST%
+echo   %C_WHT%  PS4 HLE Emulator %C_DIM%- Direct3D 11 - GCN VM - Support .PKG%C_RST%
 echo   %C_CYN%+==============================================================+%C_RST%
 echo.
 
 if exist "%~dp0build\orbis_emu.exe" (
     echo   %C_GRN%[*]%C_RST% Emulateur : %C_WHT%build\orbis_emu.exe pret%C_RST%
 ) else (
-    echo   %C_YLW%[!]%C_RST% Emulateur : %C_YLW%non compile ^(choisissez 3 pour compiler^)%C_RST%
+    echo   %C_YLW%[!]%C_RST% Emulateur : %C_YLW%non compile [choisissez 3 pour compiler]%C_RST%
 )
 echo.
-echo   %C_CYN%[1]%C_RST% Lancer l'interface graphique %C_DIM%(Launcher\main.py)%C_RST%
-echo   %C_CYN%[2]%C_RST% Lancer un jeu directement %C_DIM%(.pkg / eboot.bin / .elf)%C_RST%
-echo   %C_CYN%[3]%C_RST% Compiler / Mettre a jour %C_DIM%(cmake --build build)%C_RST%
+echo   %C_CYN%[1]%C_RST% Lancer l'interface graphique %C_DIM%[Launcher\main.py]%C_RST%
+echo   %C_CYN%[2]%C_RST% Lancer un jeu directement %C_DIM%[.pkg / eboot.bin / .elf]%C_RST%
+echo   %C_CYN%[3]%C_RST% Compiler / Mettre a jour %C_DIM%[cmake --build build]%C_RST%
 echo   %C_CYN%[4]%C_RST% Quitter
 echo.
 set "CHOICE="
@@ -85,7 +85,7 @@ if not exist "%ROM_PATH%" (
     goto MENU
 )
 if not exist "%~dp0build\orbis_emu.exe" (
-    echo   %C_RED%[ERREUR]%C_RST% build\orbis_emu.exe introuvable. Compilez d'abord ^(option 3^).
+    echo   %C_RED%[ERREUR]%C_RST% build\orbis_emu.exe introuvable. Compilez d'abord [option 3].
     pause
     goto MENU
 )
