@@ -20,7 +20,7 @@ VirtualMemoryManager::~VirtualMemoryManager() = default;
 
 uintptr_t VirtualMemoryManager::align_up(uintptr_t value, uintptr_t alignment) {
     if (alignment <= 1) return value;
-    if (value > UINTPTR_MAX - (alignment - 1)) return 0; // Overflow guard
+    if (value > UINTPTR_MAX - (alignment - 1)) return 0;
     return (value + alignment - 1) & ~(alignment - 1);
 }
 
@@ -43,10 +43,28 @@ MemoryProtection VirtualMemoryManager::from_ps4_prot(int32_t ps4_prot) {
     if (ps4_prot & 0x01) p = p | MemoryProtection::Read;
     if (ps4_prot & 0x02) p = p | MemoryProtection::Write;
     if (ps4_prot & 0x04) p = p | MemoryProtection::Execute;
-    if (ps4_prot & 0x10) p = p | MemoryProtection::Read;      // GPU Read -> Read
-    if (ps4_prot & 0x20) p = p | MemoryProtection::ReadWrite; // GPU Write -> ReadWrite
+    if (ps4_prot & 0x10) p = p | MemoryProtection::Read;
+    if (ps4_prot & 0x20) p = p | MemoryProtection::ReadWrite;
     if (p == MemoryProtection::None && ps4_prot != 0) p = MemoryProtection::ReadWrite;
     return p;
+}
+
+// FIX #1 : reconstruction de l'index trié (appelée seulement si dirty)
+void VirtualMemoryManager::rebuild_index_if_needed() const {
+    if (!m_index_dirty) return;
+    m_region_index_by_start.clear();
+    m_region_index_by_start.reserve(m_regions.size());
+    for (size_t i = 0; i < m_regions.size(); ++i) {
+        m_region_index_by_start.push_back(i);
+    }
+    std::sort(m_region_index_by_start.begin(), m_region_index_by_start.end(),
+              [this](size_t a, size_t b) { return m_regions[a].start < m_regions[b].start; });
+    m_region_by_start.clear();
+    m_region_by_start.reserve(m_regions.size());
+    for (size_t i = 0; i < m_regions.size(); ++i) {
+        m_region_by_start[m_regions[i].start] = i;
+    }
+    m_index_dirty = false;
 }
 
 #ifdef _WIN32
@@ -119,7 +137,7 @@ void* VirtualMemoryManager::allocate_aligned(uintptr_t preferred_addr, size_t si
     if (alignment != 0 && !is_power_of_two(alignment)) return nullptr;
 
     size_t align = (alignment < PAGE_SIZE) ? PAGE_SIZE : alignment;
-    size_t aligned_size = align_up(size, PAGE_SIZE);
+    size_t aligned_size = align_up_page(size);
     if (aligned_size == 0) return nullptr;
 
     if (preferred_addr != 0) {
@@ -137,6 +155,7 @@ void* VirtualMemoryManager::allocate_aligned(uintptr_t preferred_addr, size_t si
 
     void* ptr = nullptr;
     uintptr_t alloc_base = 0;
+    bool used_reserved = false;
 
 #ifdef _WIN32
     DWORD win_prot = translate_protection_win32(prot);
@@ -148,6 +167,7 @@ void* VirtualMemoryManager::allocate_aligned(uintptr_t preferred_addr, size_t si
                 ptr = VirtualAlloc(reinterpret_cast<LPVOID>(preferred_addr), aligned_size, MEM_COMMIT, win_prot);
                 if (ptr) {
                     alloc_base = entry.alloc_base;
+                    used_reserved = true;
                     break;
                 }
             }
@@ -204,14 +224,13 @@ void* VirtualMemoryManager::allocate_aligned(uintptr_t preferred_addr, size_t si
             if (entry.is_reserved && preferred_addr >= entry.start &&
                 aligned_size <= (entry.end - preferred_addr)) {
                 inside_reserved = true;
+                used_reserved = true;
                 break;
             }
         }
 
         int target_flags = flags;
-        if (fixed || inside_reserved) {
-            target_flags |= MAP_FIXED;
-        }
+        if (fixed || inside_reserved) target_flags |= MAP_FIXED;
 
         void* p = mmap(reinterpret_cast<void*>(preferred_addr), aligned_size, posix_prot, target_flags, -1, 0);
         if (p != MAP_FAILED) {
@@ -253,8 +272,15 @@ void* VirtualMemoryManager::allocate_aligned(uintptr_t preferred_addr, size_t si
     entry.is_flexible  = is_flexible;
     entry.is_reserved  = false;
     entry.is_committed = true;
-    entry.name         = name ? name : "";
+    if (name) {
+        std::strncpy(entry.name, name, sizeof(entry.name) - 1);
+        entry.name[sizeof(entry.name) - 1] = '\0';
+    }
+    if (used_reserved && alloc_base != 0) {
+        m_reserved_alloc_bases.insert(alloc_base);
+    }
     m_regions.push_back(std::move(entry));
+    m_index_dirty = true;
 
     if (is_flexible) {
         m_flexible_used += aligned_size;
@@ -268,7 +294,7 @@ bool VirtualMemoryManager::reserve_virtual_range(uintptr_t* in_out_addr, size_t 
     if (alignment != 0 && !is_power_of_two(alignment)) return false;
 
     size_t align = (alignment < PAGE_SIZE) ? PAGE_SIZE : alignment;
-    size_t aligned_size = align_up(size, PAGE_SIZE);
+    size_t aligned_size = align_up_page(size);
     if (aligned_size == 0) return false;
 
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -339,8 +365,10 @@ bool VirtualMemoryManager::reserve_virtual_range(uintptr_t* in_out_addr, size_t 
     entry.protection   = 0;
     entry.is_reserved  = true;
     entry.is_committed = false;
-    entry.name         = "reserved";
+    std::strncpy(entry.name, "reserved", sizeof(entry.name) - 1);
     m_regions.push_back(std::move(entry));
+    m_index_dirty = true;
+    if (alloc_base != 0) m_reserved_alloc_bases.insert(alloc_base);
 
     *in_out_addr = reinterpret_cast<uintptr_t>(ptr);
     return true;
@@ -352,8 +380,8 @@ bool VirtualMemoryManager::protect(void* addr, size_t size, MemoryProtection pro
     uintptr_t raw_addr = reinterpret_cast<uintptr_t>(addr);
     if (size > UINTPTR_MAX - raw_addr) return false;
 
-    uintptr_t aligned_addr = align_down(raw_addr, PAGE_SIZE);
-    size_t aligned_size = align_up(raw_addr + size - aligned_addr, PAGE_SIZE);
+    uintptr_t aligned_addr = align_down_page(raw_addr);
+    size_t aligned_size = align_up_page(raw_addr + size - aligned_addr);
     if (aligned_size == 0) return false;
 
 #ifdef _WIN32
@@ -371,10 +399,15 @@ bool VirtualMemoryManager::protect(void* addr, size_t size, MemoryProtection pro
 
     uintptr_t aligned_end = aligned_addr + aligned_size;
     std::lock_guard<std::mutex> lock(m_mutex);
-    for (auto& entry : m_regions) {
-        if (!entry.is_reserved && aligned_addr < entry.end && aligned_end > entry.start) {
-            entry.protection = to_ps4_prot(prot);
-        }
+    // FIX #2 : recherche binaire au lieu de O(n)
+    rebuild_index_if_needed();
+    auto it = std::upper_bound(m_region_index_by_start.begin(), m_region_index_by_start.end(), aligned_addr,
+        [this](uintptr_t a, size_t idx) { return a < m_regions[idx].start; });
+    while (it != m_region_index_by_start.end()) {
+        auto& entry = m_regions[*it];
+        if (entry.start >= aligned_end) break;
+        if (!entry.is_reserved) entry.protection = to_ps4_prot(prot);
+        ++it;
     }
     return true;
 }
@@ -384,53 +417,56 @@ bool VirtualMemoryManager::free(void* addr, size_t size) {
 
     uintptr_t raw = reinterpret_cast<uintptr_t>(addr);
     uintptr_t base_to_free = raw;
-    size_t region_size = align_up(size, PAGE_SIZE);
+    size_t region_size = align_up_page(size);
     bool skip_os_free = false;
     bool was_reserved = false;
 
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        auto found_it = m_regions.end();
+        rebuild_index_if_needed();
 
-        for (auto it = m_regions.begin(); it != m_regions.end(); ++it) {
-            if (it->start == raw) {
-                found_it = it;
-                if (!it->is_reserved) break;
-            }
-        }
-
-        if (found_it != m_regions.end()) {
-            size_t tracked_size = found_it->end - found_it->start;
-            size_t effective_size = (size > 0) ? align_up(size, PAGE_SIZE) : tracked_size;
-            if (effective_size == 0 || effective_size > tracked_size) {
-                effective_size = tracked_size;
-            }
+        // FIX #3 : O(1) lookup via map
+        auto map_it = m_region_by_start.find(raw);
+        if (map_it != m_region_by_start.end() && map_it->second < m_regions.size()) {
+            size_t idx = map_it->second;
+            auto& region = m_regions[idx];
+            size_t tracked_size = region.end - region.start;
+            size_t effective_size = (size > 0) ? align_up_page(size) : tracked_size;
+            if (effective_size == 0 || effective_size > tracked_size) effective_size = tracked_size;
 
             region_size = effective_size;
-            base_to_free = found_it->alloc_base ? found_it->alloc_base : raw;
-            was_reserved = found_it->is_reserved;
+            base_to_free = region.alloc_base ? region.alloc_base : raw;
+            was_reserved = region.is_reserved;
 
-            if (found_it->is_flexible) {
+            if (region.is_flexible) {
                 m_flexible_used = (m_flexible_used > effective_size) ? (m_flexible_used - effective_size) : 0;
             }
 
             if (!was_reserved) {
-                for (const auto& other : m_regions) {
-                    if (other.is_reserved && other.alloc_base == base_to_free) {
-                        skip_os_free = true;
-                        break;
-                    }
+                // FIX #3 : O(1) via unordered_set
+                if (m_reserved_alloc_bases.count(base_to_free)) {
+                    skip_os_free = true;
                 }
             }
 
             if (effective_size < tracked_size) {
-                found_it->start += effective_size;
-                if (found_it->alloc_base == raw) {
-                    found_it->alloc_base += effective_size;
-                }
+                // Split : on réduit la région
+                m_region_by_start.erase(raw);
+                region.start += effective_size;
+                if (region.alloc_base == raw) region.alloc_base += effective_size;
+                m_region_by_start[region.start] = idx;
                 skip_os_free = true;
+                m_index_dirty = true;
             } else {
-                m_regions.erase(found_it);
+                // FIX #3 : swap-and-pop au lieu de erase O(n)
+                m_region_by_start.erase(raw);
+                size_t last_idx = m_regions.size() - 1;
+                if (idx != last_idx) {
+                    m_regions[idx] = std::move(m_regions[last_idx]);
+                    m_region_by_start[m_regions[idx].start] = idx;
+                }
+                m_regions.pop_back();
+                m_index_dirty = true;
             }
         }
     }
@@ -452,10 +488,18 @@ bool VirtualMemoryManager::free(void* addr, size_t size) {
 void VirtualMemoryManager::set_region_name(uintptr_t addr, size_t size, const char* name) {
     if (!name || size == 0 || size > UINTPTR_MAX - addr) return;
     std::lock_guard<std::mutex> lock(m_mutex);
-    for (auto& entry : m_regions) {
-        if (!entry.is_reserved && addr < entry.end && (addr + size) > entry.start) {
-            entry.name = name;
+    rebuild_index_if_needed();
+    auto it = std::upper_bound(m_region_index_by_start.begin(), m_region_index_by_start.end(), addr,
+        [this](uintptr_t a, size_t idx) { return a < m_regions[idx].start; });
+    if (it != m_region_index_by_start.begin()) --it;
+    while (it != m_region_index_by_start.end()) {
+        auto& entry = m_regions[*it];
+        if (entry.start >= addr + size) break;
+        if (!entry.is_reserved) {
+            std::strncpy(entry.name, name, sizeof(entry.name) - 1);
+            entry.name[sizeof(entry.name) - 1] = '\0';
         }
+        ++it;
     }
 }
 
@@ -464,29 +508,26 @@ bool VirtualMemoryManager::query_virtual(uintptr_t addr, int flags, SceKernelVir
     std::memset(out_info, 0, sizeof(SceKernelVirtualQueryInfo));
 
     std::lock_guard<std::mutex> lock(m_mutex);
+    rebuild_index_if_needed();
     const VirtualRegion* found = nullptr;
 
+    // FIX #2 : recherche binaire
+    auto it = std::upper_bound(m_region_index_by_start.begin(), m_region_index_by_start.end(), addr,
+        [this](uintptr_t a, size_t idx) { return a < m_regions[idx].start; });
+
     if (flags & 1) {
-        uintptr_t best_start = UINTPTR_MAX;
-        for (const auto& entry : m_regions) {
-            if (addr < entry.end && (entry.start < best_start || (entry.start == best_start && !entry.is_reserved))) {
-                best_start = entry.start;
-                found = &entry;
-            }
+        // "next" : région suivante
+        if (it != m_region_index_by_start.end()) found = &m_regions[*it];
+        if (!found && it != m_region_index_by_start.begin()) {
+            auto prev = it - 1;
+            if (addr < m_regions[*prev].end) found = &m_regions[*prev];
         }
     } else {
-        for (const auto& entry : m_regions) {
-            if (!entry.is_reserved && addr >= entry.start && addr < entry.end) {
-                found = &entry;
-                break;
-            }
-        }
-        if (!found) {
-            for (const auto& entry : m_regions) {
-                if (entry.is_reserved && addr >= entry.start && addr < entry.end) {
-                    found = &entry;
-                    break;
-                }
+        // "exact" : région contenant addr
+        if (it != m_region_index_by_start.begin()) {
+            auto prev = it - 1;
+            if (addr >= m_regions[*prev].start && addr < m_regions[*prev].end) {
+                found = &m_regions[*prev];
             }
         }
     }
@@ -498,7 +539,7 @@ bool VirtualMemoryManager::query_virtual(uintptr_t addr, int flags, SceKernelVir
             out_info->start      = reinterpret_cast<uint64_t>(mbi.BaseAddress);
             out_info->end        = out_info->start + mbi.RegionSize;
             out_info->protection = win32_to_ps4_prot(mbi.Protect);
-            out_info->bitfields  = (1u << 4); // isCommitted
+            out_info->bitfields  = (1u << 4);
             return true;
         }
         return false;
@@ -517,51 +558,46 @@ bool VirtualMemoryManager::query_virtual(uintptr_t addr, int flags, SceKernelVir
     if (found->is_direct)    bf |= (1u << 1);
     if (found->is_committed) bf |= (1u << 4);
     out_info->bitfields = bf;
-    if (!found->name.empty()) {
-        std::size_t copy_len = std::min(found->name.size(), sizeof(out_info->name) - 1);
-        std::memcpy(out_info->name, found->name.data(), copy_len);
-        out_info->name[copy_len] = '\0';
+    if (found->name[0] != '\0') {
+        std::strncpy(out_info->name, found->name, sizeof(out_info->name) - 1);
+        out_info->name[sizeof(out_info->name) - 1] = '\0';
     }
     return true;
 }
 
 int VirtualMemoryManager::allocate_direct_memory(uint64_t search_start, uint64_t search_end,
                                                  size_t length, size_t alignment, int32_t type, uint64_t* out_addr) {
-    if (length == 0 || !out_addr) return -0x7FFDFFEA; // SCE_KERNEL_ERROR_EINVAL
+    if (length == 0 || !out_addr) return -0x7FFDFFEA;
     if (alignment != 0 && !is_power_of_two(alignment)) return -0x7FFDFFEA;
 
     size_t align = (alignment < PAGE_SIZE) ? PAGE_SIZE : alignment;
-    size_t len_aligned = align_up(length, PAGE_SIZE);
+    size_t len_aligned = align_up_page(length);
     if (len_aligned == 0) return -0x7FFDFFEA;
 
     uint64_t end = (search_end == 0 || search_end > TOTAL_DIRECT_MEMORY) ? TOTAL_DIRECT_MEMORY : search_end;
     if (search_start >= end) return -0x7FFDFFEA;
 
     uint64_t start = align_up(search_start, align);
-    if (start == 0 && search_start > 0) return -0x7FFDFFF4; // SCE_KERNEL_ERROR_ENOMEM
+    if (start == 0 && search_start > 0) return -0x7FFDFFF4;
 
     std::lock_guard<std::mutex> lock(m_mutex);
-    std::sort(m_direct_blocks.begin(), m_direct_blocks.end(),
-              [](const DirectMemoryBlock& a, const DirectMemoryBlock& b) { return a.start < b.start; });
-
+    // FIX #5 : m_direct_blocks est maintenu trié, pas de double tri
     uint64_t candidate = start;
     for (const auto& blk : m_direct_blocks) {
-        if (len_aligned <= blk.start && candidate <= blk.start - len_aligned) {
-            break;
-        }
+        if (blk.start >= end) break;
+        if (len_aligned <= blk.start && candidate <= blk.start - len_aligned) break;
         if (candidate < blk.end) {
             candidate = align_up(blk.end, align);
             if (candidate == 0) return -0x7FFDFFF4;
         }
     }
 
-    if (len_aligned > end || candidate > end - len_aligned) {
-        return -0x7FFDFFF4; // SCE_KERNEL_ERROR_ENOMEM
-    }
+    if (len_aligned > end || candidate > end - len_aligned) return -0x7FFDFFF4;
 
-    m_direct_blocks.push_back({candidate, candidate + len_aligned, type});
-    std::sort(m_direct_blocks.begin(), m_direct_blocks.end(),
-              [](const DirectMemoryBlock& a, const DirectMemoryBlock& b) { return a.start < b.start; });
+    // Insertion triée O(log n) + memmove O(n)
+    auto ins_it = std::lower_bound(m_direct_blocks.begin(), m_direct_blocks.end(), candidate,
+        [](const DirectMemoryBlock& b, uint64_t val) { return b.start < val; });
+    m_direct_blocks.insert(ins_it, {candidate, candidate + len_aligned, type});
 
     *out_addr = candidate;
     return 0;
@@ -570,8 +606,8 @@ int VirtualMemoryManager::allocate_direct_memory(uint64_t search_start, uint64_t
 int VirtualMemoryManager::release_direct_memory(uint64_t start, size_t length) {
     if (length == 0) return 0;
 
-    uint64_t rel_start = align_down(start, PAGE_SIZE);
-    uint64_t rel_end = align_up(start + length, PAGE_SIZE);
+    uint64_t rel_start = align_down_page(start);
+    uint64_t rel_end = align_up_page(start + length);
     if (rel_end <= rel_start) return -0x7FFDFFEA;
 
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -582,12 +618,8 @@ int VirtualMemoryManager::release_direct_memory(uint64_t start, size_t length) {
         if (b.end <= rel_start || b.start >= rel_end) {
             updated.push_back(b);
         } else {
-            if (b.start < rel_start) {
-                updated.push_back({b.start, rel_start, b.memory_type});
-            }
-            if (b.end > rel_end) {
-                updated.push_back({rel_end, b.end, b.memory_type});
-            }
+            if (b.start < rel_start) updated.push_back({b.start, rel_start, b.memory_type});
+            if (b.end > rel_end)     updated.push_back({rel_end, b.end, b.memory_type});
         }
     }
 
@@ -600,15 +632,26 @@ int VirtualMemoryManager::query_direct_memory(uint64_t offset, int flags, SceKer
     std::memset(out_info, 0, sizeof(SceKernelDirectMemoryQueryInfo));
 
     std::lock_guard<std::mutex> lock(m_mutex);
-    for (const auto& blk : m_direct_blocks) {
-        if ((flags & 1) ? (offset < blk.end) : (offset >= blk.start && offset < blk.end)) {
-            out_info->start      = static_cast<int64_t>(blk.start);
-            out_info->end        = static_cast<int64_t>(blk.end);
-            out_info->memoryType = blk.memory_type;
+    // FIX #7 : recherche binaire
+    auto it = std::upper_bound(m_direct_blocks.begin(), m_direct_blocks.end(), offset,
+        [](uint64_t val, const DirectMemoryBlock& b) { return val < b.start; });
+
+    if (it != m_direct_blocks.begin()) {
+        auto prev = std::prev(it);
+        if (offset >= prev->start && offset < prev->end) {
+            out_info->start      = static_cast<int64_t>(prev->start);
+            out_info->end        = static_cast<int64_t>(prev->end);
+            out_info->memoryType = prev->memory_type;
             return 0;
         }
     }
-    return -0x7FFDFFF3; // SCE_KERNEL_ERROR_EACCES
+    if ((flags & 1) && it != m_direct_blocks.end()) {
+        out_info->start      = static_cast<int64_t>(it->start);
+        out_info->end        = static_cast<int64_t>(it->end);
+        out_info->memoryType = it->memory_type;
+        return 0;
+    }
+    return -0x7FFDFFF3;
 }
 
 size_t VirtualMemoryManager::get_available_direct_memory(uint64_t search_start, uint64_t search_end, size_t alignment) {
@@ -629,7 +672,7 @@ size_t VirtualMemoryManager::get_available_direct_memory(uint64_t search_start, 
         uint64_t gap_end = std::min(blk.start, end);
         uint64_t aligned_cursor = align_up(cursor, align);
         if (aligned_cursor != 0 && aligned_cursor < gap_end) {
-            uint64_t avail = align_down(gap_end - aligned_cursor, PAGE_SIZE);
+            uint64_t avail = align_down_page(gap_end - aligned_cursor);
             if (avail > max_contiguous) max_contiguous = avail;
         }
         cursor = std::max(cursor, blk.end);
@@ -639,7 +682,7 @@ size_t VirtualMemoryManager::get_available_direct_memory(uint64_t search_start, 
     if (cursor < end) {
         uint64_t aligned_cursor = align_up(cursor, align);
         if (aligned_cursor != 0 && aligned_cursor < end) {
-            uint64_t avail = align_down(end - aligned_cursor, PAGE_SIZE);
+            uint64_t avail = align_down_page(end - aligned_cursor);
             if (avail > max_contiguous) max_contiguous = avail;
         }
     }
