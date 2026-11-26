@@ -1,10 +1,8 @@
 @echo off
 setlocal EnableExtensions EnableDelayedExpansion
-chcp 65001 >nul 2>&1
 cd /d "%~dp0"
-title orbis_emu — PlayStation 4 Emulator Launcher
+title orbis_emu - PlayStation 4 Emulator Launcher
 
-:: Activation des séquences ANSI sur Windows 10/11
 for /f %%A in ('echo prompt $E ^| cmd') do set "ESC=%%A"
 set "C_RST=%ESC%[0m"
 set "C_CYN=%ESC%[96m"
@@ -15,7 +13,6 @@ set "C_RED=%ESC%[91m"
 set "C_DIM=%ESC%[90m"
 set "C_WHT=%ESC%[97m"
 
-:: Glisser-déposer direct d'un .pkg / eboot.bin / .elf sur le .bat
 if not "%~1"=="" (
     if not exist "%~dp0build\orbis_emu.exe" (
         echo %C_RED%[ERREUR]%C_RST% build\orbis_emu.exe introuvable. Compilez d'abord ^(option 3^).
@@ -31,22 +28,21 @@ if not "%~1"=="" (
 :MENU
 cls
 echo.
-echo   %C_CYN%╔══════════════════════════════════════════════════════════════╗%C_RST%
-echo   %C_CYN%║%C_RST%   %C_MAG%██████╗ ██████╗ ██████╗ ██╗███████╗    ███████╗███╗   ███╗%C_CYN%║%C_RST%
-echo   %C_CYN%║%C_RST%   %C_MAG%██╔═══██╗██╔══██╗██╔══██╗██║██╔════╝    ██╔════╝████╗ ████║%C_CYN%║%C_RST%
-echo   %C_CYN%║%C_RST%   %C_MAG%██║   ██║██████╔╝██████╔╝██║███████╗    █████╗  ██╔████╔██║%C_CYN%║%C_RST%
-echo   %C_CYN%║%C_RST%   %C_MAG%██║   ██║██╔══██╗██╔══██╗██║╚════██║    ██╔══╝  ██║╚██╔╝██║%C_CYN%║%C_RST%
-echo   %C_CYN%║%C_RST%   %C_MAG%╚██████╔╝██║  ██║██████╔╝██║███████║    ███████╗██║ ╚═╝ ██║%C_CYN%║%C_RST%
-echo   %C_CYN%║%C_RST%   %C_MAG% ╚═════╝ ╚═╝  ╚═╝╚═════╝ ╚═╝╚══════╝    ╚══════╝╚═╝     ╚═╝%C_CYN%║%C_RST%
-echo   %C_CYN%╠══════════════════════════════════════════════════════════════╣%C_RST%
-echo   %C_CYN%║%C_RST%  %C_WHT%PS4 HLE Emulator%C_RST% %C_DIM%• Direct3D 11 • GCN VM • Support .PKG%C_RST%   %C_CYN%║%C_RST%
-echo   %C_CYN%╚══════════════════════════════════════════════════════════════╝%C_RST%
+echo   %C_CYN%+==============================================================+%C_RST%
+echo   %C_CYN%^|%C_RST%   %C_MAG% ___  ____  ____  ___ ____    _____ __  __ _   _%C_RST%          %C_CYN%^|%C_RST%
+echo   %C_CYN%^|%C_RST%   %C_MAG%/ _ \^|  _ \^| __ ^)^|_ _/ ___^|  ^| ____^|  \/  ^| ^| ^| ^|%C_RST%         %C_CYN%^|%C_RST%
+echo   %C_CYN%^|%C_RST%  %C_MAG%^| ^| ^| ^| ^|_^) ^|  _ \ ^| ^|\___ \  ^|  _^| ^| ^|\^/| ^| ^| ^| ^|%C_RST%         %C_CYN%^|%C_RST%
+echo   %C_CYN%^|%C_RST%  %C_MAG%^| ^|_^| ^|  _ ^<^| ^|_^) ^|^| ^| ___) ^| ^| ^|___^| ^|  ^| ^| ^|_^| ^|%C_RST%         %C_CYN%^|%C_RST%
+echo   %C_CYN%^|%C_RST%   %C_MAG%\___/^|_^| \_\____/___^|____/  ^|_____^|_^|  ^|_^|\___/%C_RST%          %C_CYN%^|%C_RST%
+echo   %C_CYN%+==============================================================+%C_RST%
+echo   %C_CYN%^|%C_RST%  %C_WHT%PS4 HLE Emulator%C_RST% %C_DIM%- Direct3D 11 - GCN VM - Support .PKG%C_RST%     %C_CYN%^|%C_RST%
+echo   %C_CYN%+==============================================================+%C_RST%
 echo.
 
 if exist "%~dp0build\orbis_emu.exe" (
-    echo   %C_GRN%●%C_RST% Emulateur : %C_WHT%build\orbis_emu.exe pret%C_RST%
+    echo   %C_GRN%[*]%C_RST% Emulateur : %C_WHT%build\orbis_emu.exe pret%C_RST%
 ) else (
-    echo   %C_YLW%●%C_RST% Emulateur : %C_YLW%non compile ^(choisissez 3 pour compiler^)%C_RST%
+    echo   %C_YLW%[!]%C_RST% Emulateur : %C_YLW%non compile ^(choisissez 3 pour compiler^)%C_RST%
 )
 echo.
 echo   %C_CYN%[1]%C_RST% Lancer l'interface graphique %C_DIM%(Launcher\main.py)%C_RST%
@@ -55,7 +51,7 @@ echo   %C_CYN%[3]%C_RST% Compiler / Mettre a jour %C_DIM%(cmake --build build)%C
 echo   %C_CYN%[4]%C_RST% Quitter
 echo.
 set "CHOICE="
-set /p "CHOICE=  %C_MAG%❯%C_RST% Choix [1-4] : "
+set /p "CHOICE=  > Choix [1-4] : "
 
 if "%CHOICE%"=="1" goto GUI
 if "%CHOICE%"=="2" goto DIRECT
@@ -80,7 +76,7 @@ goto MENU
 :DIRECT
 echo.
 set "ROM_PATH="
-set /p "ROM_PATH=  %C_MAG%❯%C_RST% Glissez-deposez un .pkg ou eboot.bin : "
+set /p "ROM_PATH=  > Glissez-deposez un .pkg ou eboot.bin : "
 set "ROM_PATH=%ROM_PATH:"=%"
 if "%ROM_PATH%"=="" goto MENU
 if not exist "%ROM_PATH%" (
