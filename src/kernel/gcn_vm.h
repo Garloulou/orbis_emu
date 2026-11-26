@@ -12,7 +12,7 @@ struct GpuState;
 // Attributs exportés par le Vertex Shader (jusqu'à 16 paramètres vec4)
 struct VsOutput {
     float pos[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-    float params[16][4]{};
+    float params[32][4]{};   // PS4 supporte PARAM0..31
 };
 
 // Résultat d'un Pixel Shader (MRT0 RGBA + discard)
