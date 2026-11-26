@@ -2,8 +2,11 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <cstring>
 #include <string>
 #include <vector>
+#include <unordered_map>
+#include <unordered_set>
 #include <mutex>
 
 struct SceKernelVirtualQueryInfo;
@@ -40,7 +43,7 @@ struct VirtualRegion {
     bool        is_flexible  = false;
     bool        is_reserved  = false;
     bool        is_committed = true;
-    std::string name;
+    char        name[64]     = {};   // FIX #6 : char fixe au lieu de std::string
 };
 
 struct DirectMemoryBlock {
@@ -83,15 +86,31 @@ public:
     }
     static uintptr_t align_up(uintptr_t value, uintptr_t alignment = PAGE_SIZE);
     static uintptr_t align_down(uintptr_t value, uintptr_t alignment = PAGE_SIZE);
+    static inline uintptr_t align_up_page(uintptr_t value) {
+        return (value + PAGE_SIZE - 1) & ~(static_cast<uintptr_t>(PAGE_SIZE) - 1);
+    }
+    static inline uintptr_t align_down_page(uintptr_t value) {
+        return value & ~(static_cast<uintptr_t>(PAGE_SIZE) - 1);
+    }
     static int32_t to_ps4_prot(MemoryProtection prot);
     static MemoryProtection from_ps4_prot(int32_t ps4_prot);
 
 private:
-    std::mutex m_mutex;
+    void rebuild_index_if_needed() const;
+
+    mutable std::mutex m_mutex;
     std::vector<VirtualRegion> m_regions;
     std::vector<DirectMemoryBlock> m_direct_blocks;
     uintptr_t m_next_aligned_probe = 0x0000001000000000ULL;
     size_t m_flexible_used = 0;
+
+    // FIX #1 : index trié + map O(1) par adresse de début
+    mutable std::vector<size_t> m_region_index_by_start;
+    mutable std::unordered_map<uintptr_t, size_t> m_region_by_start;
+    mutable bool m_index_dirty = true;
+
+    // FIX #3 : set O(1) des alloc_base réservés
+    std::unordered_set<uintptr_t> m_reserved_alloc_bases;
 };
 
 } // namespace Kernel
