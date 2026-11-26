@@ -717,8 +717,9 @@ void D3D11Backend::draw_triangles(const D3D11Vertex* verts,
         uint32_t       pitch_t = ((ts[4] >> 13) & 0x3FFFU) + 1U;
         if (pitch_t < w_t) pitch_t = w_t;
         const bool is_dyn_yuv = (tsharp_uv != nullptr && (dfmt_t == 1 || dfmt_t == 3) && (tile_t == 8 || tile_t == 31));
+        const bool is_dyn_tex = is_dyn_yuv || (dfmt_t == 16 && (tile_t == 8 || tile_t == 31));
 
-        if (!is_dyn_yuv) {
+        if (!is_dyn_tex) {
             auto it = m_impl->tex_cache.find(key);
             if (it != m_impl->tex_cache.end()) {
                 const auto& c = it->second;
@@ -808,16 +809,16 @@ void D3D11Backend::draw_triangles(const D3D11Vertex* verts,
         if (px && tw > 0 && th > 0 && tw <= MAX_D3D11_TEX_DIM && th <= MAX_D3D11_TEX_DIM) {
             D3D11_TEXTURE2D_DESC td{};
             td.Width = tw; td.Height = th;
-            td.MipLevels = is_dyn_yuv ? 1 : 0;
+            td.MipLevels = is_dyn_tex ? 1 : 0;
             td.ArraySize = 1;
             td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
             td.SampleDesc.Count = 1;
-            td.Usage = is_dyn_yuv ? D3D11_USAGE_IMMUTABLE : D3D11_USAGE_DEFAULT;
-            td.BindFlags = is_dyn_yuv ? D3D11_BIND_SHADER_RESOURCE
+            td.Usage = is_dyn_tex ? D3D11_USAGE_IMMUTABLE : D3D11_USAGE_DEFAULT;
+            td.BindFlags = is_dyn_tex ? D3D11_BIND_SHADER_RESOURCE
                                       : (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
-            td.MiscFlags = is_dyn_yuv ? 0 : D3D11_RESOURCE_MISC_GENERATE_MIPS;
+            td.MiscFlags = is_dyn_tex ? 0 : D3D11_RESOURCE_MISC_GENERATE_MIPS;
             ID3D11Texture2D* tex = nullptr;
-            if (is_dyn_yuv) {
+            if (is_dyn_tex) {
                 D3D11_SUBRESOURCE_DATA init{};
                 init.pSysMem = px;
                 init.SysMemPitch = tw * 4U;

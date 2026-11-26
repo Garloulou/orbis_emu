@@ -1415,6 +1415,18 @@ static int SYSV_ABI hle_sceKernelGetModuleInfoForUnwind(uintptr_t addr, int flag
     if (info) std::memset(info, 0, 0x130);
     return static_cast<int>(0x80020002); // ENOENT (pas de table unwind externe)
 }
+static int64_t SYSV_ABI hle_sceKernelGetSanitizerReplaceExternal(uint64_t* info) {
+    static uint64_t s_dummy_slot0 = 0;
+    static uint64_t s_dummy_slot1 = 0;
+    if (info && info[0] >= 0x20) {
+        uint32_t* flags = reinterpret_cast<uint32_t*>(&info[1]);
+        flags[1] = 0; // Sanitizer désactivé
+        info[2] = reinterpret_cast<uint64_t>(&s_dummy_slot0);
+        info[3] = reinterpret_cast<uint64_t>(&s_dummy_slot1);
+    }
+    return 0;
+}
+
 void SyscallManager::register_sce_libraries() {
     #define REG_HLE(fn_name, impl) register_symbol(fn_name, 0, reinterpret_cast<uintptr_t>(&impl))
 
@@ -1623,8 +1635,8 @@ void SyscallManager::register_sce_libraries() {
     REG_HLE("sceKernelUuidCreate", hle_sceKernelUuidCreate);
     REG_HLE("sceKernelCheckReachability", hle_sceCommonStubZero);
     REG_HLE("sceKernelSetProcessProperty", hle_sceCommonStubZero);
-    REG_HLE("sceKernelGetSanitizerNewReplaceExternal", hle_sceCommonStubZero);
-    REG_HLE("sceKernelGetSanitizerMallocReplaceExternal", hle_sceCommonStubZero);
+    REG_HLE("sceKernelGetSanitizerNewReplaceExternal", hle_sceKernelGetSanitizerReplaceExternal);
+    REG_HLE("sceKernelGetSanitizerMallocReplaceExternal", hle_sceKernelGetSanitizerReplaceExternal);
 
     // --- libSceSystemService / AppContent / SaveData / NpTrophy ---
     REG_HLE("sceSystemServiceGetStatus", hle_sceSystemServiceGetStatus);
