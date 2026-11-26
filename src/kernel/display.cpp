@@ -4,6 +4,7 @@
 #include <chrono>
 #include <thread>
 #include <cstring>
+#include <cstdint>
 #include <cstdlib>
 #include <cstdio>
 #include <string>
@@ -105,7 +106,8 @@ static LRESULT CALLBACK emulator_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPA
     switch (msg) {
         case WM_CLOSE:
             std::cout << "\n[Display] Fermeture demandee par l'utilisateur.\n" << std::flush;
-            std::exit(0);
+            DestroyWindow(hwnd);
+            ExitProcess(0);
             return 0;
         case WM_DESTROY:
             PostQuitMessage(0);
@@ -196,8 +198,8 @@ static void apply_radial_deadzone(
     if (nx > -0.18 && nx < 0.18) nx = 0.0;
     if (ny > -0.18 && ny < 0.18) ny = 0.0;
 
-    int sx = 128 + static_cast<int>(nx * 127.0);
-    int sy = 128 + static_cast<int>(ny * 127.0);
+    long sx = 128 + std::lround(nx * 127.0);
+    long sy = 128 + std::lround(ny * 127.0);
     if (sx < 0) sx = 0; else if (sx > 255) sx = 255;
     if (sy < 0) sy = 0; else if (sy > 255) sy = 255;
 
@@ -211,13 +213,13 @@ static bool poll_physical_gamepad(
     uint8_t& out_rx, uint8_t& out_ry,
     uint8_t& out_l2, uint8_t& out_r2)
 {
-    static bool s_backend_logged = false;
-    static int s_active_xinput_port = -1; // -1 = inconnu/aucun
-    static bool s_active_winmm = false;
+    static int s_logged_backend = 0; // 0 = aucun, 1 = XInput, 2 = WinMM
+    static int s_active_xinput_port = -1;
+    static int s_active_winmm_port = -1;
     static auto s_last_scan = std::chrono::steady_clock::time_point{};
 
     bool do_full_scan = false;
-    if (s_active_xinput_port < 0 && !s_active_winmm) {
+    if (s_active_xinput_port < 0 && s_active_winmm_port < 0) {
         auto now = std::chrono::steady_clock::now();
         if (s_last_scan.time_since_epoch().count() == 0 ||
             std::chrono::duration_cast<std::chrono::milliseconds>(now - s_last_scan).count() >= 2000) {
@@ -249,9 +251,10 @@ static bool poll_physical_gamepad(
             RawXInputState state{};
             if (pXInputGetState(pad_idx, &state) == 0) {
                 s_active_xinput_port = static_cast<int>(pad_idx);
-                if (!s_backend_logged) {
+                s_active_winmm_port = -1;
+                if (s_logged_backend != 1) {
                     std::cout << "[Pad] Manette XInput active (port " << pad_idx << ").\n";
-                    s_backend_logged = true;
+                    s_logged_backend = 1;
                 }
 
                 const auto& gp = state.Gamepad;
@@ -296,59 +299,74 @@ static bool poll_physical_gamepad(
         return nullptr;
     }();
 
-    if (pJoyGetPosEx && (do_full_scan || s_active_winmm)) {
-        RawJoyInfoEx joy{};
-        joy.dwSize = sizeof(RawJoyInfoEx);
-        joy.dwFlags = 0x000000FF;
-        // Pre-initialiser au centre exact pour eviter qu'un axe absent ne lise 0
-        joy.dwXpos = 32768;
-        joy.dwYpos = 32768;
-        joy.dwZpos = 32768;
-        joy.dwRpos = 32768;
+    if (pJoyGetPosEx && (do_full_scan || s_active_winmm_port >= 0)) {
+        uint32_t start_joy = (s_active_winmm_port >= 0) ? static_cast<uint32_t>(s_active_winmm_port) : 0u;
+        uint32_t end_joy   = (s_active_winmm_port >= 0) ? (start_joy + 1u) : 16u;
 
-        if (pJoyGetPosEx(0, &joy) == 0) {
-            s_active_winmm = true;
-            if (!s_backend_logged) {
-                std::cout << "[Pad] Manette WinMM/HID active (port 0).\n";
-                s_backend_logged = true;
+        for (uint32_t joy_id = start_joy; joy_id < end_joy; ++joy_id) {
+            RawJoyInfoEx joy{};
+            joy.dwSize = sizeof(RawJoyInfoEx);
+            joy.dwFlags = 0x000000FF;
+            // Pre-initialiser au centre exact pour eviter qu'un axe absent ne lise 0
+            joy.dwXpos = 32768;
+            joy.dwYpos = 32768;
+            joy.dwZpos = 32768;
+            joy.dwRpos = 32768;
+            joy.dwUpos = 0;
+            joy.dwVpos = 0;
+
+            if (pJoyGetPosEx(joy_id, &joy) == 0) {
+                s_active_winmm_port = static_cast<int>(joy_id);
+                if (s_logged_backend != 2) {
+                    std::cout << "[Pad] Manette WinMM/HID active (port " << joy_id << ").\n";
+                    s_logged_backend = 2;
+                }
+
+                uint32_t btns = 0;
+                if (joy.dwButtons & (1u << 0))  btns |= PS4_BTN_SQUARE;
+                if (joy.dwButtons & (1u << 1))  btns |= PS4_BTN_CROSS;
+                if (joy.dwButtons & (1u << 2))  btns |= PS4_BTN_CIRCLE;
+                if (joy.dwButtons & (1u << 3))  btns |= PS4_BTN_TRIANGLE;
+                if (joy.dwButtons & (1u << 4))  btns |= PS4_BTN_L1;
+                if (joy.dwButtons & (1u << 5))  btns |= PS4_BTN_R1;
+                if (joy.dwButtons & (1u << 6))  btns |= PS4_BTN_L2;
+                if (joy.dwButtons & (1u << 7))  btns |= PS4_BTN_R2;
+                if (joy.dwButtons & (1u << 9))  btns |= PS4_BTN_OPTIONS;
+                if (joy.dwButtons & (1u << 10)) btns |= PS4_BTN_L3;
+                if (joy.dwButtons & (1u << 11)) btns |= PS4_BTN_R3;
+                if (joy.dwButtons & (1u << 13)) btns |= PS4_BTN_TOUCH_PAD;
+
+                // En WinMM, les angles POV valides vont de 0 a 35900 (neutre = 0xFFFF ou 0xFFFFFFFF)
+                if (joy.dwPOV < 36000) {
+                    if (joy.dwPOV >= 31500 || joy.dwPOV <= 4500)   btns |= PS4_BTN_UP;
+                    if (joy.dwPOV >= 4500  && joy.dwPOV <= 13500)  btns |= PS4_BTN_RIGHT;
+                    if (joy.dwPOV >= 13500 && joy.dwPOV <= 22500)  btns |= PS4_BTN_DOWN;
+                    if (joy.dwPOV >= 22500 && joy.dwPOV <= 31500)  btns |= PS4_BTN_LEFT;
+                }
+
+                uint8_t l2_val = static_cast<uint8_t>(joy.dwUpos >> 8);
+                uint8_t r2_val = static_cast<uint8_t>(joy.dwVpos >> 8);
+                if (l2_val > 30) btns |= PS4_BTN_L2;
+                if (r2_val > 30) btns |= PS4_BTN_R2;
+                if ((btns & PS4_BTN_L2) && l2_val == 0) l2_val = 255;
+                if ((btns & PS4_BTN_R2) && r2_val == 0) r2_val = 255;
+
+                out_buttons |= btns;
+                apply_radial_deadzone(
+                    static_cast<int>(joy.dwXpos) - 32768,
+                    static_cast<int>(joy.dwYpos) - 32768,
+                    32767, 10500, out_lx, out_ly);
+                // Sur HID DualShock 4/DualSense : Z = Stick Droit X, R = Stick Droit Y
+                apply_radial_deadzone(
+                    static_cast<int>(joy.dwZpos) - 32768,
+                    static_cast<int>(joy.dwRpos) - 32768,
+                    32767, 10500, out_rx, out_ry);
+                out_l2 = l2_val;
+                out_r2 = r2_val;
+                return true;
             }
-
-            uint32_t btns = 0;
-            if (joy.dwButtons & (1u << 0))  btns |= PS4_BTN_SQUARE;
-            if (joy.dwButtons & (1u << 1))  btns |= PS4_BTN_CROSS;
-            if (joy.dwButtons & (1u << 2))  btns |= PS4_BTN_CIRCLE;
-            if (joy.dwButtons & (1u << 3))  btns |= PS4_BTN_TRIANGLE;
-            if (joy.dwButtons & (1u << 4))  btns |= PS4_BTN_L1;
-            if (joy.dwButtons & (1u << 5))  btns |= PS4_BTN_R1;
-            if (joy.dwButtons & (1u << 6))  btns |= PS4_BTN_L2;
-            if (joy.dwButtons & (1u << 7))  btns |= PS4_BTN_R2;
-            if (joy.dwButtons & (1u << 9))  btns |= PS4_BTN_OPTIONS;
-            if (joy.dwButtons & (1u << 10)) btns |= PS4_BTN_L3;
-            if (joy.dwButtons & (1u << 11)) btns |= PS4_BTN_R3;
-            if (joy.dwButtons & (1u << 13)) btns |= PS4_BTN_TOUCH_PAD;
-
-            if (joy.dwPOV != 0xFFFF) {
-                if (joy.dwPOV >= 31500 || joy.dwPOV <= 4500)   btns |= PS4_BTN_UP;
-                if (joy.dwPOV >= 4500  && joy.dwPOV <= 13500)  btns |= PS4_BTN_RIGHT;
-                if (joy.dwPOV >= 13500 && joy.dwPOV <= 22500)  btns |= PS4_BTN_DOWN;
-                if (joy.dwPOV >= 22500 && joy.dwPOV <= 31500)  btns |= PS4_BTN_LEFT;
-            }
-
-            out_buttons |= btns;
-            apply_radial_deadzone(
-                static_cast<int>(joy.dwXpos) - 32768,
-                static_cast<int>(joy.dwYpos) - 32768,
-                32767, 10500, out_lx, out_ly);
-            // Sur HID DualShock 4/DualSense : Z = Stick Droit X, R = Stick Droit Y
-            apply_radial_deadzone(
-                static_cast<int>(joy.dwZpos) - 32768,
-                static_cast<int>(joy.dwRpos) - 32768,
-                32767, 10500, out_rx, out_ry);
-            out_l2 = static_cast<uint8_t>(joy.dwUpos >> 8);
-            out_r2 = static_cast<uint8_t>(joy.dwVpos >> 8);
-            return true;
         }
-        s_active_winmm = false;
+        s_active_winmm_port = -1;
     }
 
     return false;
@@ -376,10 +394,25 @@ bool DisplayManager::initialize(int width, int height, const char* title) {
 
     m_window_width  = width;
     m_window_height = height;
+    m_running.store(true, std::memory_order_relaxed);
+    m_current_buttons.store(0, std::memory_order_relaxed);
+    m_fps_x10.store(0, std::memory_order_relaxed);
+    m_fps_window_initialized = false;
+    m_vsync_initialized = false;
 
 #ifdef _WIN32
+    if (m_ui_thread.joinable()) {
+        m_ui_thread.join();
+    }
+
     m_converted_frame.resize(1920 * 1080 * 4);
-    m_pending_frame.resize(1920 * 1080 * 4, 0);
+    m_pending_frame.assign(1920 * 1080 * 4, 0);
+    m_frame_ready.store(false, std::memory_order_relaxed);
+    m_hwnd.store(nullptr, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(m_hwnd_ready_mutex);
+        m_hwnd_created = false;
+    }
 
     std::string title_str(title ? title : "Orbis PS4 Emulator");
 
@@ -392,10 +425,16 @@ bool DisplayManager::initialize(int width, int height, const char* title) {
         m_hwnd_ready_cv.wait(lock, [this]{ return m_hwnd_created; });
     }
 
-    if (!m_hwnd.load()) {
+    if (!m_hwnd.load(std::memory_order_acquire)) {
+        m_running.store(false, std::memory_order_relaxed);
+        if (m_ui_thread.joinable()) {
+            m_ui_thread.join();
+        }
         std::cerr << "[Display] Echec creation fenetre.\n";
         return false;
     }
+#else
+    (void)title;
 #endif
 
     m_initialized = true;
@@ -413,7 +452,7 @@ void DisplayManager::ui_thread_func(int width, int height, const char* title) {
 
     WNDCLASSEXA wc = {};
     wc.cbSize        = sizeof(WNDCLASSEXA);
-    wc.style         = CS_HREDRAW | CS_VREDRAW;
+    wc.style         = CS_HREDRAW | CS_VREDRAW | CS_OWNDC;
     wc.lpfnWndProc   = emulator_wndproc;
     wc.hInstance     = hinst;
     wc.hCursor       = LoadCursorA(nullptr, IDC_ARROW);
@@ -434,16 +473,18 @@ void DisplayManager::ui_thread_func(int width, int height, const char* title) {
         nullptr, nullptr, hinst, nullptr
     );
 
+    if (hwnd) {
+        D3D11Backend::instance().initialize(hwnd, width, height);
+    }
+
     {
         std::lock_guard<std::mutex> lock(m_hwnd_ready_mutex);
-        m_hwnd.store(hwnd);
+        m_hwnd.store(hwnd, std::memory_order_release);
         m_hwnd_created = true;
     }
     m_hwnd_ready_cv.notify_one();
 
     if (!hwnd) return;
-
-    D3D11Backend::instance().initialize(hwnd, width, height);
 
     HDC hdc = GetDC(hwnd);
 
@@ -466,25 +507,32 @@ void DisplayManager::ui_thread_func(int width, int height, const char* title) {
             DispatchMessageA(&msg);
         }
 
+        if (!m_running.load(std::memory_order_relaxed)) {
+            break;
+        }
+
         uint32_t buttons = 0;
-        if (GetAsyncKeyState(VK_UP)     & 0x8000 || GetAsyncKeyState('W') & 0x8000)
-            buttons |= ORBIS_PAD_BUTTON_UP;
-        if (GetAsyncKeyState(VK_DOWN)   & 0x8000 || GetAsyncKeyState('S') & 0x8000)
-            buttons |= ORBIS_PAD_BUTTON_DOWN;
-        if (GetAsyncKeyState(VK_LEFT)   & 0x8000 || GetAsyncKeyState('A') & 0x8000)
-            buttons |= ORBIS_PAD_BUTTON_LEFT;
-        if (GetAsyncKeyState(VK_RIGHT)  & 0x8000 || GetAsyncKeyState('D') & 0x8000)
-            buttons |= ORBIS_PAD_BUTTON_RIGHT;
-        if (GetAsyncKeyState(VK_RETURN) & 0x8000 || GetAsyncKeyState(VK_SPACE) & 0x8000)
-            buttons |= ORBIS_PAD_BUTTON_CROSS;
-        if (GetAsyncKeyState(VK_ESCAPE) & 0x8000)
-            buttons |= ORBIS_PAD_BUTTON_OPTIONS;
-        if (GetAsyncKeyState('K') & 0x8000 || GetAsyncKeyState('Z') & 0x8000)
-            buttons |= ORBIS_PAD_BUTTON_CIRCLE;
-        if (GetAsyncKeyState('J') & 0x8000 || GetAsyncKeyState('X') & 0x8000)
-            buttons |= ORBIS_PAD_BUTTON_SQUARE;
-        if (GetAsyncKeyState('T') & 0x8000 || GetAsyncKeyState(VK_TAB) & 0x8000)
-            buttons |= PS4_BTN_TOUCH_PAD;
+        HWND fg = GetForegroundWindow();
+        if (fg == hwnd || (fg && IsChild(hwnd, fg))) {
+            if ((GetAsyncKeyState(VK_UP) & 0x8000) || (GetAsyncKeyState('W') & 0x8000))
+                buttons |= ORBIS_PAD_BUTTON_UP;
+            if ((GetAsyncKeyState(VK_DOWN) & 0x8000) || (GetAsyncKeyState('S') & 0x8000))
+                buttons |= ORBIS_PAD_BUTTON_DOWN;
+            if ((GetAsyncKeyState(VK_LEFT) & 0x8000) || (GetAsyncKeyState('A') & 0x8000))
+                buttons |= ORBIS_PAD_BUTTON_LEFT;
+            if ((GetAsyncKeyState(VK_RIGHT) & 0x8000) || (GetAsyncKeyState('D') & 0x8000))
+                buttons |= ORBIS_PAD_BUTTON_RIGHT;
+            if ((GetAsyncKeyState(VK_RETURN) & 0x8000) || (GetAsyncKeyState(VK_SPACE) & 0x8000))
+                buttons |= ORBIS_PAD_BUTTON_CROSS;
+            if (GetAsyncKeyState(VK_ESCAPE) & 0x8000)
+                buttons |= ORBIS_PAD_BUTTON_OPTIONS;
+            if ((GetAsyncKeyState('K') & 0x8000) || (GetAsyncKeyState('Z') & 0x8000))
+                buttons |= ORBIS_PAD_BUTTON_CIRCLE;
+            if ((GetAsyncKeyState('J') & 0x8000) || (GetAsyncKeyState('X') & 0x8000))
+                buttons |= ORBIS_PAD_BUTTON_SQUARE;
+            if ((GetAsyncKeyState('T') & 0x8000) || (GetAsyncKeyState(VK_TAB) & 0x8000))
+                buttons |= PS4_BTN_TOUCH_PAD;
+        }
         m_current_buttons.store(buttons, std::memory_order_relaxed);
 
         // 3. Si un frame CPU est disponible (2048/aoni), le blitter via GDI (inactif si D3D11 GPU actif)
@@ -492,31 +540,39 @@ void DisplayManager::ui_thread_func(int width, int height, const char* title) {
             m_frame_ready.exchange(false, std::memory_order_acquire)) {
             {
                 std::lock_guard<std::mutex> lock(m_frame_mutex);
-                std::memcpy(m_converted_frame.data(), m_pending_frame.data(),
-                            m_converted_frame.size());
+                if (m_converted_frame.size() >= m_pending_frame.size()) {
+                    std::memcpy(m_converted_frame.data(), m_pending_frame.data(),
+                                m_pending_frame.size());
+                }
             }
-            draw_fps_overlay_bgra(
-                reinterpret_cast<uint32_t*>(m_converted_frame.data()),
-                1920, 1080,
-                m_fps_x10.load(std::memory_order_relaxed)
-            );
-            StretchDIBits(
-                hdc,
-                0, 0, m_window_width, m_window_height,
-                0, 0, 1920, 1080,
-                m_converted_frame.data(),
-                &bmi,
-                DIB_RGB_COLORS,
-                SRCCOPY
-            );
+            if (!IsIconic(hwnd) && hdc) {
+                draw_fps_overlay_bgra(
+                    reinterpret_cast<uint32_t*>(m_converted_frame.data()),
+                    1920, 1080,
+                    m_fps_x10.load(std::memory_order_relaxed)
+                );
+                StretchDIBits(
+                    hdc,
+                    0, 0, width, height,
+                    0, 0, 1920, 1080,
+                    m_converted_frame.data(),
+                    &bmi,
+                    DIB_RGB_COLORS,
+                    SRCCOPY
+                );
+            }
         }
 
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
-    ReleaseDC(hwnd, hdc);
-    DestroyWindow(hwnd);
-    m_hwnd.store(nullptr);
+    if (hdc && IsWindow(hwnd)) {
+        ReleaseDC(hwnd, hdc);
+    }
+    if (IsWindow(hwnd)) {
+        DestroyWindow(hwnd);
+    }
+    m_hwnd.store(nullptr, std::memory_order_release);
 }
 #else
 void DisplayManager::ui_thread_func(int /*w*/, int /*h*/, const char* /*t*/) {}
@@ -528,7 +584,7 @@ void DisplayManager::ui_thread_func(int /*w*/, int /*h*/, const char* /*t*/) {}
 void DisplayManager::shutdown() {
     m_running.store(false, std::memory_order_relaxed);
 #ifdef _WIN32
-    if (m_ui_thread.joinable()) {
+    if (m_ui_thread.joinable() && m_ui_thread.get_id() != std::this_thread::get_id()) {
         m_ui_thread.join();
     }
 #endif
@@ -540,11 +596,20 @@ void DisplayManager::shutdown() {
 // ─────────────────────────────────────────────────────────────
 void DisplayManager::register_buffers(void* const* addresses, int count) {
     if (!addresses || count <= 0) return;
-    m_buffer_count = (count > 4) ? 4 : count;
-    for (int i = 0; i < m_buffer_count; ++i) {
-        m_buffers[i] = addresses[i];
+
+    int clamped = (count > 4) ? 4 : count;
+    {
+        std::lock_guard<std::mutex> lock(m_frame_mutex);
+        m_buffer_count = clamped;
+        for (int i = 0; i < m_buffer_count; ++i) {
+            m_buffers[i] = addresses[i];
+        }
+        for (int i = m_buffer_count; i < 4; ++i) {
+            m_buffers[i] = nullptr;
+        }
     }
-    std::cout << "[Display] " << m_buffer_count
+
+    std::cout << "[Display] " << clamped
               << " tampons de rendu video 1080p connectes a l'afficheur.\n";
 }
 
@@ -553,59 +618,67 @@ void DisplayManager::register_buffers(void* const* addresses, int count) {
 // ─────────────────────────────────────────────────────────────
 void DisplayManager::submit_flip(int buffer_index) {
     if (!m_initialized) {
-        initialize();
+        if (!initialize()) {
+            return;
+        }
     }
 
-    m_frame_count.fetch_add(1, std::memory_order_relaxed);
+    uint64_t fc = m_frame_count.fetch_add(1, std::memory_order_relaxed) + 1;
 
     // Calcul des FPS réels (fenêtre de 250 ms)
     {
-        static auto s_last_time = std::chrono::steady_clock::now();
-        static uint64_t s_last_frames = 0;
         auto now = std::chrono::steady_clock::now();
-        auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - s_last_time).count();
-        if (elapsed_ms >= 250) {
-            uint64_t cur = m_frame_count.load(std::memory_order_relaxed);
-            uint64_t df = cur - s_last_frames;
-            uint32_t fps10 = static_cast<uint32_t>((df * 10000ULL) / static_cast<uint64_t>(elapsed_ms));
-            m_fps_x10.store(fps10, std::memory_order_relaxed);
-            s_last_time = now;
-            s_last_frames = cur;
+        if (!m_fps_window_initialized) {
+            m_last_fps_time = now;
+            m_last_fps_frames = fc;
+            m_fps_window_initialized = true;
+        } else {
+            auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - m_last_fps_time).count();
+            if (elapsed_ms >= 250) {
+                uint64_t df = fc - m_last_fps_frames;
+                uint32_t fps10 = static_cast<uint32_t>((df * 10000ULL) / static_cast<uint64_t>(elapsed_ms));
+                m_fps_x10.store(fps10, std::memory_order_relaxed);
+                m_last_fps_time = now;
+                m_last_fps_frames = fc;
+            }
         }
     }
 
 #ifdef _WIN32
     if (D3D11Backend::instance().is_initialized() && D3D11Backend::instance().has_gpu_draws()) {
         D3D11Backend::instance().present(m_fps_x10.load(std::memory_order_relaxed));
-    } else if (buffer_index >= 0 && buffer_index < m_buffer_count && m_buffers[buffer_index]) {
-        const uint32_t* src = static_cast<const uint32_t*>(m_buffers[buffer_index]);
-
-        {
-            std::lock_guard<std::mutex> lock(m_frame_mutex);
+    } else {
+        std::lock_guard<std::mutex> lock(m_frame_mutex);
+        if (buffer_index >= 0 && buffer_index < m_buffer_count && m_buffers[buffer_index] &&
+            m_pending_frame.size() >= 1920u * 1080u * 4u) {
+            const uint32_t* __restrict rsrc = static_cast<const uint32_t*>(m_buffers[buffer_index]);
             uint32_t* __restrict dst = reinterpret_cast<uint32_t*>(m_pending_frame.data());
-            const uint32_t* __restrict rsrc = src;
             for (size_t i = 0; i < 1920 * 1080; ++i) {
                 uint32_t p = rsrc[i];
                 dst[i] = (p & 0xFF00FF00U) | ((p & 0xFFU) << 16) | ((p >> 16) & 0xFFU);
             }
+            m_frame_ready.store(true, std::memory_order_release);
         }
-        m_frame_ready.store(true, std::memory_order_release);
     }
+#else
+    (void)buffer_index;
 #endif
 
-    uint64_t fc = m_frame_count.load(std::memory_order_relaxed);
     if (fc % 60 == 0) {
         std::cout << "[Display] Frame #" << fc << " rendue (VSync 60 FPS).\n" << std::flush;
     }
 
     // Pacing VSync 60 FPS : completer jusqu'a 16.6 ms sans ajouter de delai si la frame est deja >= 16 ms
-    static auto s_next_vsync = std::chrono::steady_clock::now();
-    s_next_vsync += std::chrono::microseconds(16667);
     auto now_vs = std::chrono::steady_clock::now();
-    if (s_next_vsync > now_vs) {
-        std::this_thread::sleep_until(s_next_vsync);
+    if (!m_vsync_initialized) {
+        m_next_vsync = now_vs;
+        m_vsync_initialized = true;
+    }
+    m_next_vsync += std::chrono::microseconds(16667);
+    if (m_next_vsync > now_vs) {
+        std::this_thread::sleep_until(m_next_vsync);
     } else {
-        s_next_vsync = now_vs;
+        m_next_vsync = now_vs;
     }
 }
 
