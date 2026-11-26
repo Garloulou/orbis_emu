@@ -1,5 +1,6 @@
 #include "kernel/display.h"
-#include "kernel/d3d11_backend.h"
+#include "kernel/render_backend.h"
+#include "kernel/opengl_backend.h"
 #include <iostream>
 #include <chrono>
 #include <thread>
@@ -476,7 +477,10 @@ void DisplayManager::ui_thread_func(int width, int height, const char* title) {
     );
 
     if (hwnd) {
-        D3D11Backend::instance().initialize(hwnd, width, height);
+        if (!active_render_backend().initialize(hwnd, width, height)) {
+            set_prefer_opengl_backend(true);
+            OpenGLBackend::instance().initialize(hwnd, width, height);
+        }
     }
 
     {
@@ -542,7 +546,7 @@ void DisplayManager::ui_thread_func(int width, int height, const char* title) {
         m_current_buttons.store(buttons, std::memory_order_relaxed);
 
         // 3. Si un frame CPU est disponible (2048/aoni), le blitter via GDI (inactif si D3D11 GPU actif)
-        if (!D3D11Backend::instance().has_gpu_draws() &&
+        if (!active_render_backend().has_gpu_draws() &&
             m_frame_ready.exchange(false, std::memory_order_acquire)) {
             {
                 std::lock_guard<std::mutex> lock(m_frame_mutex);
@@ -654,8 +658,8 @@ void DisplayManager::submit_flip(int buffer_index) {
     }
 
 #ifdef _WIN32
-    if (D3D11Backend::instance().is_initialized() && D3D11Backend::instance().has_gpu_draws()) {
-        D3D11Backend::instance().present(m_fps_x10.load(std::memory_order_relaxed));
+    if (active_render_backend().is_initialized() && active_render_backend().has_gpu_draws()) {
+        active_render_backend().present(m_fps_x10.load(std::memory_order_relaxed));
     } else {
         std::lock_guard<std::mutex> lock(m_frame_mutex);
         if (buffer_index >= 0 && buffer_index < m_buffer_count && m_buffers[buffer_index] &&

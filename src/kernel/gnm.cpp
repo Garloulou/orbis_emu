@@ -1,6 +1,8 @@
 #include "kernel/gnm.h"
 #include "kernel/gcn_vm.h"
-#include "kernel/d3d11_backend.h"
+#include "kernel/gcn_ps_translator.h"
+#include "kernel/gcn_shader_compiler.h"
+#include "kernel/render_backend.h"
 #include "kernel/videodec.h"
 #include <algorithm>
 #include <atomic>
@@ -433,6 +435,7 @@ void GnmProcessor::submit_command_buffers(uint32_t count,
     uint64_t draws_before = m_state.total_draws;
     uint64_t dma_before   = m_state.total_dma;
     m_cleared_rts_this_submit.clear();
+    m_drawn_rts_this_submit.clear();
     auto t0 = std::chrono::steady_clock::now();
 
     for (uint32_t i = 0; i < count; ++i) {
@@ -651,7 +654,7 @@ void GnmProcessor::handle_type3(uint8_t opcode, uint32_t header, const uint32_t*
                 const char* lf = std::getenv("ORBIS_LOG_FRAME");
                 return lf ? std::strtoull(lf, nullptr, 10) : 0ULL;
             }();
-            if (s_log_frame_op && D3D11Backend::instance().frame_count() + 1 == s_log_frame_op) {
+            if (s_log_frame_op && active_render_backend().frame_count() + 1 == s_log_frame_op) {
                 std::cout << "[PM4_UNHANDLED] op=0x" << std::hex << static_cast<int>(opcode) << std::dec
                           << " count=" << count << "\n";
             }
@@ -678,7 +681,7 @@ void GnmProcessor::exec_dma_data(const uint32_t* payload, uint32_t count) {
         const char* lf = std::getenv("ORBIS_LOG_FRAME");
         return lf ? std::strtoull(lf, nullptr, 10) : 0ULL;
     }();
-    if (s_log_frame_dma && D3D11Backend::instance().frame_count() + 1 == s_log_frame_dma) {
+    if (s_log_frame_dma && active_render_backend().frame_count() + 1 == s_log_frame_dma) {
         std::cout << "[DMA_LOG] src_sel=" << src_sel << " dst_sel=" << dst_sel << std::hex
                   << " src=0x" << src_addr << " dst=0x" << dst_addr << std::dec << " bytes=" << byte_cnt << "\n";
     }
@@ -709,7 +712,7 @@ void GnmProcessor::exec_dma_data(const uint32_t* payload, uint32_t count) {
 
     if (wrote) {
         GcnVm::invalidate_texture_range(dst_addr, byte_cnt);
-        D3D11Backend::instance().invalidate_texture_range(dst_addr, byte_cnt);
+        active_render_backend().invalidate_texture_range(dst_addr, byte_cnt);
     }
 }
 
@@ -752,8 +755,110 @@ static bool eval_z_test(uint32_t z_func, float z, float zbuf_val) {
     }
 }
 
+// -------------------------------------------------------------------------
+// Localisation du T# reellement utilise par un pixel shader GCN.
+// Parcourt le code du PS jusqu'au premier MIMG (IMAGE_SAMPLE/LOAD), recupere son registre de
+// ressource (srsrc) puis remonte au S_LOAD_DWORDX8 / S_MOV qui l'a rempli depuis les user data.
+// Sert de repli quand les heuristiques (table udPS[8..9], T# inline) ne trouvent rien.
+// -------------------------------------------------------------------------
+static bool find_ps_tsharp_from_code(uint64_t ps_pc, const uint32_t* ud_ps, uint32_t out_ts[8]) {
+    if (ps_pc == 0 || !is_valid_gpu_ptr(ps_pc, 8)) return false;
+    // Origine de chaque SGPR : -1 inconnu, sinon (source) encodee comme ci-dessous
+    struct SgprSrc { int kind = 0; uint32_t a = 0; uint32_t b = 0; }; // kind 1 = user data idx a
+                                                                    // kind 2 = charge depuis [sbase a]+b octets
+    SgprSrc src[104];
+    for (uint32_t i = 0; i < 16 && i < 104; ++i) { src[i].kind = 1; src[i].a = i; }
+
+    uint64_t pc = ps_pc;
+    for (int step = 0; step < 1024; ++step) {
+        if (!is_valid_gpu_ptr(pc, 8)) return false;
+        const uint32_t inst = *reinterpret_cast<const uint32_t*>(pc);
+        const uint32_t inst1 = *reinterpret_cast<const uint32_t*>(pc + 4);
+        uint32_t len = 1;
+        if ((inst & 0x80000000U) == 0) {                       // VOP1 / VOPC / VOP2
+            const uint32_t top7 = (inst >> 25) & 0x7FU;
+            const uint32_t s0 = inst & 0x1FFU;
+            if (top7 == 0x3FU || top7 == 0x3EU) len = (s0 == 255) ? 2 : 1;
+            else {
+                const uint32_t op = (inst >> 25) & 0x3FU;
+                len = (s0 == 255 || op == 0x20 || op == 0x21) ? 2 : 1;
+            }
+        } else {
+            const uint32_t top9 = (inst >> 23) & 0x1FFU;
+            const uint32_t enc6 = (inst >> 26) & 0x3FU;
+            if (top9 == 0x17FU) {                                // SOPP
+                if (((inst >> 16) & 0x7FU) == 1U) return false; // S_ENDPGM sans MIMG
+            } else if (top9 == 0x17DU) {                         // SOP1
+                const uint32_t op = (inst >> 8) & 0xFFU, sdst = (inst >> 16) & 0x7FU, s0 = inst & 0xFFU;
+                len = (s0 == 255) ? 2 : 1;
+                if (op == 3 && sdst < 104 && s0 < 104) src[sdst] = src[s0];                      // S_MOV_B32
+                if (op == 4 && sdst + 1 < 104 && s0 + 1 < 104) { src[sdst] = src[s0]; src[sdst + 1] = src[s0 + 1]; } // S_MOV_B64
+            } else if (top9 == 0x17EU) {                         // SOPC
+                len = ((inst & 0xFFU) == 255 || ((inst >> 8) & 0xFFU) == 255) ? 2 : 1;
+            } else if (((inst >> 28) & 0xFU) == 0xBU) {          // SOPK
+                len = 1;
+            } else if (((inst >> 30) & 0x3U) == 2U) {            // SOP2
+                len = ((inst & 0xFFU) == 255 || ((inst >> 8) & 0xFFU) == 255) ? 2 : 1;
+                const uint32_t sdst = (inst >> 16) & 0x7FU;
+                if (sdst < 104) src[sdst].kind = 0;
+            } else if (((inst >> 27) & 0x1FU) == 0x18U) {        // SMRD
+                const uint32_t op = (inst >> 22) & 0x1FU, sdst = (inst >> 15) & 0x7FU;
+                const uint32_t sbase = ((inst >> 9) & 0x3FU) << 1;
+                const bool imm = ((inst >> 8) & 1U) != 0;
+                const uint32_t off = inst & 0xFFU;
+                uint32_t n = 1;
+                if (op == 1 || op == 9) n = 2; else if (op == 2 || op == 10) n = 4;
+                else if (op == 3 || op == 11) n = 8; else if (op == 4 || op == 12) n = 16;
+                for (uint32_t d = 0; d < n && sdst + d < 104; ++d) {
+                    if (imm && src[sbase].kind == 1) {
+                        src[sdst + d].kind = 2;
+                        src[sdst + d].a = src[sbase].a;
+                        src[sdst + d].b = off * 4U + d * 4U;
+                    } else {
+                        src[sdst + d].kind = 0;
+                    }
+                }
+            } else if (enc6 == 0x3CU) {                          // MIMG : premier echantillonnage
+                const uint32_t srsrc = ((inst1 >> 16) & 0x1FU) << 2;
+                if (srsrc + 7 >= 104) return false;
+                // T# entier dans des user data consecutives
+                if (src[srsrc].kind == 1 && src[srsrc].a + 7 < 16) {
+                    bool contiguous = true;
+                    for (uint32_t d = 1; d < 8; ++d) {
+                        if (src[srsrc + d].kind != 1 || src[srsrc + d].a != src[srsrc].a + d) contiguous = false;
+                    }
+                    if (contiguous) {
+                        for (uint32_t d = 0; d < 8; ++d) out_ts[d] = ud_ps[src[srsrc].a + d];
+                        return true;
+                    }
+                }
+                // T# charge par S_LOAD_DWORDX8 depuis une table pointee par les user data
+                if (src[srsrc].kind == 2) {
+                    // a = index de user data du pointeur de table, b = offset en octets
+                    const uint32_t ud = src[srsrc].a;
+                    if (ud + 1 >= 16) return false;
+                    const uint64_t base = static_cast<uint64_t>(ud_ps[ud]) |
+                                          (static_cast<uint64_t>(ud_ps[ud + 1] & 0xFFFFU) << 32);
+                    const uint64_t addr = base + src[srsrc].b;
+                    if (!is_valid_gpu_ptr(addr, 32)) return false;
+                    std::memcpy(out_ts, reinterpret_cast<const void*>(addr), 32);
+                    return true;
+                }
+                return false;
+            } else if (enc6 == 0x32U) {                          // VINTRP
+                len = 1;
+            } else {                                             // VOP3, MUBUF, MTBUF, DS, EXP...
+                len = 2;
+            }
+        }
+        pc += static_cast<uint64_t>(len) * 4ULL;
+    }
+    return false;
+}
+
 void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bool auto_index) {
     ++m_state.total_draws;
+    m_has_const_ps_color = false;
     uint64_t cb0_base = static_cast<uint64_t>(m_state.context_regs[CTX_CB_COLOR0_BASE]) << 8;
     bool log_this_frame = false;
     // Variables d'environnement lues une seule fois (getenv a chaque draw coutait cher)
@@ -761,13 +866,53 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
         const char* lf = std::getenv("ORBIS_LOG_FRAME");
         return lf ? std::strtoull(lf, nullptr, 10) : 0ULL;
     }();
-    static const bool s_log_3d = std::getenv("ORBIS_LOG_3D") != nullptr;
-    if (s_log_frame_target > 0 && D3D11Backend::instance().frame_count() + 1 == s_log_frame_target) {
+    static const bool s_log_3d = (std::getenv("ORBIS_LOG_3D") != nullptr) || (std::getenv("ORBIS_LOG_RENDER") != nullptr);
+    static struct RenderStats {
+        uint64_t last_frame = 0;
+        uint64_t draws_total = 0;
+        uint64_t draws_3d = 0;
+        uint64_t draws_submitted = 0;
+        uint64_t skipped_cb0 = 0;
+        uint64_t skipped_prim = 0;
+        uint64_t skipped_vb = 0;
+        uint64_t skipped_idx = 0;
+        uint64_t vm_ok_verts = 0;
+        uint64_t vm_fail_verts = 0;
+        uint64_t verts_submitted = 0;
+    } s_rstats;
+    {
+        uint64_t cur_frame = active_render_backend().frame_count();
+        if (cur_frame != s_rstats.last_frame) {
+            if (s_rstats.last_frame == 0 || (cur_frame % 120 == 0) || s_log_3d) {
+                if (s_rstats.draws_total > 0) {
+                    std::cout << "[RENDER_STATS frame=" << s_rstats.last_frame
+                              << " backend=" << active_render_backend().name()
+                              << "] draws=" << s_rstats.draws_total
+                              << " 3d=" << s_rstats.draws_3d
+                              << " sub=" << s_rstats.draws_submitted
+                              << " verts=" << s_rstats.verts_submitted
+                              << " vm_ok=" << s_rstats.vm_ok_verts
+                              << " vm_fail=" << s_rstats.vm_fail_verts
+                              << " skip(cb0=" << s_rstats.skipped_cb0
+                              << ",prim=" << s_rstats.skipped_prim
+                              << ",vb=" << s_rstats.skipped_vb
+                              << ",idx=" << s_rstats.skipped_idx << ")\n";
+                }
+            }
+            s_rstats.last_frame = cur_frame;
+            s_rstats.draws_total = s_rstats.draws_3d = s_rstats.draws_submitted = 0;
+            s_rstats.skipped_cb0 = s_rstats.skipped_prim = s_rstats.skipped_vb = s_rstats.skipped_idx = 0;
+            s_rstats.vm_ok_verts = s_rstats.vm_fail_verts = s_rstats.verts_submitted = 0;
+        }
+        ++s_rstats.draws_total;
+        if (index_count >= 100) ++s_rstats.draws_3d;
+    }
+    if (s_log_frame_target > 0 && active_render_backend().frame_count() + 1 == s_log_frame_target) {
         log_this_frame = true;
     }
     static std::atomic<uint64_t> s_log_3d_frame{0};
     if (!log_this_frame && index_count >= 100 && s_log_3d) {
-        uint64_t cur_f = D3D11Backend::instance().frame_count() + 1;
+        uint64_t cur_f = active_render_backend().frame_count() + 1;
         uint64_t expected = 0;
         if (s_log_3d_frame.compare_exchange_strong(expected, cur_f) || expected == cur_f) {
             log_this_frame = true;
@@ -788,11 +933,12 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
             break;
         }
     }
-    const bool use_d3d = D3D11Backend::instance().is_initialized();
+    const bool use_d3d = active_render_backend().is_initialized();
     if (!is_disp && !use_d3d) {
         return;
     }
     if (cb0_base == 0) {
+        ++s_rstats.skipped_cb0;
         return;
     }
     // En mode GPU D3D11, on n'écrit pas dans cb0_base sur CPU (évite aussi de rejeter un display buffer 720p)
@@ -813,11 +959,27 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
 
     if (use_d3d) {
         if (is_disp) {
-            D3D11Backend::instance().set_render_target(0, 0, 0);
+            active_render_backend().set_render_target(0, 0, 0);
         } else {
+            // Taille de la SURFACE (registres CB_COLOR0_PITCH/SLICE), pas du viewport : un draw
+            // dans une sous-zone recreait et effacait le RT (post-process 3D casse).
             uint32_t rt_w = static_cast<uint32_t>(std::clamp<long>(std::lround(std::fabs(xscale) * 2.0f), 64L, 4096L));
             uint32_t rt_h = static_cast<uint32_t>(std::clamp<long>(std::lround(std::fabs(yscale) * 2.0f), 64L, 4096L));
-            D3D11Backend::instance().set_render_target(cb0_base, rt_w, rt_h);
+            const uint32_t pitch_tiles = (m_state.context_regs[CTX_CB_COLOR0_PITCH] & 0x7FFU) + 1U;
+            const uint64_t slice_tiles = (m_state.context_regs[CTX_CB_COLOR0_SLICE] & 0x3FFFFFU) + 1ULL;
+            const uint32_t surf_w = pitch_tiles * 8U;
+            const uint32_t surf_h = static_cast<uint32_t>((slice_tiles * 64ULL) / surf_w);
+            if (surf_w >= 8 && surf_w <= 4096 && surf_h >= 8 && surf_h <= 4096 &&
+                surf_w >= rt_w && surf_h + 8 >= rt_h) {
+                // Hauteur logique : retirer le padding de tuile (ex: 1088 -> 1080) si le viewport l'indique
+                uint32_t h = surf_h;
+                if (rt_h <= surf_h && surf_h - rt_h < 16U) h = rt_h;
+                uint32_t w = surf_w;
+                if (rt_w <= surf_w && surf_w - rt_w < 16U) w = rt_w;
+                rt_w = w;
+                rt_h = h;
+            }
+            active_render_backend().set_render_target(cb0_base, rt_w, rt_h);
         }
     }
 
@@ -841,7 +1003,27 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
               df == 38 || df == 39 || df == 41)) return false;
         return is_valid_gpu_ptr(ta, 4);
     };
+    // 1) Source prioritaire : le T# que le pixel shader echantillonne reellement (analyse du code).
+    //    L'heuristique ci-dessous choisissait la plus GRANDE texture de la table, souvent la mauvaise
+    //    (logo de l'ecran titre dessine a la place du decor dans Persona 4 Dancing).
+    //    Plan Y video (R8) exclu : l'heuristique sait apparier son plan UV.
     {
+        const uint64_t ps_pc_code = (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_HI_PS] & 0xFFU) << 40) |
+                                    (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_LO_PS]) << 8);
+        uint32_t ud_ps_code[16];
+        for (int k = 0; k < 16; ++k) ud_ps_code[k] = m_state.sh_regs[SH_SPI_SHADER_USER_DATA_PS0 + k];
+        uint32_t code_ts[8]{};
+        // Opt-in : sur les shaders Unity multi-textures, le premier IMAGE_SAMPLE n'est pas toujours
+        // l'albedo (regression Pinball). Le repli plus bas reste actif par defaut.
+        static const bool s_code_tsharp = std::getenv("ORBIS_CODE_TSHARP") != nullptr;
+        if (s_code_tsharp && find_ps_tsharp_from_code(ps_pc_code, ud_ps_code, code_ts) &&
+            is_supported_tsharp(code_ts) && ((code_ts[1] >> 20) & 0x3FU) != 1U) {
+            std::memcpy(tsharp_local, code_ts, 32);
+            tsharp_ptr = tsharp_local;
+        }
+    }
+    // 2) Heuristique historique (table udPS[8..9] puis T# inline)
+    if (!tsharp_ptr) {
         uint64_t tt = static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_USER_DATA_PS0 + 8]) |
                       (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_USER_DATA_PS0 + 9] & 0xFFFFU) << 32);
         if (is_valid_gpu_ptr(tt, 32)) {
@@ -910,6 +1092,19 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                     }
                 }
             }
+        }
+    }
+
+    // Repli : T# trouve en analysant le code du pixel shader (premier IMAGE_SAMPLE)
+    if (!tsharp_ptr) {
+        const uint64_t ps_pc_t = (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_HI_PS] & 0xFFU) << 40) |
+                                 (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_LO_PS]) << 8);
+        uint32_t ud_ps[16];
+        for (int k = 0; k < 16; ++k) ud_ps[k] = m_state.sh_regs[SH_SPI_SHADER_USER_DATA_PS0 + k];
+        uint32_t code_ts[8]{};
+        if (find_ps_tsharp_from_code(ps_pc_t, ud_ps, code_ts) && is_supported_tsharp(code_ts)) {
+            std::memcpy(tsharp_local, code_ts, 32);
+            tsharp_ptr = tsharp_local;
         }
     }
 
@@ -987,6 +1182,12 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
     // Clear initial uniquement par Render Target (les RECTLIST suivants avec texture sont des quads post-process/vidéo)
     if (m_state.primitive_type == 17 && index_count == 3) {
         uint32_t cb_mode = (m_state.context_regs[CTX_CB_COLOR_CONTROL] >> 4) & 0x7U;
+        // CB_COLOR_CONTROL.MODE = CB_DISABLE (registre programme, ex: 0xcc0000) : ce draw n'ecrit
+        // aucune couleur (passe depth/stencil). Le traiter comme un "clear" effacait la scene deja
+        // rendue (decor noir dans Persona 4 Dancing).
+        if (!tsharp_ptr && cb_mode == 0 && m_state.context_regs[CTX_CB_COLOR_CONTROL] != 0) {
+            return;
+        }
         if (!tsharp_ptr && cb_mode >= 2) {
             // CB_ELIMINATE_FAST_CLEAR / CB_RESOLVE / CB_DECOMPRESS / CB_FMASK_DECOMPRESS :
             // passe de résolution matérielle en fin de RT, ne jamais effacer le contenu rendu !
@@ -995,7 +1196,41 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
         bool already_cleared = (std::find(m_cleared_rts_this_submit.begin(),
                                           m_cleared_rts_this_submit.end(),
                                           cb0_base) != m_cleared_rts_this_submit.end());
-        if (!already_cleared && !tsharp_ptr) {
+        // Un RECTLIST sans texture APRES des draws reels dans ce RT n'est pas un clear initial
+        // (passe plein ecran dont la texture n'a pas ete detectee) : l'effacer detruisait la scene
+        // deja rendue (decor noir dans Persona 4 Dancing). On l'ignore plutot.
+        const bool already_drawn = (std::find(m_drawn_rts_this_submit.begin(),
+                                              m_drawn_rts_this_submit.end(),
+                                              cb0_base) != m_drawn_rts_this_submit.end());
+        static const bool s_skip_redraw_clear = std::getenv("ORBIS_SKIP_LATE_CLEAR") != nullptr;
+        if (s_skip_redraw_clear && already_drawn && !tsharp_ptr) {
+            // Passe plein ecran a couleur calculee (fondu, teinte...) : on execute le PS une fois
+            // dans la VM et on dessine le quad avec cette couleur et le blending du jeu.
+            const uint64_t ps_pc_c = (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_HI_PS] & 0xFFU) << 40) |
+                                     (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_LO_PS]) << 8);
+            // Opt-in (ORBIS_CONST_PS=1) : la VM sans parametres interpoles donne de mauvaises
+            // couleurs sur certaines passes partielles (rectangles parasites dans Relic Hunter).
+            static const bool s_const_ps = std::getenv("ORBIS_CONST_PS") != nullptr;
+            if (s_const_ps && use_d3d && ps_pc_c != 0 && gcn_is_valid_ptr(ps_pc_c, 8)) {
+                static const float s_zero_params[16][4] = {};
+                const PsOutput po = GcnVm::run_pixel_shader(m_state, ps_pc_c, s_zero_params, 0, 960.0f, 540.0f);
+                bool finite = po.exported && !po.discarded;
+                for (int k = 0; k < 4 && finite; ++k) finite = std::isfinite(po.color[k]);
+                if (finite) {
+                    for (int k = 0; k < 4; ++k) m_const_ps_color[k] = std::clamp(po.color[k], 0.0f, 1.0f);
+                    m_has_const_ps_color = true;
+                }
+            }
+            if (log_this_frame) {
+                std::cout << "[RECT_NOTEX] cb0=0x" << std::hex << cb0_base << " udPS:";
+                for (int k = 0; k < 16; ++k) std::cout << " " << m_state.sh_regs[SH_SPI_SHADER_USER_DATA_PS0 + k];
+                std::cout << " | udVS:";
+                for (int k = 0; k < 16; ++k) std::cout << " " << m_state.sh_regs[SH_SPI_SHADER_USER_DATA_VS0 + k];
+                std::cout << std::dec << " constPS=" << m_has_const_ps_color << "\n";
+            }
+            if (!m_has_const_ps_color) return;
+        }
+        if (!already_cleared && !tsharp_ptr && !m_has_const_ps_color) {
             m_cleared_rts_this_submit.push_back(cb0_base);
             if (std::find(m_zbuf_needs_init_rts.begin(), m_zbuf_needs_init_rts.end(), cb0_base) == m_zbuf_needs_init_rts.end()) {
                 m_zbuf_needs_init_rts.push_back(cb0_base);
@@ -1004,15 +1239,15 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 uint32_t dctl = m_state.context_regs[CTX_DB_DEPTH_CONTROL];
                 uint32_t zf = (dctl >> 4) & 0x7U;
                 float cz = (zf == 6 || zf == 4) ? 0.0f : 1.0f;
-                if (is_disp) D3D11Backend::instance().clear(0.08f, 0.11f, 0.16f, 1.0f, cz);
-                else         D3D11Backend::instance().clear(0.0f, 0.0f, 0.0f, 1.0f, cz);
+                if (is_disp) active_render_backend().clear(0.08f, 0.11f, 0.16f, 1.0f, cz);
+                else         active_render_backend().clear(0.0f, 0.0f, 0.0f, 1.0f, cz);
             } else {
                 const uint32_t clear_rgba = 0xFF281C14U;
                 std::fill_n(fb, 1920ULL * 1080ULL, clear_rgba);
             }
             return;
         }
-        if (!tsharp_ptr) return;
+        if (!tsharp_ptr && !m_has_const_ps_color) return;
     }
     if (m_state.primitive_type == 6 && index_count == 3 && !tsharp_ptr) {
         if (std::find(m_zbuf_needs_init_rts.begin(), m_zbuf_needs_init_rts.end(), cb0_base) == m_zbuf_needs_init_rts.end()) {
@@ -1022,7 +1257,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
             uint32_t dctl = m_state.context_regs[CTX_DB_DEPTH_CONTROL];
             uint32_t zf = (dctl >> 4) & 0x7U;
             float cz = (zf == 6 || zf == 4) ? 0.0f : 1.0f;
-            D3D11Backend::instance().clear_depth(cz);
+            active_render_backend().clear_depth(cz);
         }
     }
 
@@ -1033,6 +1268,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
     const bool prim_ok = (prim == 4 || prim == 5 || prim == 6 || prim == 17 ||
                           prim == 19 || prim == 20 || prim == 21);
     if (!prim_ok || index_count < 3 || (prim == 19 && index_count < 4) || (prim == 20 && index_count < 4)) {
+        ++s_rstats.skipped_prim;
         return;
     }
 
@@ -1068,6 +1304,10 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
     // Lire le descripteur V#0 depuis la table pointée par USER_DATA_VS[2..3]
     uint64_t vs_pc = (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_HI_VS] & 0xFFU) << 40) |
                      (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_LO_VS]) << 8);
+    uint64_t ps_pc = (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_HI_PS] & 0xFFU) << 40) |
+                     (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_LO_PS]) << 8);
+    if (vs_pc) GcnShaderCompiler::compile_and_cache(vs_pc, false);
+    if (ps_pc) GcnShaderCompiler::compile_and_cache(ps_pc, true);
     bool use_vs_vm = (!has_mvp && vs_pc != 0 && gcn_is_valid_ptr(vs_pc, 8));
 
     uint64_t vtable_addr = static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_USER_DATA_VS0 + 2]) |
@@ -1076,22 +1316,48 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
     uint32_t vb_stride = 0;
     uint32_t vb_num_records = 0;
     bool has_vb = false;
-    if (is_valid_gpu_ptr(vtable_addr, 16)) {
-        const uint32_t* vdesc = reinterpret_cast<const uint32_t*>(vtable_addr);
-        vb_addr = static_cast<uint64_t>(vdesc[0]) |
-                  (static_cast<uint64_t>(vdesc[1] & 0xFFFFU) << 32);
-        vb_stride = (vdesc[1] >> 16) & 0x3FFFU;
-        vb_num_records = vdesc[2];
-        has_vb = (vb_stride >= 12 && vb_num_records > 0 && is_valid_gpu_ptr(vb_addr, vb_stride));
+    auto try_vtable = [&](uint64_t vt) -> bool {
+        if (!is_valid_gpu_ptr(vt, 16)) return false;
+        const uint32_t* vdesc = reinterpret_cast<const uint32_t*>(vt);
+        uint64_t a = static_cast<uint64_t>(vdesc[0]) | (static_cast<uint64_t>(vdesc[1] & 0xFFFFU) << 32);
+        uint32_t s = (vdesc[1] >> 16) & 0x3FFFU;
+        uint32_t nr = vdesc[2];
+        if (s >= 12 && nr > 0 && is_valid_gpu_ptr(a, s)) {
+            vb_addr = a; vb_stride = s; vb_num_records = nr;
+            return true;
+        }
+        return false;
+    };
+    has_vb = try_vtable(vtable_addr);
+    if (!has_vb) {
+        static const uint32_t kAltSlots[] = { 4, 6, 8, 10, 0 };
+        for (uint32_t slot : kAltSlots) {
+            uint64_t cand_vt = static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_USER_DATA_VS0 + slot]) |
+                               (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_USER_DATA_VS0 + slot + 1] & 0xFFFFU) << 32);
+            if (try_vtable(cand_vt)) {
+                vtable_addr = cand_vt;
+                has_vb = true;
+                break;
+            }
+        }
     }
     if (!has_vb) {
-        if (!use_vs_vm) return;
+        if (!use_vs_vm) {
+            ++s_rstats.skipped_vb;
+            if (log_this_frame) {
+                std::cout << "[DRAW_SKIP_VB] idx=" << index_count << " vtbl=0x" << std::hex << vtable_addr
+                          << " vb=0x" << vb_addr << std::dec << " stride=" << vb_stride
+                          << " nrec=" << vb_num_records << " vs_pc=0x" << std::hex << vs_pc << std::dec << "\n";
+            }
+            return;
+        }
         vb_num_records = index_count;
     }
 
     if (!auto_index) {
         size_t idx_elem_sz = (m_state.index_type == 1) ? 4U : 2U;
         if (index_addr == 0 || !is_valid_gpu_ptr(index_addr, static_cast<size_t>(index_count) * idx_elem_sz)) {
+            ++s_rstats.skipped_idx;
             return;
         }
     }
@@ -1152,7 +1418,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
         m_zbuf_needs_init_rts.erase(zinit_it);
         float z_clear = (z_func == 6 || z_func == 4) ? 0.0f : 1.0f;
         if (use_d3d) {
-            D3D11Backend::instance().clear_depth(z_clear);
+            active_render_backend().clear_depth(z_clear);
         } else {
             std::fill(s_zbuf.begin(), s_zbuf.end(), z_clear);
         }
@@ -1167,9 +1433,17 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
         std::fill(s_vstamp.begin(), s_vstamp.end(), 0);
         s_draw_stamp = 1;
     }
+    // Sorties PARAM du VS (VM) par sommet, pour le pipeline GCN (pixel shader traduit)
+    struct VsParams { float p[8][4]; };
+    static std::vector<VsParams> s_vparams;
+    static std::vector<uint32_t> s_vparam_stamp; // == s_draw_stamp si params valides pour ce draw
     if (vb_num_records > s_vcache.size() && vb_num_records <= 4194304U) {
         s_vcache.resize(vb_num_records);
         s_vstamp.resize(vb_num_records, 0);
+    }
+    if (s_vparams.size() < s_vcache.size()) {
+        s_vparams.resize(s_vcache.size());
+        s_vparam_stamp.resize(s_vcache.size(), 0);
     }
 
     // Validation des buffers de sommets UNE fois par draw (avant : is_valid_gpu_ptr par sommet
@@ -1200,6 +1474,13 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                     sv.v = vo.params[0][1];
                 }
                 vm_ok = true;
+                ++s_rstats.vm_ok_verts;
+                if (v_idx < s_vparams.size()) {
+                    std::memcpy(s_vparams[v_idx].p, vo.params, sizeof(VsParams));
+                    s_vparam_stamp[v_idx] = s_draw_stamp;
+                }
+            } else {
+                ++s_rstats.vm_fail_verts;
             }
         }
         if (!vm_ok && has_vb) {
@@ -1369,6 +1650,133 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
     const uint32_t color_write_mask = m_state.context_regs[CTX_CB_TARGET_MASK] & 0xFU;
     const bool color_write_en = (color_write_mask != 0);
 
+    // ---------------------------------------------------------------------
+    // Pipeline GCN : le PIXEL SHADER DU JEU, traduit en HLSL, est execute par le GPU.
+    // Positions et parametres viennent du VS execute par la VM. Les textures et constantes
+    // sont celles que le shader lit reellement (plus d'heuristique "plus grande texture").
+    // Repli automatique sur l'ancien chemin si le shader n'est pas traduisible.
+    // ORBIS_GCN_PS=0 pour desactiver.
+    // ---------------------------------------------------------------------
+    static const bool s_gcn_ps = []() { const char* e = std::getenv("ORBIS_GCN_PS"); return !(e && *e == '0'); }();
+    if (s_gcn_ps && use_d3d && use_vs_vm) {
+        const uint64_t ps_pc = (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_HI_PS] & 0xFFU) << 40) |
+                               (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_LO_PS]) << 8);
+        GcnPsConfig cfg;
+        cfg.input_addr = m_state.context_regs[0x1B4] ? m_state.context_regs[0x1B4] : m_state.context_regs[0x1B3];
+        cfg.col_format = m_state.context_regs[0x1C5] & 0xFu;
+        uint32_t attr_src[GCN_PS_MAX_ATTRS];
+        for (uint32_t n = 0; n < GCN_PS_MAX_ATTRS; ++n) {
+            const uint32_t cntl = m_state.context_regs[0x191 + n];
+            attr_src[n] = cntl;
+            if ((cntl >> 10) & 1u) cfg.flat_mask |= (1u << n);
+        }
+        static thread_local std::vector<uint32_t> s_slots;
+        uint32_t ud[16];
+        for (int k = 0; k < 16; ++k) ud[k] = m_state.sh_regs[SH_SPI_SHADER_USER_DATA_PS0 + k];
+        const GcnPsProgram* prog = (ps_pc != 0 && gcn_is_valid_ptr(ps_pc, 8)) ? gcn_get_ps_program(ps_pc, cfg, ud) : nullptr;
+        if (prog && prog->ok && gcn_ps_eval_scalars(*prog, ps_pc, ud, s_slots)) {
+            GcnDrawParams gp;
+            gp.prog = prog;
+            gp.slots = s_slots.data();
+            gp.num_slots = static_cast<uint32_t>(s_slots.size());
+            gp.num_tex = static_cast<uint32_t>(prog->tex.size());
+            for (uint32_t t = 0; t < gp.num_tex; ++t) {
+                for (int d = 0; d < 8; ++d) { const int sl = prog->tex[t].ts_slot[d]; gp.tsharp[t][d] = (sl >= 0) ? s_slots[sl] : 0u; }
+                for (int d = 0; d < 4; ++d) { const int sl = prog->tex[t].ss_slot[d]; gp.ssharp[t][d] = (sl >= 0) ? s_slots[sl] : 0u; }
+            }
+            // Construction des sommets (position clip + attributs remappes par SPI_PS_INPUT_CNTL)
+            static std::vector<GcnVertex> s_gv;
+            s_gv.clear();
+            bool params_ok = true;
+            auto make_vert = [&](uint32_t idx, GcnVertex& o) {
+                const SimpleVert sv = transform_vert(idx);
+                o.pos[0] = sv.x; o.pos[1] = sv.y; o.pos[2] = gl_clip_z ? (sv.z + sv.w) * 0.5f : sv.z; o.pos[3] = sv.w;
+                if (idx >= s_vparam_stamp.size() || s_vparam_stamp[idx] != s_draw_stamp) { params_ok = false; return; }
+                for (uint32_t n = 0; n < GCN_PS_MAX_ATTRS; ++n) {
+                    const uint32_t cntl = attr_src[n];
+                    const uint32_t off = cntl & 0x3Fu;
+                    if (off & 0x20u) { // valeur par defaut
+                        const uint32_t dv = (cntl >> 8) & 3u;
+                        const float c = (dv >= 2) ? 1.0f : 0.0f;
+                        o.attr[n][0] = c; o.attr[n][1] = c; o.attr[n][2] = c; o.attr[n][3] = (dv == 1 || dv == 3) ? 1.0f : 0.0f;
+                    } else {
+                        std::memcpy(o.attr[n], s_vparams[idx].p[off & 7u], 16);
+                    }
+                }
+            };
+            if (prim == 17) {
+                const uint32_t num_rects = std::min<uint32_t>(index_count / 3U, 1000000U);
+                for (uint32_t r = 0; r < num_rects && params_ok; ++r) {
+                    const uint32_t i0 = fetch_index(r * 3U), i1 = fetch_index(r * 3U + 1U), i2 = fetch_index(r * 3U + 2U);
+                    if (i0 >= vb_num_records || i1 >= vb_num_records || i2 >= vb_num_records) continue;
+                    GcnVertex v[3];
+                    make_vert(i0, v[0]); make_vert(i1, v[1]); make_vert(i2, v[2]);
+                    // Coin a angle droit (comme build_rect_quad), 4e sommet = b + c - a
+                    auto dotc = [&](int ia, int ib, int ic) {
+                        return std::fabs((v[ib].pos[0] - v[ia].pos[0]) * (v[ic].pos[0] - v[ia].pos[0]) +
+                                         (v[ib].pos[1] - v[ia].pos[1]) * (v[ic].pos[1] - v[ia].pos[1]));
+                    };
+                    const float d0 = dotc(0, 1, 2), d1 = dotc(1, 0, 2), d2 = dotc(2, 0, 1);
+                    int ai = 0, bi = 1, ci = 2;
+                    if (d1 <= d0 && d1 <= d2) { ai = 1; bi = 0; ci = 2; }
+                    else if (d2 < d0 && d2 < d1) { ai = 2; bi = 0; ci = 1; }
+                    GcnVertex v3;
+                    for (int k = 0; k < 4; ++k) v3.pos[k] = v[bi].pos[k] + v[ci].pos[k] - v[ai].pos[k];
+                    for (int n = 0; n < 8; ++n) for (int k = 0; k < 4; ++k) v3.attr[n][k] = v[bi].attr[n][k] + v[ci].attr[n][k] - v[ai].attr[n][k];
+                    s_gv.push_back(v[ai]); s_gv.push_back(v[bi]); s_gv.push_back(v[ci]);
+                    s_gv.push_back(v[bi]); s_gv.push_back(v3);    s_gv.push_back(v[ci]);
+                }
+            } else {
+                s_gv.reserve(static_cast<size_t>(num_tris) * 3U);
+                for (uint32_t t = 0; t < num_tris && params_ok; ++t) {
+                    uint32_t i0 = 0, i1 = 0, i2 = 0;
+                    get_tri_indices(t, i0, i1, i2);
+                    if (i0 >= vb_num_records || i1 >= vb_num_records || i2 >= vb_num_records) continue;
+                    GcnVertex v[3];
+                    make_vert(i0, v[0]); make_vert(i1, v[1]); make_vert(i2, v[2]);
+                    s_gv.push_back(v[0]); s_gv.push_back(v[1]); s_gv.push_back(v[2]);
+                }
+            }
+            if (params_ok && !s_gv.empty()) {
+                int sc_rect[4]{};
+                const int* sc_ptr = nullptr;
+                {
+                    const uint32_t wtl = m_state.context_regs[CTX_PA_SC_WINDOW_SCISSOR_TL];
+                    const uint32_t wbr = m_state.context_regs[CTX_PA_SC_WINDOW_SCISSOR_BR];
+                    int sl = static_cast<int>(wtl & 0x7FFFU), st = static_cast<int>((wtl >> 16) & 0x7FFFU);
+                    int sr = static_cast<int>(wbr & 0x7FFFU), sb = static_cast<int>((wbr >> 16) & 0x7FFFU);
+                    if (sr > sl && sb > st) {
+                        const int vpw = static_cast<int>(std::lround(std::fabs(xscale) * 2.0f));
+                        const int vph = static_cast<int>(std::lround(std::fabs(yscale) * 2.0f));
+                        if (is_disp && vpw > 0 && vph > 0 && (vpw != 1280 || vph != 720)) {
+                            sl = (sl * 1280) / vpw; sr = (sr * 1280) / vpw; st = (st * 720) / vph; sb = (sb * 720) / vph;
+                        }
+                        sc_rect[0] = sl; sc_rect[1] = st; sc_rect[2] = sr; sc_rect[3] = sb;
+                        sc_ptr = sc_rect;
+                    }
+                }
+                float vp_rect[4] = { xoff - std::fabs(xscale), yoff - std::fabs(yscale), std::fabs(xscale) * 2.0f, std::fabs(yscale) * 2.0f };
+                gp.blend_en = blend_en;
+                gp.z_test_en = z_test_en;
+                gp.z_write_en = z_write_en;
+                gp.z_func = z_func;
+                gp.color_write_mask = color_write_mask;
+                gp.scissor_rect = sc_ptr;
+                gp.blend0_reg = blend0;
+                gp.cull_mode = m_state.context_regs[CTX_PA_SU_SC_MODE_CNTL] & 0x7U;
+                gp.viewport_rect = is_disp ? nullptr : vp_rect;
+                if (active_render_backend().draw_gcn(s_gv.data(), static_cast<uint32_t>(s_gv.size()), gp)) {
+                    if (std::find(m_drawn_rts_this_submit.begin(), m_drawn_rts_this_submit.end(), cb0_base) ==
+                        m_drawn_rts_this_submit.end()) {
+                        m_drawn_rts_this_submit.push_back(cb0_base);
+                    }
+                    ++s_rstats.draws_submitted;
+                    return;
+                }
+            }
+        }
+    }
+
     // Fast-path GPU matériel Direct3D 11
     if (use_d3d) {
         static std::vector<D3D11Vertex> s_d3d_verts;
@@ -1385,6 +1793,12 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 if (i0 >= vb_num_records || i1 >= vb_num_records || i2 >= vb_num_records) continue;
                 SimpleVert a{}, b{}, c{}, v3{};
                 build_rect_quad(transform_vert(i0), transform_vert(i1), transform_vert(i2), a, b, c, v3);
+                if (m_has_const_ps_color) {
+                    for (SimpleVert* sv : {&a, &b, &c, &v3}) {
+                        sv->r = m_const_ps_color[0]; sv->g = m_const_ps_color[1];
+                        sv->b = m_const_ps_color[2]; sv->a = m_const_ps_color[3];
+                    }
+                }
                 if (tsharp_ptr &&
                     std::fabs(b.u - a.u) < 0.1f && std::fabs(c.u - a.u) < 0.1f &&
                     std::fabs(b.v - a.v) < 0.1f && std::fabs(c.v - a.v) < 0.1f) {
@@ -1455,6 +1869,10 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                       << " blend=" << blend_en << " cw=" << color_write_en << "\n";
         }
         if (!s_d3d_verts.empty()) {
+            // Viewport reel du jeu en pixels du RT (ORBIS_NO_VIEWPORT=1 : ancien comportement, RT entier)
+            static const bool s_no_viewport = std::getenv("ORBIS_NO_VIEWPORT") != nullptr;
+            float vp_rect[4] = { xoff - std::fabs(xscale), yoff - std::fabs(yscale),
+                                 std::fabs(xscale) * 2.0f, std::fabs(yscale) * 2.0f };
             int sc_rect[4]{};
             const int* sc_ptr = nullptr;
             uint32_t wtl = m_state.context_regs[CTX_PA_SC_WINDOW_SCISSOR_TL];
@@ -1475,7 +1893,20 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 sc_rect[0] = sl; sc_rect[1] = st; sc_rect[2] = sr; sc_rect[3] = sb;
                 sc_ptr = sc_rect;
             }
-            D3D11Backend::instance().draw_triangles(
+            if (log_this_frame) {
+                const auto& v0 = s_d3d_verts[0];
+                std::cout << "[DRAW_SUB] verts=" << s_d3d_verts.size()
+                          << " is_disp=" << is_disp << " has_mvp=" << has_mvp
+                          << " use_vs_vm=" << use_vs_vm << " has_tex=" << (tsharp_ptr != nullptr)
+                          << " v0=(" << v0.x << "," << v0.y << "," << v0.z << "," << v0.w << ")\n";
+            }
+            ++s_rstats.draws_submitted;
+            s_rstats.verts_submitted += s_d3d_verts.size();
+            if (std::find(m_drawn_rts_this_submit.begin(), m_drawn_rts_this_submit.end(), cb0_base) ==
+                m_drawn_rts_this_submit.end()) {
+                m_drawn_rts_this_submit.push_back(cb0_base);
+            }
+            active_render_backend().draw_triangles(
                 s_d3d_verts.data(),
                 static_cast<uint32_t>(s_d3d_verts.size()),
                 tsharp_ptr,
@@ -1487,7 +1918,8 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 color_write_mask,
                 sc_ptr,
                 blend0,
-                m_state.context_regs[CTX_PA_SU_SC_MODE_CNTL] & 0x7U
+                m_state.context_regs[CTX_PA_SU_SC_MODE_CNTL] & 0x7U,
+                (is_disp || s_no_viewport) ? nullptr : vp_rect
             );
         }
         return;

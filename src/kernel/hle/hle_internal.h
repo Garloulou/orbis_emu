@@ -120,6 +120,7 @@ int SYSV_ABI hle_sceCommonStubMinusOne();
 // --- Enregistrement des modules ------------------------------------------
 // libkernel
 void register_kernel_tls(SyscallManager& mgr);
+void register_kernel_libc(SyscallManager& mgr);
 void register_kernel_process(SyscallManager& mgr);
 void register_kernel_vfs(SyscallManager& mgr);
 void register_kernel_memory(SyscallManager& mgr);

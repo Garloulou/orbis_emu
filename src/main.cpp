@@ -13,39 +13,65 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <mutex>
+#include <string>
 
 // Flux fichier global dans le dossier de la ROM chargee
 static std::ofstream g_log_file;
 
 // Duplique std::cout et std::cerr vers la console ET vers le fichier .log
+// Thread-safe : chaque thread accumule sa ligne dans un tampon local, puis la ligne complete
+// est ecrite d'un bloc sous un verrou global (avant : caracteres de plusieurs threads entrelaces).
+static std::mutex g_log_mutex;
+
 class TeeStreambuf : public std::streambuf {
 public:
-    TeeStreambuf(std::streambuf* console_buf, std::streambuf* file_buf)
-        : console_buf_(console_buf), file_buf_(file_buf) {}
+    TeeStreambuf(std::streambuf* console_buf, std::streambuf* file_buf, int slot)
+        : console_buf_(console_buf), file_buf_(file_buf), slot_(slot) {}
 
 protected:
     int overflow(int c) override {
         if (c == EOF) return !EOF;
-        char ch = static_cast<char>(c);
-        if (console_buf_ && console_buf_->sputc(ch) == EOF) return EOF;
-        if (file_buf_) {
-            file_buf_->sputc(ch);
-            if (ch == '\n') {
-                file_buf_->pubsync(); // Flush immediat a chaque ligne (anti-perte sur crash)
-            }
-        }
+        std::string& line = line_buffer();
+        line.push_back(static_cast<char>(c));
+        if (c == '\n' || line.size() >= 4096) emit(line);
         return c;
     }
 
-    int sync() override {
-        int r1 = console_buf_ ? console_buf_->pubsync() : 0;
-        int r2 = file_buf_ ? file_buf_->pubsync() : 0;
-        return (r1 == 0 && r2 == 0) ? 0 : -1;
+    std::streamsize xsputn(const char* s, std::streamsize n) override {
+        std::string& line = line_buffer();
+        for (std::streamsize i = 0; i < n; ++i) {
+            line.push_back(s[i]);
+            if (s[i] == '\n' || line.size() >= 4096) emit(line);
+        }
+        return n;
     }
 
+    // std::unitbuf appelle sync() apres chaque << : on ne vide que les lignes completes,
+    // sinon les fragments de plusieurs threads se melangent a nouveau.
+    int sync() override { return 0; }
+
 private:
+    std::string& line_buffer() {
+        static thread_local std::string s_lines[2];
+        return s_lines[slot_ & 1];
+    }
+    void emit(std::string& line) {
+        std::lock_guard<std::mutex> lk(g_log_mutex);
+        if (console_buf_) {
+            console_buf_->sputn(line.data(), static_cast<std::streamsize>(line.size()));
+            console_buf_->pubsync();
+        }
+        if (file_buf_) {
+            file_buf_->sputn(line.data(), static_cast<std::streamsize>(line.size()));
+            file_buf_->pubsync(); // Flush immediat a chaque ligne (anti-perte sur crash)
+        }
+        line.clear();
+    }
+
     std::streambuf* console_buf_;
     std::streambuf* file_buf_;
+    int slot_;
 };
 
 #define LOG_INFO(tag, msg) \
@@ -67,7 +93,17 @@ private:
 
 std::atomic<uint64_t> g_veh_fs_restore_count{0};
 
-static LONG WINAPI crash_handler(EXCEPTION_POINTERS* ep) {
+static std::atomic<bool> g_in_crash_dump{false};
+
+static bool rip_in_host_module(uint64_t rip) {
+    HMODULE m = nullptr;
+    return GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                              reinterpret_cast<LPCSTR>(rip), &m) && m;
+}
+
+// from_veh = true : appele en "first chance" par le Vectored Exception Handler.
+// from_veh = false : filtre des exceptions non gerees (dernier recours).
+static LONG crash_handler_impl(EXCEPTION_POINTERS* ep, bool from_veh) {
     DWORD code = ep->ExceptionRecord->ExceptionCode;
 
     // Laisser passer silencieusement les exceptions C++ (MSVC/MinGW), SetThreadName (0x406D1388) et logs de debug Windows
@@ -84,10 +120,15 @@ static LONG WINAPI crash_handler(EXCEPTION_POINTERS* ep) {
     if (code == EXCEPTION_ACCESS_VIOLATION) {
         uintptr_t target_tcb = Kernel::t_tcb_addr ? Kernel::t_tcb_addr : Kernel::g_main_tcb_addr;
         if (target_tcb != 0 && Kernel::get_current_fs_base() == 0) {
-            Kernel::set_current_fs_base(target_tcb);
-            if (Kernel::get_current_fs_base() == target_tcb) {
-                g_veh_fs_restore_count.fetch_add(1, std::memory_order_relaxed);
-                return EXCEPTION_CONTINUE_EXECUTION;
+            // Windows peut remettre FS_BASE a 0 a chaque changement de contexte, y compris
+            // entre l'ecriture et la verification : on reessaie au lieu de declarer un crash
+            // (crashs aleatoires sur "mov rax, fs:[0]" dans les threads du jeu).
+            for (int attempt = 0; attempt < 64; ++attempt) {
+                Kernel::set_current_fs_base(target_tcb);
+                if (Kernel::get_current_fs_base() == target_tcb) {
+                    g_veh_fs_restore_count.fetch_add(1, std::memory_order_relaxed);
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
             }
         }
     }
@@ -115,6 +156,18 @@ static LONG WINAPI crash_handler(EXCEPTION_POINTERS* ep) {
             ep->ContextRecord->Rip += 6;
             return EXCEPTION_CONTINUE_EXECUTION;
         }
+    }
+
+    // Exception dans le code hote (ntdll, d3d11, emulateur...) vue en "first chance" : elle peut
+    // etre geree normalement par le SEH de la DLL. On la laisse passer ; si personne ne la gere,
+    // le filtre non gere (from_veh=false) l'affichera. Evite les faux crashs et les boucles du VEH.
+    if (from_veh && rip_in_host_module(ep->ContextRecord->Rip)) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // Anti-reentrance : un crash pendant le dump (tas corrompu, ex: 0xc0000374) bouclait a l'infini.
+    if (g_in_crash_dump.exchange(true)) {
+        TerminateProcess(GetCurrentProcess(), 0xDEAD);
+        return EXCEPTION_CONTINUE_SEARCH;
     }
 
     // Ecrit a la fois dans la console et dans <rom>.log grace a TeeStreambuf
@@ -211,8 +264,13 @@ static LONG WINAPI crash_handler(EXCEPTION_POINTERS* ep) {
         g_log_file.flush();
         g_log_file.close();
     }
-    std::exit(1);
+    // Pas de std::exit : il relance les destructeurs / atexit dans un etat corrompu (nouveau crash).
+    TerminateProcess(GetCurrentProcess(), 1);
+    return EXCEPTION_CONTINUE_SEARCH;
 }
+
+static LONG WINAPI veh_handler(EXCEPTION_POINTERS* ep) { return crash_handler_impl(ep, true); }
+static LONG WINAPI unhandled_filter(EXCEPTION_POINTERS* ep) { return crash_handler_impl(ep, false); }
 #endif
 
 static void print_banner() {
@@ -341,7 +399,32 @@ static std::string resolve_pkg_to_eboot(const std::string& input_path, const cha
         cache_root = exe_dir / "pkg_cache";
     }
 
-    fs::path out_dir = cache_root / p.stem();
+    // PKG de patch (A0101, A0102...) : ne contient que les fichiers modifies, sans assets ni libc.prx.
+    // On extrait d'abord le PKG de base (A0100) du meme dossier puis le patch PAR-DESSUS.
+    fs::path base_pkg;
+    {
+        const std::string stem = p.stem().string();
+        const size_t apos = stem.find("-A0");
+        if (apos != std::string::npos && apos + 6 <= stem.size()) {
+            const int app_ver = std::atoi(stem.substr(apos + 2, 4).c_str());
+            if (app_ver > 100) {
+                const std::string prefix = stem.substr(0, apos) + "-A0100";
+                std::error_code dec;
+                for (const auto& e : fs::directory_iterator(p.parent_path(), dec)) {
+                    const std::string n = e.path().filename().string();
+                    if (n.rfind(prefix, 0) == 0 && e.path().extension() == ".pkg") { base_pkg = e.path(); break; }
+                }
+                if (base_pkg.empty()) {
+                    std::cerr << "[PKG][AVERTISSEMENT] " << p.filename().string()
+                              << " est un PATCH (A0" << stem.substr(apos + 2, 4) << ") : il ne contient pas le jeu complet.\n"
+                              << "          Placez le PKG de base (" << prefix << "...pkg) dans le meme dossier.\n";
+                } else {
+                    std::cout << "[PKG] Patch detecte : base " << base_pkg.filename().string() << " + patch.\n";
+                }
+            }
+        }
+    }
+    fs::path out_dir = cache_root / (base_pkg.empty() ? p.stem() : base_pkg.stem());
     auto find_eboot = [&]() -> std::string {
         if (fs::exists(out_dir / "uroot" / "eboot.bin", ec)) {
             return (out_dir / "uroot" / "eboot.bin").string();
@@ -352,7 +435,10 @@ static std::string resolve_pkg_to_eboot(const std::string& input_path, const cha
         return {};
     };
 
-    if (std::string existing = find_eboot(); !existing.empty()) {
+    // Marqueur : le patch a deja ete applique par-dessus la base dans ce cache
+    const fs::path patch_marker = out_dir / (".patch_applied_" + p.stem().string());
+    if (std::string existing = find_eboot();
+        !existing.empty() && (base_pkg.empty() || fs::exists(patch_marker, ec))) {
         std::cout << "[PKG] Cache trouve : " << existing << "\n";
         return existing;
     }
@@ -381,9 +467,9 @@ static std::string resolve_pkg_to_eboot(const std::string& input_path, const cha
               << " vers " << out_dir.string() << "...\n";
 
 #ifdef _WIN32
-    auto run_pkgtool = [&](const std::string& extra_args) -> DWORD {
+    auto run_pkgtool_on = [&](const fs::path& pkg, const std::string& extra_args) -> DWORD {
         std::string cmd = "\"" + pkgtool.string() + "\" pkg_extract " + extra_args +
-                          "\"" + p.string() + "\" \"" + out_dir.string() + "\"";
+                          "\"" + pkg.string() + "\" \"" + out_dir.string() + "\"";
         STARTUPINFOA si{};
         PROCESS_INFORMATION pi{};
         si.cb = sizeof(si);
@@ -399,10 +485,24 @@ static std::string resolve_pkg_to_eboot(const std::string& input_path, const cha
         CloseHandle(pi.hThread);
         return exit_code;
     };
-    DWORD exit_code = run_pkgtool("");
-    if (exit_code != 0) {
-        std::cout << "[PKG] Nouvel essai avec --passcode 0000...0000...\n";
-        exit_code = run_pkgtool("--passcode 00000000000000000000000000000000 ");
+    auto extract_pkg = [&](const fs::path& pkg) -> DWORD {
+        DWORD rc = run_pkgtool_on(pkg, "");
+        if (rc != 0) {
+            std::cout << "[PKG] Nouvel essai avec --passcode 0000...0000...\n";
+            rc = run_pkgtool_on(pkg, "--passcode 00000000000000000000000000000000 ");
+        }
+        return rc;
+    };
+    DWORD exit_code = 0;
+    if (!base_pkg.empty() && find_eboot().empty()) {
+        std::cout << "[PKG] Extraction du jeu de base " << base_pkg.filename().string() << "...\n";
+        exit_code = extract_pkg(base_pkg);
+    }
+    if (exit_code == 0) {
+        exit_code = extract_pkg(p); // patch (ou PKG simple) par-dessus
+        if (exit_code == 0 && !base_pkg.empty()) {
+            std::ofstream(patch_marker.string()) << p.filename().string() << "\n";
+        }
     }
     if (exit_code == 0xFFFFFFFFu) {
         std::cerr << "[PKG][ERREUR] Impossible de lancer PkgTool.exe (" << pkgtool.string()
@@ -455,13 +555,12 @@ int main(int argc, char** argv) {
 
     std::streambuf* orig_cout = std::cout.rdbuf();
     std::streambuf* orig_cerr = std::cerr.rdbuf();
-    TeeStreambuf tee_cout(orig_cout, g_log_file.is_open() ? g_log_file.rdbuf() : nullptr);
-    TeeStreambuf tee_cerr(orig_cerr, g_log_file.is_open() ? g_log_file.rdbuf() : nullptr);
+    TeeStreambuf tee_cout(orig_cout, g_log_file.is_open() ? g_log_file.rdbuf() : nullptr, 0);
+    TeeStreambuf tee_cerr(orig_cerr, g_log_file.is_open() ? g_log_file.rdbuf() : nullptr, 1);
 
-    if (g_log_file.is_open()) {
-        std::cout.rdbuf(&tee_cout);
-        std::cerr.rdbuf(&tee_cerr);
-    }
+    // Toujours installe (meme sans fichier de log) pour serialiser les lignes entre threads
+    std::cout.rdbuf(&tee_cout);
+    std::cerr.rdbuf(&tee_cerr);
 
     print_banner();
 
@@ -474,8 +573,8 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
     timeBeginPeriod(1);
     LOG_INFO("Platform", "Systeme hote detecte : Windows (_WIN32, Timer 1ms actif)");
-    AddVectoredExceptionHandler(1, crash_handler);
-    SetUnhandledExceptionFilter(crash_handler);
+    AddVectoredExceptionHandler(1, veh_handler);
+    SetUnhandledExceptionFilter(unhandled_filter);
     LOG_INFO("VEH", "Vectored Exception Handler (crash + auto-fix FS_BASE silencieux) enregistre.");
 #else
     LOG_INFO("Platform", "Systeme hote detecte : Linux / Unix (non-_WIN32)");

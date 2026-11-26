@@ -196,6 +196,9 @@ private:
     void* m_display_buffers[4] = {nullptr, nullptr, nullptr, nullptr};
     int m_display_buffer_count = 0;
     std::vector<uint64_t> m_cleared_rts_this_submit;
+    std::vector<uint64_t> m_drawn_rts_this_submit; // RT ayant deja recu un draw reel dans ce submit
+    bool  m_has_const_ps_color = false;            // draw courant : couleur constante calculee par le PS
+    float m_const_ps_color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     std::vector<uint64_t> m_zbuf_needs_init_rts;
 };
 

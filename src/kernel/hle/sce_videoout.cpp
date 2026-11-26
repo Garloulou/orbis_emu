@@ -174,7 +174,26 @@ static int SYSV_ABI hle_sceVideoOutZero() { return 0; }
 // -------------------------------------------------------------------------
 // Enregistrement des symboles HLE de ce module
 // -------------------------------------------------------------------------
+// Attend le prochain vblank (60 Hz) au lieu de renvoyer immediatement
+static int SYSV_ABI hle_sceVideoOutWaitVblank(int32_t handle) {
+    (void)handle;
+    static const auto s_t0 = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    const int64_t period_ns = 16666667LL;
+    const int64_t el = std::chrono::duration_cast<std::chrono::nanoseconds>(now - s_t0).count();
+    const int64_t wait = period_ns - (el % period_ns);
+    interruptible_sleep_ns(std::chrono::nanoseconds(wait));
+    restore_current_tcb_fs();
+    return 0;
+}
+static int SYSV_ABI hle_sceVideoOutSetWindowModeMargins(int32_t handle, int32_t top, int32_t bottom) {
+    (void)handle; (void)top; (void)bottom;
+    return 0;
+}
+
 void register_sce_videoout(SyscallManager& mgr) {
+    REG_HLE("sceVideoOutWaitVblank", hle_sceVideoOutWaitVblank);
+    REG_HLE("sceVideoOutSetWindowModeMargins", hle_sceVideoOutSetWindowModeMargins);
     REG_HLE("sceVideoOutOpen", hle_sceVideoOutOpen);
     REG_HLE("sceVideoOutClose", hle_sceVideoOutClose);
     REG_HLE("sceVideoOutRegisterBuffers", hle_sceVideoOutRegisterBuffers);

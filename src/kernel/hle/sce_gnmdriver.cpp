@@ -181,11 +181,72 @@ static int32_t SYSV_ABI hle_sceGnmDriverTraceInProgress() { return 0; }
 static int32_t SYSV_ABI hle_sceGnmIsUserPaEnabled() { return 0; }
 static uint32_t SYSV_ABI hle_sceGnmLogicalCuIndexToPhysicalCuIndex(uint32_t cu) { return cu; }
 static uint32_t SYSV_ABI hle_sceGnmLogicalCuMaskToPhysicalCuMask(uint32_t mask) { return mask; }
-static int32_t SYSV_ABI hle_sceGnmMapComputeQueue(uint32_t* vqueueId, uint32_t pipeId, uint32_t queueId,
-                                                  void* ringBaseAddr, uint32_t ringSizeInDW, void* readPtrAddr) {
-    (void)pipeId; (void)queueId; (void)ringBaseAddr; (void)ringSizeInDW; (void)readPtrAddr;
-    static uint32_t s_vq = 1;
-    if (vqueueId) *vqueueId = s_vq++;
+// Files compute asynchrones (ACE). Signature SDK :
+//   int sceGnmMapComputeQueue(uint32_t globalPipeId, uint32_t queueId, void* ringBaseAddr,
+//                             uint32_t ringSizeInDW, void* readPtrAddr)  -> renvoie l'id de file.
+// (L'ancienne version prenait un uint32_t* en 1er argument et ecrivait a l'adresse 0x1 : crash JoJo.)
+struct ComputeRing {
+    uint32_t* base = nullptr;
+    uint32_t  size_dw = 0;
+    uint32_t* read_ptr = nullptr;
+    uint32_t  last_dw = 0;
+};
+static std::mutex g_compute_ring_mutex;
+static std::unordered_map<uint32_t, ComputeRing> g_compute_rings;
+static std::atomic<uint32_t> g_next_vqueue{1};
+
+static int32_t SYSV_ABI hle_sceGnmMapComputeQueue(uint32_t globalPipeId, uint32_t queueId, void* ringBaseAddr,
+                                                  uint32_t ringSizeInDW, void* readPtrAddr) {
+    (void)globalPipeId; (void)queueId;
+    const uint32_t id = g_next_vqueue.fetch_add(1);
+    std::lock_guard<std::mutex> lk(g_compute_ring_mutex);
+    ComputeRing r;
+    r.base = static_cast<uint32_t*>(ringBaseAddr);
+    r.size_dw = ringSizeInDW;
+    r.read_ptr = static_cast<uint32_t*>(readPtrAddr);
+    g_compute_rings[id] = r;
+    return static_cast<int32_t>(id);
+}
+
+static int32_t SYSV_ABI hle_sceGnmMapComputeQueueWithPriority(uint32_t globalPipeId, uint32_t queueId, void* ringBaseAddr,
+                                                              uint32_t ringSizeInDW, void* readPtrAddr, uint32_t priority) {
+    (void)priority;
+    return hle_sceGnmMapComputeQueue(globalPipeId, queueId, ringBaseAddr, ringSizeInDW, readPtrAddr);
+}
+
+// sceGnmDingDong(vqueueId, nextStartOffsetInDw) : le jeu a ecrit des paquets PM4 dans l'anneau
+// jusqu'a nextStartOffsetInDw -> on les execute (dispatchs compute), puis on avance le read pointer.
+static int32_t SYSV_ABI hle_sceGnmDingDong(uint32_t vqueueId, uint32_t nextStartOffsetInDw) {
+    ComputeRing r;
+    {
+        std::lock_guard<std::mutex> lk(g_compute_ring_mutex);
+        auto it = g_compute_rings.find(vqueueId);
+        if (it == g_compute_rings.end() || !it->second.base || it->second.size_dw == 0) return 0;
+        r = it->second;
+        it->second.last_dw = nextStartOffsetInDw % it->second.size_dw;
+    }
+    const uint32_t next = nextStartOffsetInDw % r.size_dw;
+    auto run = [&](uint32_t from, uint32_t to) {
+        if (to <= from) return;
+        void* addr = r.base + from;
+        uint32_t bytes = (to - from) * 4U;
+        GnmProcessor::instance().submit_command_buffers(1, &addr, &bytes, nullptr, nullptr);
+    };
+    if (next >= r.last_dw) run(r.last_dw, next);
+    else { run(r.last_dw, r.size_dw); run(0, next); } // l'anneau a reboucle
+    if (r.read_ptr) *r.read_ptr = next;
+    restore_current_tcb_fs();
+    return 0;
+}
+
+static int32_t SYSV_ABI hle_sceGnmDingDongForWorkload(uint32_t vqueueId, uint32_t nextStartOffsetInDw, uint64_t workloadId) {
+    (void)workloadId;
+    return hle_sceGnmDingDong(vqueueId, nextStartOffsetInDw);
+}
+
+static int32_t SYSV_ABI hle_sceGnmUnmapComputeQueue(uint32_t vqueueId) {
+    std::lock_guard<std::mutex> lk(g_compute_ring_mutex);
+    g_compute_rings.erase(vqueueId);
     return 0;
 }
 static int32_t SYSV_ABI hle_sceGnmCreateWorkloadStream(const char* name, uint32_t* workloadStream) {
@@ -262,14 +323,17 @@ void register_sce_gnmdriver(SyscallManager& mgr) {
     REG_HLE("sceGnmLogicalCuIndexToPhysicalCuIndex", hle_sceGnmLogicalCuIndexToPhysicalCuIndex);
     REG_HLE("sceGnmLogicalCuMaskToPhysicalCuMask", hle_sceGnmLogicalCuMaskToPhysicalCuMask);
     REG_HLE("sceGnmMapComputeQueue", hle_sceGnmMapComputeQueue);
-    REG_HLE("sceGnmMapComputeQueueWithPriority", hle_sceGnmMapComputeQueue);
+    REG_HLE("sceGnmMapComputeQueueWithPriority", hle_sceGnmMapComputeQueueWithPriority);
+    REG_HLE("sceGnmUnmapComputeQueue", hle_sceGnmUnmapComputeQueue);
+    REG_HLE("sceGnmDingDong", hle_sceGnmDingDong);
+    REG_HLE("sceGnmDingDongForWorkload", hle_sceGnmDingDongForWorkload);
     REG_HLE("sceGnmCreateWorkloadStream", hle_sceGnmCreateWorkloadStream);
     REG_HLE("sceGnmBeginWorkload", hle_sceGnmBeginWorkload);
     REG_HLE("sceGnmEndWorkload", hle_sceGnmEndWorkload);
 
     const char* gnm_zero_stubs[] = {
         "sceGnmComputeWaitOnAddress", "sceGnmComputeWaitSemaphore", "sceGnmDebugHardwareStatus",
-        "sceGnmDestroyWorkloadStream", "sceGnmDingDong", "sceGnmDingDongForWorkload",
+        "sceGnmDestroyWorkloadStream",
         "sceGnmDisableMipStatsReport", "sceGnmDriverTriggerCapture", "sceGnmFindResourcesPublic",
         "sceGnmGetEqEventType", "sceGnmGetEqTimeStamp", "sceGnmGetGpuInfoStatus",
         "sceGnmGetLastWaitedAddress", "sceGnmGetOwnerName", "sceGnmGetProtectionFaultTimeStamp",
@@ -280,13 +344,16 @@ void register_sce_gnmdriver(SyscallManager& mgr) {
         "sceGnmSetEsShader", "sceGnmSetGsRingSizes",
         "sceGnmSetGsShader", "sceGnmSetHsShader", "sceGnmSetLsShader",
         "sceGnmSetResourceRegistrationUserMemory",
-        "sceGnmSetWaveLimitMultipliers", "sceGnmSetupMipStatsReport", "sceGnmUnmapComputeQueue",
+        "sceGnmSetWaveLimitMultipliers", "sceGnmSetupMipStatsReport",
         "sceGnmUnregisterAllResourcesForOwner", "sceGnmUnregisterOwnerAndResources",
         "sceGnmUnregisterResource", "sceGnmUpdateGsShader", "sceGnmUpdateHsShader"
     };
     for (const char* gfn : gnm_zero_stubs) {
         REG_HLE(gfn, hle_sceGnmZero);
     }
+
+    extern void register_sce_gnmx(SyscallManager& mgr);
+    register_sce_gnmx(mgr);
 }
 
 } // namespace Kernel

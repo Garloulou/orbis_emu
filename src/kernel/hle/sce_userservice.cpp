@@ -61,7 +61,13 @@ static int SYSV_ABI hle_sceUserServiceGetEvent(void* ev) {
 // -------------------------------------------------------------------------
 // Enregistrement des symboles HLE de ce module
 // -------------------------------------------------------------------------
+static int SYSV_ABI hle_sceUserServiceInitialize2(int32_t threadPriority, uint64_t cpuAffinityMask) {
+    (void)threadPriority; (void)cpuAffinityMask;
+    return 0;
+}
+
 void register_sce_userservice(SyscallManager& mgr) {
+    REG_HLE("sceUserServiceInitialize2", hle_sceUserServiceInitialize2);
     REG_HLE("sceUserServiceInitialize", hle_sceUserServiceInitialize);
     REG_HLE("sceUserServiceTerminate", hle_sceUserServiceTerminate);
     REG_HLE("sceUserServiceGetInitialUser", hle_sceUserServiceGetInitialUser);
