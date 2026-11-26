@@ -14,6 +14,8 @@
 #include <thread>
 #include <algorithm>
 #include <cmath>
+#include <ctime>
+#include <string>
 
 extern std::atomic<uint64_t> g_veh_fs_restore_count;
 #include <unordered_map>
@@ -45,6 +47,7 @@ struct GnmEqEntry {
     void*   udata = nullptr;
 };
 static std::vector<GnmEqEntry> g_gnm_eqs;
+static std::vector<VideoEqEntry> g_vblank_eqs;
 
 static void notify_flip_events(int64_t flipArg) {
     std::vector<VideoEqEntry> entries;
@@ -54,6 +57,16 @@ static void notify_flip_events(int64_t flipArg) {
     }
     for (const auto& e : entries) {
         SyscallManager::trigger_equeue_event(e.eq, 0, -0x09 /* SCE_VIDEO_OUT_EVENT_FLIP */, flipArg, e.udata);
+    }
+    // Approximation : chaque flip correspond a un vblank (evite les blocages des jeux
+    // qui attendent un evenement VBLANK sur leur equeue).
+    std::vector<VideoEqEntry> vb;
+    {
+        std::lock_guard<std::mutex> lock(g_video_eq_mutex);
+        vb = g_vblank_eqs;
+    }
+    for (const auto& e : vb) {
+        SyscallManager::trigger_equeue_event(e.eq, 1, -0x09 /* SCE_VIDEO_OUT_EVENT_VBLANK */, 0, e.udata);
     }
 }
 
@@ -152,7 +165,36 @@ static int SYSV_ABI hle_sceVideoOutGetResolutionStatus(int32_t handle, SceVideoO
 static int SYSV_ABI hle_sceVideoOutAddFlipEvent(int32_t eq, int32_t handle, void* udata) {
     (void)handle;
     std::lock_guard<std::mutex> lock(g_video_eq_mutex);
+    for (auto& e : g_flip_eqs) {
+        if (e.eq == eq) { e.udata = udata; return 0; } // pas de doublon
+    }
     g_flip_eqs.push_back({eq, udata});
+    return 0;
+}
+
+static int SYSV_ABI hle_sceVideoOutDeleteFlipEvent(int32_t eq, int32_t handle) {
+    (void)handle;
+    std::lock_guard<std::mutex> lock(g_video_eq_mutex);
+    g_flip_eqs.erase(std::remove_if(g_flip_eqs.begin(), g_flip_eqs.end(),
+                     [eq](const VideoEqEntry& e) { return e.eq == eq; }), g_flip_eqs.end());
+    return 0;
+}
+
+static int SYSV_ABI hle_sceVideoOutAddVblankEvent(int32_t eq, int32_t handle, void* udata) {
+    (void)handle;
+    std::lock_guard<std::mutex> lock(g_video_eq_mutex);
+    for (auto& e : g_vblank_eqs) {
+        if (e.eq == eq) { e.udata = udata; return 0; }
+    }
+    g_vblank_eqs.push_back({eq, udata});
+    return 0;
+}
+
+static int SYSV_ABI hle_sceVideoOutDeleteVblankEvent(int32_t eq, int32_t handle) {
+    (void)handle;
+    std::lock_guard<std::mutex> lock(g_video_eq_mutex);
+    g_vblank_eqs.erase(std::remove_if(g_vblank_eqs.begin(), g_vblank_eqs.end(),
+                       [eq](const VideoEqEntry& e) { return e.eq == eq; }), g_vblank_eqs.end());
     return 0;
 }
 
@@ -180,10 +222,12 @@ static int32_t SYSV_ABI hle_sceGnmSubmitCommandBuffers(uint32_t count, void** dc
                                                        void** ccbGpuAddrs, uint32_t* ccbSizesInBytes) {
     static std::atomic<uint64_t> s_submits{0};
     uint64_t n = ++s_submits;
-    if (n <= 3 || (n % 60 == 0)) {
+    if (n <= 3 || (n % 600 == 0)) {
         std::cout << "[HLE - sceGnmSubmitCommandBuffers] Submit #" << n << " (count=" << count << ")\n";
     }
-    GnmProcessor::instance().submit_command_buffers(count, dcbGpuAddrs, dcbSizesInBytes, ccbGpuAddrs, ccbSizesInBytes);
+    if (count > 0 && dcbGpuAddrs && dcbSizesInBytes) {
+        GnmProcessor::instance().submit_command_buffers(count, dcbGpuAddrs, dcbSizesInBytes, ccbGpuAddrs, ccbSizesInBytes);
+    }
     notify_gnm_eop_events();
     restore_current_tcb_fs();
     return 0;
@@ -202,7 +246,9 @@ static int32_t SYSV_ABI hle_sceGnmSubmitAndFlipCommandBuffers(uint32_t count, vo
     static std::atomic<uint64_t> s_sum_gnm_us{0};
     static std::atomic<uint64_t> s_sum_disp_us{0};
     auto t0 = std::chrono::steady_clock::now();
-    GnmProcessor::instance().submit_command_buffers(count, dcbGpuAddrs, dcbSizesInBytes, ccbGpuAddrs, ccbSizesInBytes);
+    if (count > 0 && dcbGpuAddrs && dcbSizesInBytes) { // garde contre un submit vide/invalide
+        GnmProcessor::instance().submit_command_buffers(count, dcbGpuAddrs, dcbSizesInBytes, ccbGpuAddrs, ccbSizesInBytes);
+    }
     auto t1 = std::chrono::steady_clock::now();
     g_last_flip_arg = static_cast<uint64_t>(flipArg);
     DisplayManager::instance().submit_flip(static_cast<int>(displayBufferIndex));
@@ -271,12 +317,17 @@ static int32_t SYSV_ABI hle_sceGnmFlushGarlic() {
 
 static int32_t SYSV_ABI hle_sceGnmAddEqEvent(int32_t eq, uint32_t id, void* udata) {
     std::lock_guard<std::mutex> lock(g_video_eq_mutex);
+    for (auto& e : g_gnm_eqs) {
+        if (e.eq == eq && e.id == id) { e.udata = udata; return 0; }
+    }
     g_gnm_eqs.push_back({eq, id, udata});
     return 0;
 }
 
 static int32_t SYSV_ABI hle_sceGnmDeleteEqEvent(int32_t eq, uint32_t id) {
-    (void)eq; (void)id;
+    std::lock_guard<std::mutex> lock(g_video_eq_mutex);
+    g_gnm_eqs.erase(std::remove_if(g_gnm_eqs.begin(), g_gnm_eqs.end(),
+                    [eq, id](const GnmEqEntry& e) { return e.eq == eq && e.id == id; }), g_gnm_eqs.end());
     return 0;
 }
 
@@ -302,9 +353,11 @@ static int32_t SYSV_ABI hle_sceGnmQueryResourceRegistrationUserMemoryRequirement
 }
 
 static void* SYSV_ABI hle_sceGnmGetTheTessellationFactorRingBufferBaseAddress() {
-    static void* s_tess_ring = nullptr;
-    if (!s_tess_ring) s_tess_ring = std::calloc(1, 0x10000);
-    return s_tess_ring;
+    // Le ring buffer de tessellation fait 0x40800 octets cote SDK (0x10000 debordait).
+    // Initialisation thread-safe (static locale) et alignement 64 Ko.
+    static std::vector<uint8_t> s_tess_mem(0x80000 + 0x10000, 0);
+    uintptr_t p = (reinterpret_cast<uintptr_t>(s_tess_mem.data()) + 0xFFFFu) & ~static_cast<uintptr_t>(0xFFFFu);
+    return reinterpret_cast<void*>(p);
 }
 
 static uint32_t SYSV_ABI hle_sceGnmGetNumTcaUnits() { return 1; }
@@ -363,11 +416,13 @@ static int SYSV_ABI hle_sceSystemServiceGetDisplaySafeAreaInfo(float* info) {
 static int SYSV_ABI hle_sceSystemServiceParamGetInt(int paramId, int32_t* val) {
     if (!val) return -0x7F5EFFFE;
     switch (paramId) {
-        case 1: *val = 1; break; // LANG: EN-US
-        case 2: *val = 1; break; // ENTER_BUTTON_ASSIGN: CROSS
-        case 3: *val = 1; break; // DATE_FORMAT
-        case 4: *val = 1; break; // TIME_FORMAT
-        default: *val = 0; break;
+        case 1:    *val = 1; break;    // LANG: ENGLISH_US
+        case 2:    *val = 2; break;    // DATE_FORMAT: DDMMYYYY
+        case 3:    *val = 1; break;    // TIME_FORMAT: 24h
+        case 4:    *val = 60; break;   // TIME_ZONE (minutes)
+        case 5:    *val = 0; break;    // SUMMERTIME
+        case 1000: *val = 1; break;    // ENTER_BUTTON_ASSIGN: CROSS (etait a tort sur l'id 2)
+        default:   *val = 0; break;
     }
     return 0;
 }
@@ -381,6 +436,11 @@ static int SYSV_ABI hle_sceUserServiceTerminate() { return 0; }
 static int SYSV_ABI hle_sceUserServiceGetInitialUser(int32_t* outUserId) {
     if (outUserId) *outUserId = 0x10000001;
     std::cout << "[HLE - sceUserServiceGetInitialUser] ID utilisateur initial (0x10000001).\n";
+    return 0;
+}
+static int SYSV_ABI hle_sceUserServiceGetForegroundUser(int32_t* outUserId) {
+    if (!outUserId) return static_cast<int>(0x80960002); // SCE_USER_SERVICE_ERROR_INVALID_ARGUMENT
+    *outUserId = 0x10000001;
     return 0;
 }
 static int SYSV_ABI hle_sceUserServiceGetLoginUserIdList(int32_t* userIdList) {
@@ -428,7 +488,42 @@ static int SYSV_ABI hle_sceRtcGetCurrentTick(uint64_t* tick) {
     return 0;
 }
 
-static std::vector<uint8_t> g_save_memory(1024 * 1024, 0);
+// sceRtcGetCurrentClock / ...LocalTime prennent un SceRtcDateTime* (et non un tick) :
+// l'ancien alias vers GetCurrentTick ecrasait la structure avec un uint64.
+struct SceRtcDateTime {
+    uint16_t year, month, day, hour, minute, second;
+    uint32_t microsecond;
+};
+static void fill_rtc_datetime(SceRtcDateTime* dt, bool local) {
+    auto now = std::chrono::system_clock::now();
+    auto us_total = std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count();
+    std::time_t t = static_cast<std::time_t>(us_total / 1000000LL);
+    std::tm tmv{};
+#ifdef _WIN32
+    if (local) localtime_s(&tmv, &t); else gmtime_s(&tmv, &t);
+#else
+    if (local) localtime_r(&t, &tmv); else gmtime_r(&t, &tmv);
+#endif
+    dt->year = static_cast<uint16_t>(tmv.tm_year + 1900);
+    dt->month = static_cast<uint16_t>(tmv.tm_mon + 1);
+    dt->day = static_cast<uint16_t>(tmv.tm_mday);
+    dt->hour = static_cast<uint16_t>(tmv.tm_hour);
+    dt->minute = static_cast<uint16_t>(tmv.tm_min);
+    dt->second = static_cast<uint16_t>(tmv.tm_sec);
+    dt->microsecond = static_cast<uint32_t>(us_total % 1000000LL);
+}
+static int SYSV_ABI hle_sceRtcGetCurrentClock(SceRtcDateTime* dt, int32_t tz) {
+    (void)tz;
+    if (!dt) return static_cast<int>(0x80B50002); // SCE_RTC_ERROR_INVALID_POINTER
+    fill_rtc_datetime(dt, false);
+    return 0;
+}
+static int SYSV_ABI hle_sceRtcGetCurrentClockLocalTime(SceRtcDateTime* dt) {
+    if (!dt) return static_cast<int>(0x80B50002);
+    fill_rtc_datetime(dt, true);
+    return 0;
+}
+
 static int SYSV_ABI hle_sceSaveDataSetupSaveDataMemory2(const void* init) {
     (void)init;
     return 0;
@@ -442,14 +537,29 @@ static int SYSV_ABI hle_sceSaveDataSetSaveDataMemory2(const void* setParam) {
     return 0;
 }
 
+// SceSaveDataMountResult : mountPoint[16] en tete. Sans lui le jeu lisait un chemin non initialise.
+static int SYSV_ABI hle_sceSaveDataMount(const void* mount, void* result) {
+    (void)mount;
+    if (result) {
+        std::memset(result, 0, 0x20);
+        std::strcpy(static_cast<char*>(result), "/savedata0");
+    }
+    return 0;
+}
+static int SYSV_ABI hle_sceAppContentTemporaryDataGetAvailableSpaceKb(const char* mountPoint, size_t* availKb) {
+    (void)mountPoint;
+    if (availKb) *availKb = 1024ULL * 1024ULL; // 1 Go libre
+    return 0;
+}
+
 static int SYSV_ABI hle_sceAppContentGetAddcontInfoList(uint32_t serviceLabel, void* list, uint32_t listNum, uint32_t* hitNum) {
     (void)serviceLabel; (void)list; (void)listNum;
     if (hitNum) *hitNum = 0;
     return 0;
 }
 static int SYSV_ABI hle_sceAppContentAppParamGetInt(int32_t paramId, int32_t* val) {
-    (void)paramId;
-    if (val) *val = 0;
+    // paramId 0 = SKU_FLAG : 3 = FULL (0 faisait croire a une demo/trial invalide)
+    if (val) *val = (paramId == 0) ? 3 : 0;
     return 0;
 }
 static int SYSV_ABI hle_sceAppContentTemporaryDataMount2(int32_t option, char* mountPoint) {
@@ -476,8 +586,10 @@ static bool g_pad_opened = false;
 
 static int SYSV_ABI hle_scePadOpen(int32_t userId, int32_t type, int32_t index, const void* pParam) {
     (void)userId; (void)type; (void)index; (void)pParam;
+    // Beaucoup de jeux (Unity/Mono) ouvrent la manette plusieurs fois : on renvoie le meme
+    // handle au lieu d'une erreur ALREADY_OPENED qui laissait le jeu sans controle.
     if (g_pad_opened) {
-        return static_cast<int>(0x80920004); // SCE_PAD_ERROR_ALREADY_OPENED
+        return 0x100;
     }
     g_pad_opened = true;
     std::cout << "[HLE - scePadOpen] Manette ouverte (handle=0x100).\n";
@@ -500,6 +612,13 @@ static void write_safe_ps4_pad_data(ScePadData* guest_pData, const ScePadData& h
 
     // Copie buttons (0x00..0x03), leftStick (0x04..0x05), rightStick (0x06..0x07), analogButtons (0x08..0x09)
     std::memcpy(dst, src, 10);
+
+    // Quaternion d'orientation identite (x,y,z,w) @0x0C : un quaternion nul casse les jeux a gyroscope
+    const float qw = 1.0f;
+    std::memcpy(dst + 0x18, &qw, sizeof(float));
+    // Acceleration (@0x28) : gravite sur Y pour un pad immobile
+    const float gy = 1.0f;
+    std::memcpy(dst + 0x2C, &gy, sizeof(float));
 
     // Remplir touchData (0x34..0x4B) si TOUCH_PAD (0x00100000) est presse
     uint32_t btns = 0;
@@ -533,9 +652,14 @@ static int SYSV_ABI hle_scePadReadState(int32_t handle, ScePadData* pData) {
     ScePadData host_pad{};
     DisplayManager::instance().get_pad_data(&host_pad);
 
-    uint64_t call_idx = D3D11Backend::instance().frame_count();
-    if (const char* auto_env = std::getenv("ORBIS_AUTO_PAD")) {
-        // Format: "start-end:btn,start-end:btn" (ex: "180-190:right,210-220:cross")
+    // ORBIS_AUTO_PAD est parse UNE seule fois (getenv + parsing a chaque lecture de pad
+    // etait couteux : plusieurs centaines d'appels par seconde).
+    // Format: "start-end:btn,start-end:btn" (ex: "180-190:right,210-220:cross")
+    struct AutoPadEntry { uint64_t t0, t1; uint32_t mask; };
+    static const std::vector<AutoPadEntry> s_auto_pad = [] {
+        std::vector<AutoPadEntry> v;
+        const char* auto_env = std::getenv("ORBIS_AUTO_PAD");
+        if (!auto_env) return v;
         std::string spec(auto_env);
         size_t pos = 0;
         while (pos < spec.size()) {
@@ -544,29 +668,38 @@ static int SYSV_ABI hle_scePadReadState(int32_t handle, ScePadData* pData) {
             size_t dash = item.find('-');
             size_t colon = item.find(':');
             if (dash != std::string::npos && colon != std::string::npos && dash < colon) {
-                uint64_t t0 = std::strtoull(item.substr(0, dash).c_str(), nullptr, 10);
-                uint64_t t1 = std::strtoull(item.substr(dash + 1, colon - dash - 1).c_str(), nullptr, 10);
+                AutoPadEntry e{};
+                e.t0 = std::strtoull(item.substr(0, dash).c_str(), nullptr, 10);
+                e.t1 = std::strtoull(item.substr(dash + 1, colon - dash - 1).c_str(), nullptr, 10);
                 std::string btn = item.substr(colon + 1);
-                if (call_idx >= t0 && call_idx <= t1) {
-                    uint32_t mask = 0;
-                    if (btn == "cross") mask = 0x00004000U;
-                    else if (btn == "circle") mask = 0x00002000U;
-                    else if (btn == "square") mask = 0x00008000U;
-                    else if (btn == "triangle") mask = 0x00001000U;
-                    else if (btn == "left") mask = 0x00000080U;
-                    else if (btn == "right") mask = 0x00000020U;
-                    else if (btn == "up") mask = 0x00000010U;
-                    else if (btn == "down") mask = 0x00000040U;
-                    else if (btn == "options") mask = 0x00000008U;
-                    uint32_t cur = 0;
-                    std::memcpy(&cur, &host_pad, sizeof(uint32_t));
-                    cur |= mask;
-                    std::memcpy(&host_pad, &cur, sizeof(uint32_t));
-                }
+                if (btn == "cross") e.mask = 0x00004000U;
+                else if (btn == "circle") e.mask = 0x00002000U;
+                else if (btn == "square") e.mask = 0x00008000U;
+                else if (btn == "triangle") e.mask = 0x00001000U;
+                else if (btn == "left") e.mask = 0x00000080U;
+                else if (btn == "right") e.mask = 0x00000020U;
+                else if (btn == "up") e.mask = 0x00000010U;
+                else if (btn == "down") e.mask = 0x00000040U;
+                else if (btn == "options") e.mask = 0x00000008U;
+                else if (btn == "l1") e.mask = 0x00000400U;
+                else if (btn == "r1") e.mask = 0x00000800U;
+                else if (btn == "l2") e.mask = 0x00000100U;
+                else if (btn == "r2") e.mask = 0x00000200U;
+                if (e.mask) v.push_back(e);
             }
             if (comma == std::string::npos) break;
             pos = comma + 1;
         }
+        return v;
+    }();
+    if (!s_auto_pad.empty()) {
+        uint64_t call_idx = D3D11Backend::instance().frame_count();
+        uint32_t cur = 0;
+        std::memcpy(&cur, &host_pad, sizeof(uint32_t));
+        for (const auto& e : s_auto_pad) {
+            if (call_idx >= e.t0 && call_idx <= e.t1) cur |= e.mask;
+        }
+        std::memcpy(&host_pad, &cur, sizeof(uint32_t));
     }
 
     write_safe_ps4_pad_data(pData, host_pad);
@@ -670,6 +803,9 @@ static std::mutex g_audio_alloc_mutex;
 
 static int SYSV_ABI hle_sceAudioOutInit() {
     std::cout << "[HLE - sceAudioOutInit] Audio initialise.\n";
+#ifdef _WIN32
+    timeBeginPeriod(1); // sleep_for(1ms) precis -> moins de sous-alimentation audio / jitter
+#endif
     return 0;
 }
 
@@ -685,8 +821,10 @@ static int SYSV_ABI hle_sceAudioOutOpen(int32_t userId, int32_t type, int32_t in
     AudioPort& p = g_audio_ports[slot];
     std::lock_guard<std::mutex> lk(p.mtx);
     uint32_t fmt = mode & 0xFFU;
-    p.is_float = (fmt >= 3 && fmt <= 5);
-    p.src_channels = (fmt == 0 || fmt == 3) ? 1U : ((fmt == 2 || fmt == 5) ? 8U : 2U);
+    // 0 S16_MONO, 1 S16_STEREO, 2 S16_8CH, 3 FLOAT_MONO, 4 FLOAT_STEREO, 5 FLOAT_8CH,
+    // 6 S16_8CH_STD, 7 FLOAT_8CH_STD (6 et 7 etaient traites comme du stereo S16 : audio corrompu)
+    p.is_float = (fmt >= 3 && fmt <= 5) || fmt == 7;
+    p.src_channels = (fmt == 0 || fmt == 3) ? 1U : ((fmt == 2 || fmt == 5 || fmt == 6 || fmt == 7) ? 8U : 2U);
     p.freq = (freq == 0) ? 48000U : freq;
     p.grain = (len == 0) ? 256U : len;
     p.vol_l = 32768;
@@ -730,6 +868,7 @@ static int SYSV_ABI hle_sceAudioOutOutput(int32_t handle, const void* ptr) {
     if (!p.hwo) {
         uint32_t ms = std::max(1U, (p.grain * 1000U) / p.freq);
         std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        restore_current_tcb_fs();
         return 0;
     }
 
@@ -843,6 +982,19 @@ static int SYSV_ABI hle_sceAudioOutGetPortState(int32_t handle, uint16_t* state)
     return 0;
 }
 
+static int SYSV_ABI hle_sceAudioOutGetSystemState(void* state) {
+    if (state) std::memset(state, 0, 16);
+    return 0;
+}
+static int SYSV_ABI hle_sceAudioOutGetLastOutputTime(int32_t handle, uint64_t* outputTime) {
+    (void)handle;
+    if (outputTime) {
+        auto now = std::chrono::steady_clock::now().time_since_epoch();
+        *outputTime = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count() / 100);
+    }
+    return 0;
+}
+
 static int SYSV_ABI hle_sceCameraIsAttached(int32_t index) { (void)index; return 0; }
 static int SYSV_ABI hle_sceHmdErrorNotConnected() { return -0x7F07FFFB; }
 static int SYSV_ABI hle_sceCommonStubZero() { return 0; }
@@ -927,8 +1079,8 @@ static int SYSV_ABI hle_sceSystemServiceGetRenderingMode() {
     return 0; // 1080p standard
 }
 
-static int SYSV_ABI hle_sceAppContentInitialize(void* initParam, void* bootParam) {
-    if (initParam) std::memset(initParam, 0, 16);
+static int SYSV_ABI hle_sceAppContentInitialize(const void* initParam, void* bootParam) {
+    (void)initParam; // parametre d'entree (const) : ne plus l'ecraser
     if (bootParam) std::memset(bootParam, 0, 16);
     return 0;
 }
@@ -951,18 +1103,41 @@ static int SYSV_ABI hle_sceNpTrophyCreateHandle(int32_t* handle) {
 
 static int SYSV_ABI hle_sceNpTrophyGetTrophyUnlockState(int32_t context, int32_t handle, uint32_t* flags, uint32_t* count) {
     (void)context; (void)handle;
-    if (flags) *flags = 0;
+    if (flags) std::memset(flags, 0, 16); // SceNpTrophyFlagArray = uint32_t[4]
     if (count) *count = 0;
     return 0;
 }
 
+// Etat du dialogue : 0 NONE, 1 INITIALIZED, 2 RUNNING, 3 FINISHED
+static std::atomic<int> g_msgdlg_status{0};
+static int SYSV_ABI hle_sceMsgDialogInitialize() { g_msgdlg_status = 1; return 0; }
+static int SYSV_ABI hle_sceMsgDialogOpen(const void* param) {
+    (void)param;
+    g_msgdlg_status = 3; // valide immediatement
+    return 0;
+}
+static int SYSV_ABI hle_sceMsgDialogClose() { g_msgdlg_status = 1; return 0; }
+static int SYSV_ABI hle_sceMsgDialogTerminate() { g_msgdlg_status = 0; return 0; }
 static int SYSV_ABI hle_sceMsgDialogUpdateStatus() {
-    return 3; // SCE_COMMON_DIALOG_STATUS_FINISHED
+    return g_msgdlg_status.load();
 }
 
 static int SYSV_ABI hle_sceMsgDialogGetResult(void* result) {
-    if (result) std::memset(result, 0, 16);
+    if (result) {
+        std::memset(result, 0, 16);
+        auto* r = static_cast<int32_t*>(result);
+        r[1] = 0; // SCE_COMMON_DIALOG_RESULT_OK
+        r[2] = 1; // buttonId = YES/OK
+    }
     return 0;
+}
+
+static int SYSV_ABI hle_sceNetCtlGetState(int32_t* state) {
+    if (state) *state = 0; // SCE_NET_CTL_STATE_DISCONNECTED
+    return 0;
+}
+static uint32_t SYSV_ABI hle_sceNetNtohl(uint32_t x) {
+    return ((x & 0xFF) << 24) | ((x & 0xFF00) << 8) | ((x & 0xFF0000) >> 8) | ((x >> 24) & 0xFF);
 }
 
 // =========================================================================
@@ -1020,13 +1195,22 @@ static int SYSV_ABI hle_sceFiberInitialize(void* fiber, const char* name, SceFib
     st->entry = entry;
     st->arg_on_init = argOnInitialize;
 #ifdef _WIN32
-    SIZE_T stack_sz = (sizeContext >= 64 * 1024) ? static_cast<SIZE_T>(sizeContext) : (256 * 1024);
+    // Les contextes invites sont souvent petits : la pile Windows reste >= 512 Ko (code HLE/VEH inclus)
+    SIZE_T stack_sz = std::max<SIZE_T>(static_cast<SIZE_T>(sizeContext), 512 * 1024);
     st->win_fiber = CreateFiber(stack_sz, win_fiber_trampoline, st.get());
     if (!st->win_fiber) return -1;
 #else
     (void)sizeContext;
 #endif
     std::lock_guard<std::mutex> lock(g_fiber_mutex);
+    auto old = g_fibers.find(fiber);
+    if (old != g_fibers.end()) { // reinitialisation : ne pas fuiter l'ancienne fibre Windows
+#ifdef _WIN32
+        if (old->second->win_fiber && old->second->win_fiber != GetCurrentFiber())
+            DeleteFiber(old->second->win_fiber);
+#endif
+        g_fibers.erase(old);
+    }
     g_fibers[fiber] = std::move(st);
     restore_current_tcb_fs();
     return 0;
@@ -1065,8 +1249,35 @@ static int SYSV_ABI hle_sceFiberRun(void* fiber, uint64_t argOnRunTo, uint64_t* 
     return 0;
 }
 
+// Switch : la fibre courante se suspend et la cible prend sa place ; quand la cible
+// fait ReturnToThread, on revient au thread d'origine (et non a la fibre qui a switche).
 static int SYSV_ABI hle_sceFiberSwitch(void* fiber, uint64_t argOnRunTo, uint64_t* argOnReturn) {
-    return hle_sceFiberRun(fiber, argOnRunTo, argOnReturn);
+    SceFiberState* cur = t_current_fiber;
+    if (!cur) return hle_sceFiberRun(fiber, argOnRunTo, argOnReturn);
+#ifdef _WIN32
+    SceFiberState* st = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_fiber_mutex);
+        auto it = g_fibers.find(fiber);
+        if (it == g_fibers.end()) return -1;
+        st = it->second.get();
+    }
+    if (st->finished || st == cur) return -1;
+    st->caller_win_fiber = cur->caller_win_fiber;
+    st->caller_fiber = cur->caller_fiber;
+    st->arg_on_run = argOnRunTo;
+    t_fiber_yield_arg = argOnRunTo;
+    t_current_fiber = st;
+    SwitchToFiber(st->win_fiber);
+    // Reprise de 'cur' par un Run/Switch ulterieur
+    t_current_fiber = cur;
+    restore_current_tcb_fs();
+    if (argOnReturn) *argOnReturn = t_fiber_yield_arg;
+    return 0;
+#else
+    (void)argOnRunTo; (void)argOnReturn;
+    return 0;
+#endif
 }
 
 static int SYSV_ABI hle_sceFiberReturnToThread(uint64_t argOnReturn, uint64_t* argOnRun) {
@@ -1235,11 +1446,12 @@ void SyscallManager::register_sce_libraries() {
     REG_HLE("sceUserServiceGetUserName", hle_sceUserServiceGetUserName);
     REG_HLE("sceUserServiceGetUserColor", hle_sceUserServiceGetUserColor);
     REG_HLE("sceUserServiceGetEvent", hle_sceUserServiceGetEvent);
+    REG_HLE("sceUserServiceGetForegroundUser", hle_sceUserServiceGetForegroundUser);
 
     // --- libSceRtc ---
     REG_HLE("sceRtcGetCurrentTick", hle_sceRtcGetCurrentTick);
-    REG_HLE("sceRtcGetCurrentClock", hle_sceRtcGetCurrentTick);
-    REG_HLE("sceRtcGetCurrentClockLocalTime", hle_sceRtcGetCurrentTick);
+    REG_HLE("sceRtcGetCurrentClock", hle_sceRtcGetCurrentClock);
+    REG_HLE("sceRtcGetCurrentClockLocalTime", hle_sceRtcGetCurrentClockLocalTime);
 
     // --- libSceSaveData / libSceAppContent / libSceCommonDialog / libSceDiscMap ---
     REG_HLE("sceSaveDataInitialize3", hle_sceCommonStubZero);
@@ -1249,12 +1461,11 @@ void SyscallManager::register_sce_libraries() {
     REG_HLE("sceSaveDataSetSaveDataMemory2", hle_sceSaveDataSetSaveDataMemory2);
     REG_HLE("sceSaveDataSyncSaveDataMemory", hle_sceCommonStubZero);
 
-    REG_HLE("sceAppContentInitialize", hle_sceCommonStubZero);
     REG_HLE("sceAppContentGetAddcontInfoList", hle_sceAppContentGetAddcontInfoList);
     REG_HLE("sceAppContentAppParamGetInt", hle_sceAppContentAppParamGetInt);
     REG_HLE("sceAppContentTemporaryDataMount2", hle_sceAppContentTemporaryDataMount2);
     REG_HLE("sceAppContentTemporaryDataUnmount", hle_sceCommonStubZero);
-    REG_HLE("sceAppContentTemporaryDataGetAvailableSpaceKb", hle_sceCommonStubZero);
+    REG_HLE("sceAppContentTemporaryDataGetAvailableSpaceKb", hle_sceAppContentTemporaryDataGetAvailableSpaceKb);
     REG_HLE("sceAppContentAddcontMount", hle_sceCommonStubZero);
     REG_HLE("sceAppContentAddcontUnmount", hle_sceCommonStubZero);
 
@@ -1272,6 +1483,9 @@ void SyscallManager::register_sce_libraries() {
     REG_HLE("sceVideoOutGetVblankStatus", hle_sceVideoOutGetVblankStatus);
     REG_HLE("sceVideoOutGetResolutionStatus", hle_sceVideoOutGetResolutionStatus);
     REG_HLE("sceVideoOutAddFlipEvent", hle_sceVideoOutAddFlipEvent);
+    REG_HLE("sceVideoOutDeleteFlipEvent", hle_sceVideoOutDeleteFlipEvent);
+    REG_HLE("sceVideoOutAddVblankEvent", hle_sceVideoOutAddVblankEvent);
+    REG_HLE("sceVideoOutDeleteVblankEvent", hle_sceVideoOutDeleteVblankEvent);
     REG_HLE("sceVideoOutIsFlipPending", hle_sceVideoOutIsFlipPending);
     REG_HLE("sceVideoOutSetBufferAttribute", hle_sceVideoOutSetBufferAttribute);
     REG_HLE("sceVideoOutSetFlipRate", hle_sceVideoOutSetFlipRate);
@@ -1377,7 +1591,6 @@ void SyscallManager::register_sce_libraries() {
     REG_HLE("scePadOpen", hle_scePadOpen);
     REG_HLE("scePadOpenExt", hle_scePadOpenExt);
     REG_HLE("scePadGetHandle", hle_scePadGetHandle);
-    REG_HLE("scePadClose", hle_sceCommonStubZero);
     REG_HLE("scePadReadState", hle_scePadReadState);
     REG_HLE("scePadRead", hle_scePadRead);
     REG_HLE("scePadClose", hle_scePadClose);
@@ -1420,8 +1633,8 @@ void SyscallManager::register_sce_libraries() {
     REG_HLE("sceAppContentInitialize", hle_sceAppContentInitialize);
     REG_HLE("sceSaveDataInitialize3", hle_sceSaveDataInitialize3);
     REG_HLE("sceSaveDataInitialize", hle_sceCommonStubZero);
-    REG_HLE("sceSaveDataMount", hle_sceCommonStubZero);
-    REG_HLE("sceSaveDataMount2", hle_sceCommonStubZero);
+    REG_HLE("sceSaveDataMount", hle_sceSaveDataMount);
+    REG_HLE("sceSaveDataMount2", hle_sceSaveDataMount);
     REG_HLE("sceSaveDataUmount", hle_sceCommonStubZero);
     REG_HLE("sceSaveDataSetParam", hle_sceCommonStubZero);
     REG_HLE("sceSaveDataGetMountInfo", hle_sceCommonStubZero);
@@ -1435,13 +1648,13 @@ void SyscallManager::register_sce_libraries() {
     REG_HLE("sceNpTrophyRegisterContext", hle_sceCommonStubZero);
     REG_HLE("sceNpTrophyUnlockTrophy", hle_sceCommonStubZero);
     REG_HLE("sceNpTrophyGetTrophyUnlockState", hle_sceNpTrophyGetTrophyUnlockState);
-    REG_HLE("sceMsgDialogInitialize", hle_sceCommonStubZero);
-    REG_HLE("sceMsgDialogOpen", hle_sceCommonStubZero);
+    REG_HLE("sceMsgDialogInitialize", hle_sceMsgDialogInitialize);
+    REG_HLE("sceMsgDialogOpen", hle_sceMsgDialogOpen);
     REG_HLE("sceMsgDialogUpdateStatus", hle_sceMsgDialogUpdateStatus);
     REG_HLE("sceMsgDialogGetStatus", hle_sceMsgDialogUpdateStatus);
     REG_HLE("sceMsgDialogGetResult", hle_sceMsgDialogGetResult);
-    REG_HLE("sceMsgDialogClose", hle_sceCommonStubZero);
-    REG_HLE("sceMsgDialogTerminate", hle_sceCommonStubZero);
+    REG_HLE("sceMsgDialogClose", hle_sceMsgDialogClose);
+    REG_HLE("sceMsgDialogTerminate", hle_sceMsgDialogTerminate);
     REG_HLE("sceNpManagerIntInitialize", hle_sceCommonStubZero);
     REG_HLE("sceNpCheckCallback", hle_sceCommonStubZero);
 
@@ -1453,6 +1666,8 @@ void SyscallManager::register_sce_libraries() {
     REG_HLE("sceAudioOutClose", hle_sceAudioOutClose);
     REG_HLE("sceAudioOutGetPortState", hle_sceAudioOutGetPortState);
     REG_HLE("sceAudioOutSetVolume", hle_sceAudioOutSetVolume);
+    REG_HLE("sceAudioOutGetSystemState", hle_sceAudioOutGetSystemState);
+    REG_HLE("sceAudioOutGetLastOutputTime", hle_sceAudioOutGetLastOutputTime);
     REG_HLE("sceAudio3dInitialize", hle_sceCommonStubZero);
     REG_HLE("sceAudio3dTerminate", hle_sceCommonStubZero);
     REG_HLE("sceAudio3dPortOpen", hle_sceCommonStubZero);
@@ -1511,7 +1726,9 @@ void SyscallManager::register_sce_libraries() {
     REG_HLE("sceNetHtons", hle_sceNetHtons);
     REG_HLE("sceNetNtohs", hle_sceNetHtons);
     REG_HLE("sceNetCtlInit", hle_sceCommonStubZero);
-    REG_HLE("sceNetCtlGetInfo", hle_sceCommonStubZero);
+    REG_HLE("sceNetCtlGetState", hle_sceNetCtlGetState);
+    REG_HLE("sceNetNtohl", hle_sceNetNtohl);
+    REG_HLE("sceNetCtlGetInfo", hle_sceCommonStubMinusOne);
     REG_HLE("sceHttpInit", hle_sceCommonStubZero);
     REG_HLE("sceHttpTerm", hle_sceCommonStubZero);
     REG_HLE("sceSslInit", hle_sceCommonStubZero);
