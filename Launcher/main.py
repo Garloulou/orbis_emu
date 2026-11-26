@@ -490,19 +490,27 @@ class EmuLauncherApp:
         self.btn_stop.configure(state=tk.NORMAL)
         self.status_var.set(f"En cours d'exécution : {Path(target_path).name}")
 
+        try:
+            self.process = subprocess.Popen(
+                [str(emu_path), target_path],
+                cwd=str(emu_path.parent),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+        except Exception as exc:
+            self._append_log(f"\n[Launcher][ERREUR] {exc}\n")
+            self.btn_launch.configure(state=tk.NORMAL)
+            self.btn_stop.configure(state=tk.DISABLED)
+            self.status_var.set("Prêt.")
+            return
+
         def worker() -> None:
             try:
-                self.process = subprocess.Popen(
-                    [str(emu_path), target_path],
-                    cwd=str(emu_path.parent),
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    bufsize=1,
-                )
-                assert self.process.stdout is not None
+                assert self.process is not None and self.process.stdout is not None
                 for line in self.process.stdout:
                     self.log_queue.put(line)
                 code = self.process.wait()
