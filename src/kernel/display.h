@@ -36,7 +36,8 @@ private:
     // Thread UI dédié : crée la fenêtre + pompe les messages
     void ui_thread_func(int width, int height, const char* title);
 
-    bool m_initialized = false;
+    std::atomic<bool> m_initialized{false};
+    std::mutex m_init_mutex; // initialize() peut etre appele depuis plusieurs threads PS4
     std::atomic<bool> m_running{true};
 
     int m_window_width  = 1280;
@@ -52,7 +53,7 @@ private:
     std::chrono::steady_clock::time_point m_next_vsync{};
     bool m_vsync_initialized = false;
 
-    void* m_buffers[4] = {nullptr};
+    void* m_buffers[16] = {nullptr};
     int   m_buffer_count = 0;
 
     // Boutons pad (écrits par le thread UI, lus par le thread PS4)
