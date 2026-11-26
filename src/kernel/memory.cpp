@@ -192,11 +192,12 @@ void* VirtualMemoryManager::allocate_aligned(uintptr_t preferred_addr, size_t si
         return nullptr;
     }
 
-    if (!ptr && align > 65536u) {
+    if (!ptr && (align > 65536u || (is_direct && !fixed))) {
+        size_t probe_align = (align > 65536u) ? align : 65536u;
         for (int tries = 0; tries < 256 && !ptr; ++tries) {
-            uintptr_t candidate = align_up(m_next_aligned_probe, align);
-            if (candidate == 0) break;
-            m_next_aligned_probe = candidate + align_up(aligned_size, align);
+            uintptr_t candidate = align_up(m_next_aligned_probe, probe_align);
+            if (candidate == 0 || candidate >= 0xF000000000ULL) break;
+            m_next_aligned_probe = candidate + align_up(aligned_size, probe_align);
             ptr = VirtualAlloc(reinterpret_cast<LPVOID>(candidate), aligned_size, MEM_RESERVE | MEM_COMMIT, win_prot);
             if (ptr) alloc_base = reinterpret_cast<uintptr_t>(ptr);
         }

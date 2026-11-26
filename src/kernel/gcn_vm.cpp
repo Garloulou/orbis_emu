@@ -399,6 +399,32 @@ const uint32_t* GcnVm::get_decoded_texture(const uint32_t tsharp[8], uint32_t& o
                     }
                 }
             }
+        } else if (dfmt == 16) {
+            uint32_t sel[4] = {
+                tsharp[3] & 7U, (tsharp[3] >> 3) & 7U,
+                (tsharp[3] >> 6) & 7U, (tsharp[3] >> 9) & 7U
+            };
+            for (uint32_t ty = 0; ty < height; ++ty) {
+                for (uint32_t tx = 0; tx < width; ++tx) {
+                    uint64_t ptr = base_addr + ps4_tiled_byte_offset(tx, ty, pitch, height, 16U, tile_mode);
+                    if (!gcn_is_valid_ptr(ptr, 2)) continue;
+                    uint16_t v = *reinterpret_cast<const uint16_t*>(ptr);
+                    uint32_t c0 = ((v & 0x1FU) * 255U + 15U) / 31U;
+                    uint32_t c1 = (((v >> 5) & 0x3FU) * 255U + 31U) / 63U;
+                    uint32_t c2 = (((v >> 11) & 0x1FU) * 255U + 15U) / 31U;
+                    uint32_t ch[4] = {0U, 0U, 0U, 255U};
+                    for (int i = 0; i < 4; ++i) {
+                        uint32_t s = sel[i];
+                        if (s == 0) ch[i] = 0U;
+                        else if (s == 1) ch[i] = 255U;
+                        else if (s == 4) ch[i] = c0;
+                        else if (s == 5) ch[i] = c1;
+                        else if (s == 6) ch[i] = c2;
+                    }
+                    dt.pixels[static_cast<size_t>(ty) * width + tx] =
+                        ch[0] | (ch[1] << 8) | (ch[2] << 16) | (ch[3] << 24);
+                }
+            }
         } else if (dfmt == 9) {
             for (uint32_t ty = 0; ty < height; ++ty) {
                 for (uint32_t tx = 0; tx < width; ++tx) {
@@ -547,6 +573,32 @@ const uint32_t* GcnVm::get_decoded_texture(const uint32_t tsharp[8], uint32_t& o
                         dt.pixels[static_cast<size_t>(ty) * width + tx] =
                             0xFF000000U | (static_cast<uint32_t>(p[1]) << 8) | static_cast<uint32_t>(p[0]);
                     }
+                }
+            }
+        } else if (dfmt == 16) {
+            uint32_t sel[4] = {
+                tsharp[3] & 7U, (tsharp[3] >> 3) & 7U,
+                (tsharp[3] >> 6) & 7U, (tsharp[3] >> 9) & 7U
+            };
+            for (uint32_t ty = 0; ty < height; ++ty) {
+                for (uint32_t tx = 0; tx < width; ++tx) {
+                    uint64_t ptr = base_addr + ps4_tiled_byte_offset(tx, ty, pitch, height, 16U, tile_mode);
+                    if (!gcn_is_valid_ptr(ptr, 2)) continue;
+                    uint16_t v = *reinterpret_cast<const uint16_t*>(ptr);
+                    uint32_t c0 = ((v & 0x1FU) * 255U + 15U) / 31U;
+                    uint32_t c1 = (((v >> 5) & 0x3FU) * 255U + 31U) / 63U;
+                    uint32_t c2 = (((v >> 11) & 0x1FU) * 255U + 15U) / 31U;
+                    uint32_t ch[4] = {0U, 0U, 0U, 255U};
+                    for (int i = 0; i < 4; ++i) {
+                        uint32_t s = sel[i];
+                        if (s == 0) ch[i] = 0U;
+                        else if (s == 1) ch[i] = 255U;
+                        else if (s == 4) ch[i] = c0;
+                        else if (s == 5) ch[i] = c1;
+                        else if (s == 6) ch[i] = c2;
+                    }
+                    dt.pixels[static_cast<size_t>(ty) * width + tx] =
+                        ch[0] | (ch[1] << 8) | (ch[2] << 16) | (ch[3] << 24);
                 }
             }
         } else if (dfmt == 9) {

@@ -1022,12 +1022,24 @@ static int SYSV_ABI hle_sceKernelIsNeoMode() { return 0; }
 static int SYSV_ABI hle_sceKernelGetCpumode() { return 0; }
 static int SYSV_ABI hle_sceKernelIsAddressSanitizerEnabled() { return 0; }
 static int SYSV_ABI hle_sceLibcHeapGetTraceInfo(void* info) {
+    static uint64_t s_trace_slot0 = 0;
+    static uint64_t s_trace_slot1 = 0;
     if (info) {
         uint64_t sz = 0;
         std::memcpy(&sz, info, sizeof(sz));
-        // Le caller remplit info[0] = sizeof(struct) (ex: 32 octets = 0x20). Ne jamais deborder !
+        // Le caller remplit info[0] = sizeof(struct) (ex: 32 octets = 0x20).
+        // +0x10 et +0x18 sont des pointeurs écrits par libc.prx même quand le trace est désactivé.
         if (sz > 16 && sz <= 256) {
-            std::memset(static_cast<uint8_t*>(info) + 16, 0, static_cast<size_t>(sz - 16));
+            auto* p = static_cast<uint8_t*>(info);
+            std::memset(p + 16, 0, static_cast<size_t>(sz - 16));
+            if (sz >= 24) {
+                uint64_t ptr0 = reinterpret_cast<uint64_t>(&s_trace_slot0);
+                std::memcpy(p + 16, &ptr0, sizeof(ptr0));
+            }
+            if (sz >= 32) {
+                uint64_t ptr1 = reinterpret_cast<uint64_t>(&s_trace_slot1);
+                std::memcpy(p + 24, &ptr1, sizeof(ptr1));
+            }
         }
     }
     return 0;

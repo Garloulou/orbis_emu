@@ -81,7 +81,19 @@ Error: .seh_handlerdata used outside of .seh_proc block
   - **Vérification** : frame 1000 (`Main Menu`, **58 FPS**) et frame 1200 (`Story Mode popup`) rendues proprement sans wipe du RT.
 - **Test Sonic Mania (`CUSA07023`)** :
   - PKG extrait (194 Mo) via `PkgTool.exe`.
-  - `eboot.bin` charge 234 symboles (41 stubs) et 3 PRX, puis crashe à `libc.prx+0x64325` (`0xc0000005`, écriture à `0x0` sur `mov qword ptr [rsi], 0` avec `RSI=0`, juste après le formatage `"SceLibcHeap00000000102E5D08"`). Piste : initialisation `sceLibcParam` / `initialize_modules()`.
+  - ✅ **Corrigé & fonctionnel à 60 FPS** jusqu'à l'écran titre (`PRESS ANY BUTTON`) et transition menu (fixes : `sceLibcHeapGetTraceInfo`, DirectMemory `< 40 bits`, décodage `RGB565` `df=16` dynamique).
+- **Test Odin Sphere Leifthrasir (`CUSA05262` — Atlus/Vanillaware)** :
+  - ✅ Extraction `.pkg` et boot sans crash jusqu'à `Flip #60` (~19 FPS, barre de chargement affichée).
+- **Test 13 Sentinels: Aegis Rim (`CUSA19620` — Atlus/Vanillaware)** :
+  - ✅ Extraction `.pkg` (avec `--passcode 0000...`) et boot jusqu'à `Flip #1`, puis crash `eboot.bin+0x6c44a9` (`RAX = 0x0` lors de l'écriture PM4 `0xc0016900`). Stubs communs avec Odin Sphere : `8zLSfEfW5AU`, `j6RaAUlaLv0`.
+- **Test SEGA Genesis Classics (`CUSA10828` — Unity)** :
+  - ✅ Extraction `.pkg` (avec `--passcode 0000...`), chargement `PS4_Utilities.prx` & `GenesisEmuWrapper_ps4.prx`, puis crash `NetChat.prx+0x18a5` (`sceKernelDlsym` échoue sur `UnityPluginLoad`).
+- **Test Morbid: The Seven Acolytes (`CUSA20472`)** :
+  - ⚠️ `PkgTool.exe` échoue (`inode 0 is corrupt` — PKG retail chiffré ou corrompu).
+- **Test Catherine: Full Body (`CUSA15036` — Atlus)** :
+  - ✅ Extraction `.pkg` (13.12 Go, fallback `--passcode 0000...`), chargement `libSceFios2.prx` & `libc.prx`.
+  - ✅ Ajout des stubs HLE **`libSceFont`** (`src/kernel/syscalls_sce.cpp`) : `sceFontMemoryInit`, `sceFontCreateLibraryWithEdition`, `sceFontOpenFontMemory`, `sceFontCreateRendererWithEdition`, `sceFontOpenFontInstance`, `sceFontGetHorizontalLayout` (2 args), `sceFontRenderSurfaceInit`, `sceFontRenderCharGlyphImage` (5 args, `metrics` en `R8`), etc.
+  - ✅ **Résultat** : Catherine passe l'init `libSceFont`, lance `cvModelSetupThread`, `CriManaDecodeThread`, `CRI MPV Worker`, `Unlock Thread`, `FileSeqThread` et rend ses **10+ premières frames** (`Flip #1..#10`, `draws=18`, `frame_10.bmp` à 18 FPS), avant un `int 0x44` dans `libc.prx+0x21c44` (`SceLibc`).
 
 ---
 

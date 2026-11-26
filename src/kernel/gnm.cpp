@@ -811,7 +811,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
         uint32_t h  = ((ts[2] >> 14) & 0x3FFFU) + 1U;
         if (ta == 0 || w > 16384 || h > 16384) return false;
         if (!(df == 1 || df == 3 || df == 9 || df == 10 || df == 12 || df == 14 ||
-              df == 19 || df == 20 || df == 21 || df == 35 || df == 36 || df == 37 ||
+              df == 16 || df == 19 || df == 20 || df == 21 || df == 35 || df == 36 || df == 37 ||
               df == 38 || df == 39 || df == 41)) return false;
         return is_valid_gpu_ptr(ta, 4);
     };
@@ -868,17 +868,19 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
             }
         }
         if (!tsharp_ptr) {
-            uint32_t inline_ts[8];
-            for (int k = 0; k < 8; ++k) inline_ts[k] = m_state.sh_regs[SH_SPI_SHADER_USER_DATA_PS0 + k];
-            if (is_supported_tsharp(inline_ts)) {
-                std::memcpy(tsharp_local, inline_ts, 32);
-                tsharp_ptr = tsharp_local;
-                if (((inline_ts[1] >> 20) & 0x3FU) == 1) {
-                    uint32_t inline_uv[8];
-                    for (int k = 0; k < 8; ++k) inline_uv[k] = m_state.sh_regs[SH_SPI_SHADER_USER_DATA_PS0 + 8 + k];
-                    if (is_supported_tsharp(inline_uv) && ((inline_uv[1] >> 20) & 0x3FU) == 3) {
-                        std::memcpy(tsharp_uv_local, inline_uv, 32);
-                        tsharp_uv_ptr = tsharp_uv_local;
+            for (int off = 0; off <= 8 && !tsharp_ptr; ++off) {
+                uint32_t inline_ts[8];
+                for (int k = 0; k < 8; ++k) inline_ts[k] = m_state.sh_regs[SH_SPI_SHADER_USER_DATA_PS0 + off + k];
+                if (is_supported_tsharp(inline_ts)) {
+                    std::memcpy(tsharp_local, inline_ts, 32);
+                    tsharp_ptr = tsharp_local;
+                    if (((inline_ts[1] >> 20) & 0x3FU) == 1 && off == 0) {
+                        uint32_t inline_uv[8];
+                        for (int k = 0; k < 8; ++k) inline_uv[k] = m_state.sh_regs[SH_SPI_SHADER_USER_DATA_PS0 + 8 + k];
+                        if (is_supported_tsharp(inline_uv) && ((inline_uv[1] >> 20) & 0x3FU) == 3) {
+                            std::memcpy(tsharp_uv_local, inline_uv, 32);
+                            tsharp_uv_ptr = tsharp_uv_local;
+                        }
                     }
                 }
             }
