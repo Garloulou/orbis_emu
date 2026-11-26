@@ -78,6 +78,9 @@ public:
     int query_direct_memory(uint64_t offset, int flags, SceKernelDirectMemoryQueryInfo* out_info);
     size_t get_available_direct_memory(uint64_t search_start, uint64_t search_end, size_t alignment);
 
+    static constexpr bool is_power_of_two(uintptr_t value) {
+        return value != 0 && (value & (value - 1)) == 0;
+    }
     static uintptr_t align_up(uintptr_t value, uintptr_t alignment = PAGE_SIZE);
     static uintptr_t align_down(uintptr_t value, uintptr_t alignment = PAGE_SIZE);
     static int32_t to_ps4_prot(MemoryProtection prot);
