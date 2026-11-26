@@ -90,6 +90,9 @@ Error: .seh_handlerdata used outside of .seh_proc block
   - ✅ Extraction `.pkg` (avec `--passcode 0000...`), chargement `PS4_Utilities.prx` & `GenesisEmuWrapper_ps4.prx`, puis crash `NetChat.prx+0x18a5` (`sceKernelDlsym` échoue sur `UnityPluginLoad`).
 - **Test Morbid: The Seven Acolytes (`CUSA20472`)** :
   - ⚠️ `PkgTool.exe` échoue (`inode 0 is corrupt` — PKG retail chiffré ou corrompu).
+- **Test Catherine: Full Body (`CUSA15036` — Atlus)** :
+  - ✅ Extraction `.pkg` (13.12 Go, fallback `--passcode 0000...`), chargement `libSceFios2.prx` & `libc.prx`, passage de `sceSystemServiceHideSplashScreen`, `scePadInit`, `sceUserServiceGetInitialUser`, `sceSysmoduleLoadModule(0x98, 0x99)`.
+  - ❌ Crash ensuite à `eboot.bin+0x9ed63` (`0xc0000005` lecture `0x1127fe0053`) juste après une série de ~22 stubs non résolus `#M#N` (`whrS4oksXc4`, `n590hj5Oe-k`, `SsRbbCiWoGw`, `WaSFJoRWXaI`, `3G4zhgKuxE8`, etc.).
 
 ---
 
