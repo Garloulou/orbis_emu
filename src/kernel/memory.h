@@ -55,7 +55,7 @@ struct DirectMemoryBlock {
 class VirtualMemoryManager {
 public:
     static constexpr size_t PAGE_SIZE = 4096;
-    static constexpr uint64_t TOTAL_DIRECT_MEMORY   = 4ULL * 1024 * 1024 * 1024; // 4 Go PS4
+    static constexpr uint64_t TOTAL_DIRECT_MEMORY   = 6ULL * 1024 * 1024 * 1024; // 6 Go PS4
     static constexpr uint64_t TOTAL_FLEXIBLE_MEMORY = 512ULL * 1024 * 1024;      // 512 Mo
 
     VirtualMemoryManager();
