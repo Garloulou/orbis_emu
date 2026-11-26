@@ -13,7 +13,10 @@ static int SYSV_ABI hle_scePadInit() {
 static bool g_pad_opened = false;
 
 static int SYSV_ABI hle_scePadOpen(int32_t userId, int32_t type, int32_t index, const void* pParam) {
-    (void)userId; (void)type; (void)index; (void)pParam;
+    (void)userId; (void)type; (void)pParam;
+    if (index > 0) {
+        return static_cast<int>(0x80920007); // SCE_PAD_ERROR_DEVICE_NOT_CONNECTED
+    }
     // Beaucoup de jeux (Unity/Mono) ouvrent la manette plusieurs fois : on renvoie le meme
     // handle au lieu d'une erreur ALREADY_OPENED qui laissait le jeu sans controle.
     if (g_pad_opened) {
@@ -44,9 +47,10 @@ static void write_safe_ps4_pad_data(ScePadData* guest_pData, const ScePadData& h
     // Quaternion d'orientation identite (x,y,z,w) @0x0C : un quaternion nul casse les jeux a gyroscope
     const float qw = 1.0f;
     std::memcpy(dst + 0x18, &qw, sizeof(float));
-    // Acceleration (@0x28) : gravite sur Y pour un pad immobile
+    // Acceleration (x,y,z @0x1C) : gravite sur Y pour un pad immobile.
+    // (0x2C ecrivait dans angularVelocity.y : le pad semblait tourner en permanence)
     const float gy = 1.0f;
-    std::memcpy(dst + 0x2C, &gy, sizeof(float));
+    std::memcpy(dst + 0x20, &gy, sizeof(float));
 
     // Remplir touchData (0x34..0x4B) si TOUCH_PAD (0x00100000) est presse
     uint32_t btns = 0;
@@ -70,14 +74,9 @@ static void write_safe_ps4_pad_data(ScePadData* guest_pData, const ScePadData& h
     std::memcpy(dst + 0x50, &pad_timestamp, sizeof(uint64_t));
 }
 
-static int SYSV_ABI hle_scePadReadState(int32_t handle, ScePadData* pData) {
-    (void)handle;
-    static std::atomic<bool> s_logged{false};
-    if (!s_logged.exchange(true)) std::cout << "[HLE - scePadReadState] Premier appel (handle=0x" << std::hex << handle << std::dec << ")\n";
-    if (!pData) {
-        return static_cast<int>(0x80920001); // SCE_PAD_ERROR_INVALID_ARG
-    }
-    ScePadData host_pad{};
+// Etat courant de la manette hote (XInput / clavier) + injection ORBIS_AUTO_PAD.
+// Commun a scePadReadState et scePadRead (avant, scePadRead ignorait ORBIS_AUTO_PAD).
+static void read_host_pad(ScePadData& host_pad) {
     DisplayManager::instance().get_pad_data(&host_pad);
 
     // ORBIS_AUTO_PAD est parse UNE seule fois (getenv + parsing a chaque lecture de pad
@@ -121,7 +120,7 @@ static int SYSV_ABI hle_scePadReadState(int32_t handle, ScePadData* pData) {
         return v;
     }();
     if (!s_auto_pad.empty()) {
-        uint64_t call_idx = D3D11Backend::instance().frame_count();
+        uint64_t call_idx = active_render_backend().frame_count();
         uint32_t cur = 0;
         std::memcpy(&cur, &host_pad, sizeof(uint32_t));
         for (const auto& e : s_auto_pad) {
@@ -129,7 +128,17 @@ static int SYSV_ABI hle_scePadReadState(int32_t handle, ScePadData* pData) {
         }
         std::memcpy(&host_pad, &cur, sizeof(uint32_t));
     }
+}
 
+static int SYSV_ABI hle_scePadReadState(int32_t handle, ScePadData* pData) {
+    (void)handle;
+    static std::atomic<bool> s_logged{false};
+    if (!s_logged.exchange(true)) std::cout << "[HLE - scePadReadState] Premier appel (handle=0x" << std::hex << handle << std::dec << ")\n";
+    if (!pData) {
+        return static_cast<int>(0x80920001); // SCE_PAD_ERROR_INVALID_ARG
+    }
+    ScePadData host_pad{};
+    read_host_pad(host_pad);
     write_safe_ps4_pad_data(pData, host_pad);
     return 0;
 }
@@ -142,7 +151,7 @@ static int SYSV_ABI hle_scePadRead(int32_t handle, ScePadData* pData, int32_t nu
         return 0;
     }
     ScePadData host_pad{};
-    DisplayManager::instance().get_pad_data(&host_pad);
+    read_host_pad(host_pad);
     write_safe_ps4_pad_data(&pData[0], host_pad);
     return 1; // 1 echantillon lu
 }
@@ -168,10 +177,12 @@ static int SYSV_ABI hle_scePadGetControllerInformation(int32_t handle, void* inf
     bytes[0x08] = 13; // deadZoneLeft
     bytes[0x09] = 13; // deadZoneRight
 
-    // connectionType (0x0C) = 0 (LOCAL), connectedCount (0x0D) = 1, connected (0x0E) = 1
-    bytes[0x0C] = 0;
-    bytes[0x0D] = 1;
-    bytes[0x0E] = 1; // true -> debloque PS4_JoystickOpen()
+    // Layout SDK : touchPadInfo (8) | stickInfo (2) | connectionType @0x0A | connectedCount @0x0B |
+    // connected @0x0C | (pad) | deviceClass @0x10. Avant, ces champs etaient decales de 2 octets :
+    // "connected" lisait 0 -> les jeux (GameMaker / Undertale...) croyaient la manette debranchee.
+    bytes[0x0A] = 0; // connectionType = LOCAL
+    bytes[0x0B] = 1; // connectedCount
+    bytes[0x0C] = 1; // connected = true
     // deviceClass (0x10..0x13) = 0 (STANDARD, deja a 0 via memset)
 
     return 0;
@@ -185,9 +196,23 @@ static int SYSV_ABI hle_scePadGetHandle(int32_t userId, int32_t type, int32_t in
 }
 
 static int SYSV_ABI hle_scePadOpenExt(int32_t userId, int32_t type, int32_t index, const void* pParam) {
-    (void)userId; (void)type; (void)index; (void)pParam;
-    std::cout << "[HLE - scePadOpenExt] Manette etendue ouverte (handle=0x100).\n";
-    return 0x100;
+    return hle_scePadOpen(userId, type, index, pParam);
+}
+
+static int SYSV_ABI hle_scePadReadExt(int32_t handle, ScePadData* pData, int32_t num, void* pExt) {
+    (void)pExt;
+    return hle_scePadRead(handle, pData, num);
+}
+
+static int SYSV_ABI hle_scePadReadStateExt(int32_t handle, ScePadData* pData, void* pExt) {
+    (void)pExt;
+    return hle_scePadReadState(handle, pData);
+}
+
+static int SYSV_ABI hle_scePadGetUserId(int32_t handle, int32_t* pUserId) {
+    (void)handle;
+    if (pUserId) *pUserId = 0x10000001;
+    return 0;
 }
 
 static int SYSV_ABI hle_scePadGetExtControllerInformation(int32_t handle, void* info) {
@@ -197,8 +222,9 @@ static int SYSV_ABI hle_scePadGetExtControllerInformation(int32_t handle, void* 
         auto* bytes = reinterpret_cast<uint8_t*>(info);
         bytes[0x08] = 13;
         bytes[0x09] = 13;
-        bytes[0x0D] = 1; // connectedCount = 1
-        bytes[0x0E] = 1; // connected = true
+        bytes[0x0A] = 0; // connectionType = LOCAL
+        bytes[0x0B] = 1; // connectedCount = 1
+        bytes[0x0C] = 1; // connected = true (meme layout que ScePadControllerInformation)
     }
     return 0;
 }
@@ -212,7 +238,10 @@ void register_sce_pad(SyscallManager& mgr) {
     REG_HLE("scePadOpenExt", hle_scePadOpenExt);
     REG_HLE("scePadGetHandle", hle_scePadGetHandle);
     REG_HLE("scePadReadState", hle_scePadReadState);
+    REG_HLE("scePadReadStateExt", hle_scePadReadStateExt);
     REG_HLE("scePadRead", hle_scePadRead);
+    REG_HLE("scePadReadExt", hle_scePadReadExt);
+    REG_HLE("scePadGetUserId", hle_scePadGetUserId);
     REG_HLE("scePadClose", hle_scePadClose);
     REG_HLE("scePadGetControllerInformation", hle_scePadGetControllerInformation);
     REG_HLE("scePadGetExtControllerInformation", hle_scePadGetExtControllerInformation);

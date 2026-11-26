@@ -138,8 +138,23 @@ static void decode_bc3_block(const uint8_t* blk, int lx, int ly, float out_rgba[
 struct DecodedTex {
     uint32_t width = 0, height = 0;
     uint32_t dfmt = 0, tile = 0;
+    uint64_t content_hash = 0;
     std::vector<uint32_t> pixels; // RGBA8888 (R in low byte)
 };
+
+static uint64_t compute_fast_tex_hash(uint64_t addr, uint32_t approx_bytes) {
+    if (!addr || approx_bytes < 4 || !gcn_is_valid_ptr(addr, approx_bytes)) return 0ULL;
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(addr);
+    uint64_t h = 14695981039346656037ULL;
+    uint32_t step = std::max<uint32_t>(4U, approx_bytes / 32U);
+    for (uint32_t off = 0; off + 4 <= approx_bytes; off += step) {
+        uint32_t v = 0;
+        std::memcpy(&v, p + off, 4);
+        h ^= v;
+        h *= 1099511628211ULL;
+    }
+    return h ? h : 1ULL;
+}
 
 static std::mutex g_tex_cache_mutex;
 static std::unordered_map<uint64_t, DecodedTex> g_tex_cache;
@@ -471,12 +486,17 @@ const uint32_t* GcnVm::get_decoded_texture(const uint32_t tsharp[8], uint32_t& o
                        ^ (static_cast<uint64_t>(dst_sel) << 48)
                        ^ (static_cast<uint64_t>(tile_mode & 0x1F) << 60);
 
+    const bool check_hash = (dfmt == 1 || dfmt == 3 || dfmt == 10 || dfmt == 16);
+    const uint32_t bpp_est = (dfmt == 1) ? 1U : ((dfmt == 3 || dfmt == 16) ? 2U : 4U);
+    const uint64_t cur_hash = check_hash ? compute_fast_tex_hash(base_addr, pitch * height * bpp_est) : 0ULL;
+
     std::lock_guard<std::mutex> lock(g_tex_cache_mutex);
     auto it = g_tex_cache.find(key);
     if (it == g_tex_cache.end() || it->second.width != width ||
-        it->second.height != height || it->second.dfmt != dfmt) {
+        it->second.height != height || it->second.dfmt != dfmt ||
+        (check_hash && cur_hash != 0 && it->second.content_hash != cur_hash)) {
         DecodedTex dt;
-        dt.width = width; dt.height = height; dt.dfmt = dfmt; dt.tile = tile_mode;
+        dt.width = width; dt.height = height; dt.dfmt = dfmt; dt.tile = tile_mode; dt.content_hash = cur_hash;
         dt.pixels.resize(static_cast<size_t>(width) * height, 0xFFCCCCCCU);
 
         // FIX #2 : BC1/BC3 uniquement. BC2/BC5/BC7 -> untile_bc_texture (GPU).
@@ -1682,9 +1702,12 @@ struct GcnThread {
                 } else if (is_ps && ps_out) {
                     if (target == 0) { // MRT0
                         std::memcpy(ps_out->color, vals, 16);
+                        ps_out->exported = true;
                     }
                 }
-                if (done) break;
+                // "done" marque le dernier export de SON type : un VS exporte souvent la position
+                // (done) AVANT les parametres -> continuer jusqu'a S_ENDPGM pour les VS.
+                if (done && (is_ps || target >= 32)) break;
                 pc += 8;
                 continue;
             }

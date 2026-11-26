@@ -27,7 +27,28 @@ static int SYSV_ABI hle_sceNpTrophyGetTrophyUnlockState(int32_t context, int32_t
 // -------------------------------------------------------------------------
 // Enregistrement des symboles HLE de ce module
 // -------------------------------------------------------------------------
+// Hors ligne : le compte n'est pas connecte au PSN (le jeu passe en mode local)
+static int SYSV_ABI hle_sceNpGetNpId(int32_t userId, void* npId) {
+    (void)userId;
+    if (npId) std::memset(npId, 0, 36);
+    return static_cast<int>(0x80550006); // SCE_NP_ERROR_SIGNED_OUT
+}
+
+static int SYSV_ABI hle_sceNpGetState(int32_t userId, int32_t* state) {
+    (void)userId;
+    if (state) *state = 1; // SCE_NP_STATE_SIGNED_OUT
+    return 0;
+}
+
 void register_sce_np(SyscallManager& mgr) {
+    REG_HLE("sceNpGetNpId", hle_sceNpGetNpId);
+    REG_HLE("sceNpGetState", hle_sceNpGetState);
+    REG_HLE("sceNpSetNpTitleId", hle_sceCommonStubZero);
+    REG_HLE("sceNpSetContentRestriction", hle_sceCommonStubZero);
+    REG_HLE("sceNpRegisterStateCallbackA", hle_sceCommonStubZero);
+    REG_HLE("sceNpRegisterStateCallback", hle_sceCommonStubZero);
+    REG_HLE("sceNpGetOnlineId", hle_sceNpGetNpId);
+    REG_HLE("sceNpWebApiTerminate", hle_sceCommonStubZero);
     REG_HLE("sceNpTrophyCreateContext", hle_sceNpTrophyCreateContext);
     REG_HLE("sceNpTrophyDestroyContext", hle_sceCommonStubZero);
     REG_HLE("sceNpTrophyCreateHandle", hle_sceNpTrophyCreateHandle);

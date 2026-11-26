@@ -1,0 +1,91 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace Kernel {
+
+struct D3D11Vertex {
+    float x, y, z, w;
+    float u, v;
+    float r, g, b, a;
+    float nx = 0.0f, ny = 0.0f, nz = 0.0f;
+};
+
+using RenderVertex = D3D11Vertex;
+
+// Sommet du pipeline "GCN" : position clip + 8 attributs interpoles (sorties PARAM du VS)
+struct GcnVertex {
+    float pos[4];
+    float attr[8][4];
+};
+
+struct GcnPsProgram;
+
+// Parametres d'un draw execute avec le pixel shader GCN traduit en HLSL
+struct GcnDrawParams {
+    const GcnPsProgram* prog = nullptr;
+    const uint32_t*     slots = nullptr;      // valeurs scalaires evaluees (prog->num_slots)
+    uint32_t            num_slots = 0;
+    uint32_t            tsharp[8][8]{};       // T# de chaque texture
+    uint32_t            ssharp[8][4]{};       // S# de chaque texture (0 si absent)
+    uint32_t            num_tex = 0;
+    bool     blend_en = false;
+    bool     z_test_en = false;
+    bool     z_write_en = false;
+    uint32_t z_func = 7;
+    uint32_t color_write_mask = 0xF;
+    const int*   scissor_rect = nullptr;
+    uint32_t     blend0_reg = 0;
+    uint32_t     cull_mode = 0;
+    const float* viewport_rect = nullptr;
+};
+
+class IRenderBackend {
+public:
+    virtual ~IRenderBackend() = default;
+
+    virtual const char* name() const = 0;
+
+    virtual bool initialize(void* hwnd, int width, int height) = 0;
+    virtual void shutdown() = 0;
+
+    virtual bool is_initialized() const = 0;
+    virtual bool has_gpu_draws() const = 0;
+
+    virtual void set_render_target(uint64_t cb_base, uint32_t width, uint32_t height) = 0;
+    virtual void clear(float r, float g, float b, float a, float clear_z) = 0;
+    virtual void clear_depth(float clear_z) = 0;
+
+    virtual void draw_triangles(const D3D11Vertex* verts,
+                                uint32_t vert_count,
+                                const uint32_t* tsharp,
+                                bool blend_en,
+                                bool z_test_en,
+                                bool z_write_en,
+                                uint32_t z_func,
+                                const uint32_t* tsharp_uv = nullptr,
+                                uint32_t color_write_mask = 0xFU,
+                                const int* scissor_rect = nullptr,
+                                uint32_t blend0_reg = 0,
+                                uint32_t cull_mode = 0,
+                                const float* viewport_rect = nullptr) = 0;
+
+    // Draw avec le PS GCN traduit. false = non supporte par ce backend / echec (le
+    // code appelant retombe alors sur draw_triangles).
+    virtual bool draw_gcn(const GcnVertex* verts, uint32_t vert_count, const GcnDrawParams& p) {
+        (void)verts; (void)vert_count; (void)p;
+        return false;
+    }
+
+    virtual void present(uint32_t fps_x10) = 0;
+    virtual uint64_t frame_count() const = 0;
+
+    virtual void invalidate_texture_range(uint64_t addr, size_t size) = 0;
+};
+
+// Retourne le backend actif (D3D11 par défaut, ou OpenGL si ORBIS_RENDERER=opengl / ORBIS_OPENGL=1)
+IRenderBackend& active_render_backend();
+void set_prefer_opengl_backend(bool prefer_opengl);
+
+} // namespace Kernel

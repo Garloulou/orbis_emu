@@ -20,6 +20,7 @@ struct VsOutput {
 struct PsOutput {
     float color[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     bool  discarded = false;
+    bool  exported  = false; // true si le shader a reellement exporte MRT0
 };
 
 // Contexte d'exécution d'un shader AMD GCN (1 thread / invocation)

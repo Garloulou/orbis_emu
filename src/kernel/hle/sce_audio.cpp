@@ -226,17 +226,28 @@ static int SYSV_ABI hle_sceAudioOutGetLastOutputTime(int32_t handle, uint64_t* o
     return 0;
 }
 
+static int SYSV_ABI hle_sceAjmInstanceCreate(uint32_t ctx, uint32_t codec, uint64_t flags, uint32_t* pInst) {
+    (void)ctx; (void)codec; (void)flags;
+    static std::atomic<uint32_t> s_ajm_inst{1};
+    if (pInst) *pInst = s_ajm_inst.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+}
+
 // -------------------------------------------------------------------------
 // Enregistrement des symboles HLE de ce module
 // -------------------------------------------------------------------------
 void register_sce_audio(SyscallManager& mgr) {
     REG_HLE("sceAudioOutInit", hle_sceAudioOutInit);
     REG_HLE("sceAudioOutOpen", hle_sceAudioOutOpen);
+    REG_HLE("sceAudioOutOpenEx", hle_sceAudioOutOpen);
     REG_HLE("sceAudioOutOutput", hle_sceAudioOutOutput);
     REG_HLE("sceAudioOutOutputs", hle_sceAudioOutOutputs);
     REG_HLE("sceAudioOutClose", hle_sceAudioOutClose);
     REG_HLE("sceAudioOutGetPortState", hle_sceAudioOutGetPortState);
     REG_HLE("sceAudioOutSetVolume", hle_sceAudioOutSetVolume);
+    REG_HLE("sceAudioOutSetMixLevel", hle_sceCommonStubZero);
+    REG_HLE("sceAudioOutSetMasterVolume", hle_sceCommonStubZero);
+    REG_HLE("sceAudioOutChangeAppModuleState", hle_sceCommonStubZero);
     REG_HLE("sceAudioOutGetSystemState", hle_sceAudioOutGetSystemState);
     REG_HLE("sceAudioOutGetLastOutputTime", hle_sceAudioOutGetLastOutputTime);
     REG_HLE("sceAudio3dInitialize", hle_sceCommonStubZero);
@@ -252,7 +263,7 @@ void register_sce_audio(SyscallManager& mgr) {
     REG_HLE("sceAjmFinalize", hle_sceCommonStubZero);
     REG_HLE("sceAjmModuleRegister", hle_sceCommonStubZero);
     REG_HLE("sceAjmModuleUnregister", hle_sceCommonStubZero);
-    REG_HLE("sceAjmInstanceCreate", hle_sceCommonStubZero);
+    REG_HLE("sceAjmInstanceCreate", hle_sceAjmInstanceCreate);
     REG_HLE("sceAjmInstanceDestroy", hle_sceCommonStubZero);
     REG_HLE("sceAjmBatchStartBuffer", hle_sceCommonStubZero);
     REG_HLE("sceAjmBatchJobRunBufferRa", hle_sceCommonStubZero);

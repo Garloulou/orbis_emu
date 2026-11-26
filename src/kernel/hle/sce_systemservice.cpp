@@ -43,7 +43,17 @@ static int SYSV_ABI hle_sceSystemServiceGetRenderingMode() {
 // -------------------------------------------------------------------------
 // Enregistrement des symboles HLE de ce module
 // -------------------------------------------------------------------------
+// sceSystemServiceParamGetString(paramId, buf, bufSize) : 1 = SYSTEM_NAME
+static int SYSV_ABI hle_sceSystemServiceParamGetString(int paramId, char* buf, size_t size) {
+    if (!buf || size == 0) return -0x7F5EFFFE;
+    const char* v = (paramId == 1) ? "PS4" : "";
+    std::strncpy(buf, v, size - 1);
+    buf[size - 1] = '\0';
+    return 0;
+}
+
 void register_sce_systemservice(SyscallManager& mgr) {
+    REG_HLE("sceSystemServiceParamGetString", hle_sceSystemServiceParamGetString);
     REG_HLE("sceSystemServiceHideSplashScreen", hle_sceSystemServiceHideSplashScreen);
     REG_HLE("sceSystemServiceGetStatus", hle_sceSystemServiceGetStatus);
     REG_HLE("sceSystemServiceReceiveEvent", hle_sceSystemServiceReceiveEvent);

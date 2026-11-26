@@ -66,7 +66,28 @@ static int SYSV_ABI hle_sceFontRenderCharGlyphImage(void* font, uint32_t code, v
 // -------------------------------------------------------------------------
 // Enregistrement des symboles HLE de ce module
 // -------------------------------------------------------------------------
+// Selections de backend FreeType : le jeu ne fait que passer ces pointeurs a CreateLibrary/Renderer
+static const void* SYSV_ABI hle_sceFontSelectLibraryFt(int value) {
+    (void)value;
+    alignas(16) static uint8_t s_lib_sel[64] = {};
+    return s_lib_sel;
+}
+static const void* SYSV_ABI hle_sceFontSelectRendererFt(int value) {
+    (void)value;
+    alignas(16) static uint8_t s_rend_sel[64] = {};
+    return s_rend_sel;
+}
+static int SYSV_ABI hle_sceFontGetScalePixel(void* font, float* w, float* h) {
+    (void)font;
+    if (w) *w = 16.0f;
+    if (h) *h = 16.0f;
+    return 0;
+}
+
 void register_sce_font(SyscallManager& mgr) {
+    REG_HLE("sceFontSelectLibraryFt", hle_sceFontSelectLibraryFt);
+    REG_HLE("sceFontSelectRendererFt", hle_sceFontSelectRendererFt);
+    REG_HLE("sceFontGetScalePixel", hle_sceFontGetScalePixel);
     REG_HLE("sceFontMemoryInit", hle_sceFontMemoryInit);
     REG_HLE("sceFontMemoryTerm", hle_sceCommonStubZero);
     REG_HLE("sceFontCreateLibraryWithEdition", hle_sceFontCreateLibraryWithEdition);

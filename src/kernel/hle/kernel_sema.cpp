@@ -70,6 +70,14 @@ static int SYSV_ABI hle_sem_wait(void* sem) {
     }
 }
 
+static int SYSV_ABI hle_sem_getvalue(void* sem, int* value) {
+    if (!sem || !value) return -1;
+    auto s = get_posix_sema(sem);
+    std::lock_guard<std::mutex> lk(s->mtx);
+    *value = s->count;
+    return 0;
+}
+
 static int SYSV_ABI hle_sem_trywait(void* sem) {
     if (!sem) return -1;
     auto s = get_posix_sema(sem);
@@ -210,6 +218,7 @@ void register_kernel_sema(SyscallManager& mgr) {
     REG_HLE("sem_wait", hle_sem_wait);
     REG_HLE("sem_trywait", hle_sem_trywait);
     REG_HLE("sem_post", hle_sem_post);
+    REG_HLE("sem_getvalue", hle_sem_getvalue);
     REG_HLE("sceKernelCreateSema", hle_sceKernelCreateSema);
     REG_HLE("sceKernelWaitSema", hle_sceKernelWaitSema);
     REG_HLE("sceKernelPollSema", hle_sceKernelPollSema);

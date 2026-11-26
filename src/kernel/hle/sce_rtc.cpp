@@ -54,7 +54,24 @@ static int SYSV_ABI hle_sceRtcGetCurrentClockLocalTime(SceRtcDateTime* dt) {
 // -------------------------------------------------------------------------
 // Enregistrement des symboles HLE de ce module
 // -------------------------------------------------------------------------
+// 0 = dimanche (algorithme de Sakamoto)
+static int SYSV_ABI hle_sceRtcGetDayOfWeek(int year, int month, int day) {
+    static const int t[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
+    if (month < 1 || month > 12) return static_cast<int>(0x80B50008);
+    if (month < 3) year -= 1;
+    return (year + year / 4 - year / 100 + year / 400 + t[month - 1] + day) % 7;
+}
+// FILETIME Win32 = 100 ns depuis 1601 ; SceRtcTick = microsecondes depuis 0001-01-01
+static int SYSV_ABI hle_sceRtcGetWin32FileTime(const uint64_t* tick, uint64_t* fileTime) {
+    if (!tick || !fileTime) return static_cast<int>(0x80B50002);
+    constexpr uint64_t kTicks1601 = 50491123200000000ULL;
+    *fileTime = (*tick >= kTicks1601) ? (*tick - kTicks1601) * 10ULL : 0ULL;
+    return 0;
+}
+
 void register_sce_rtc(SyscallManager& mgr) {
+    REG_HLE("sceRtcGetDayOfWeek", hle_sceRtcGetDayOfWeek);
+    REG_HLE("sceRtcGetWin32FileTime", hle_sceRtcGetWin32FileTime);
     REG_HLE("sceRtcGetCurrentTick", hle_sceRtcGetCurrentTick);
     REG_HLE("sceRtcGetCurrentClock", hle_sceRtcGetCurrentClock);
     REG_HLE("sceRtcGetCurrentClockLocalTime", hle_sceRtcGetCurrentClockLocalTime);

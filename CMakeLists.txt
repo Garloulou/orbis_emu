@@ -29,8 +29,11 @@ add_executable(orbis_emu
     src/kernel/memory.cpp
     src/kernel/display.cpp
     src/kernel/d3d11_backend.cpp
+    src/kernel/opengl_backend.cpp
     src/kernel/gnm.cpp
     src/kernel/gcn_vm.cpp
+    src/kernel/gcn_shader_compiler.cpp
+    src/kernel/gcn_ps_translator.cpp
     src/kernel/videodec.cpp
     src/kernel/syscalls.cpp
     src/kernel/profiler.cpp
@@ -41,7 +44,7 @@ add_executable(orbis_emu
 target_include_directories(orbis_emu PRIVATE src)
 
 if(WIN32)
-    target_link_libraries(orbis_emu PRIVATE user32 gdi32 winmm d3d11 dxgi d3dcompiler mfplat mfuuid ole32)
+    target_link_libraries(orbis_emu PRIVATE user32 gdi32 winmm d3d11 dxgi d3dcompiler opengl32 mfplat mfuuid ole32)
 elseif(UNIX)
     target_link_libraries(orbis_emu PRIVATE pthread dl)
 endif()

@@ -71,6 +71,7 @@ static int SYSV_ABI hle_sceSaveDataInitialize3(const void* initParam) {
 // Enregistrement des symboles HLE de ce module
 // -------------------------------------------------------------------------
 void register_sce_savedata(SyscallManager& mgr) {
+    REG_HLE("sceSaveDataSaveIcon", hle_sceCommonStubZero);
     REG_HLE("sceSaveDataInitialize3", hle_sceCommonStubZero);
     REG_HLE("sceSaveDataTerminate", hle_sceCommonStubZero);
     REG_HLE("sceSaveDataSetupSaveDataMemory2", hle_sceSaveDataSetupSaveDataMemory2);

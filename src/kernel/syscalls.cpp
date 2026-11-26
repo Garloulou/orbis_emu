@@ -209,6 +209,7 @@ void SyscallManager::register_prx_symbol(const std::string& name, uint64_t nid, 
 // Ordre d'enregistrement : pour un meme nom, le dernier enregistre gagne.
 void SyscallManager::register_default_hle() {
     register_kernel_process(*this);
+    register_kernel_libc(*this);
     register_kernel_tls(*this);
     register_kernel_vfs(*this);
     register_kernel_memory(*this);

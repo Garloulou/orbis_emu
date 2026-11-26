@@ -1,6 +1,6 @@
 #include "kernel/videodec.h"
 #include "kernel/gcn_vm.h"
-#include "kernel/d3d11_backend.h"
+#include "kernel/render_backend.h"
 #include <cstring>
 #include <algorithm>
 #include <atomic>
@@ -356,7 +356,7 @@ int32_t VideodecInstance::decode(const SceVideodecInputData* input,
                             std::memcpy(frame_buf->frameBuffer, src, written);
                             uint64_t fb_addr = reinterpret_cast<uint64_t>(frame_buf->frameBuffer);
                             GcnVm::invalidate_texture_range(fb_addr, written);
-                            D3D11Backend::instance().invalidate_texture_range(fb_addr, written);
+                            active_render_backend().invalidate_texture_range(fb_addr, written);
                         }
 
                         const uint32_t vis_w = (m_impl->width > m_impl->crop_left + m_impl->crop_right)
