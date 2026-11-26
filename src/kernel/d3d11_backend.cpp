@@ -23,6 +23,7 @@ namespace {
 constexpr uint32_t CB_FLAG_ALPHA_DISCARD = 1u << 0;
 constexpr uint32_t CB_FLAG_FORCE_WHITE   = 1u << 1;
 constexpr uint32_t CB_FLAG_FORCE_OPAQUE  = 1u << 2;
+constexpr uint32_t CB_FLAG_HLE_LIGHTING  = 1u << 31; // FIX lighting : opt-in
 constexpr uint32_t MAX_D3D11_TEX_DIM     = 16384u;
 constexpr size_t   MAX_FRAME_TEMP_SRVS   = 64;
 } // namespace
@@ -111,20 +112,24 @@ float4 PSMain(PSIn input) : SV_TARGET {
         }
         float4 col = ((flags & 2u) != 0u) ? float4(1.0, 1.0, 1.0, 1.0) : input.col;
         c = t * col;
-        if (((flags & 1u) != 0u) && c.a < 0.01) discard;
+        // FIX #2 : seuil alpha discard remonte a 0.1 (0.01 laissait passer les bords)
+        if (((flags & 1u) != 0u) && c.a < 0.1) discard;
         if ((flags & 4u) != 0u) c.a = 1.0;
     }
-    float nlen = dot(input.norm, input.norm);
-    if (nlen > 0.01) {
-        float3 N = input.norm * rsqrt(nlen);
-        float3 L = normalize(float3(0.35, 0.85, -0.40));
-        float3 V = normalize(float3(0.0, 0.45, -0.90));
-        float3 H = normalize(L + V);
-        float ndotl = saturate(dot(N, L));
-        float hemi = 0.5 + 0.5 * N.y;
-        float spec = pow(saturate(dot(N, H)), 28.0) * 0.22;
-        float3 lit = lerp(float3(0.32, 0.34, 0.40), float3(0.60, 0.60, 0.63), hemi) + ndotl * float3(0.62, 0.60, 0.55);
-        c.rgb = c.rgb * lit + spec;
+    // FIX #1 : HLE lighting opt-in uniquement (flag 0x80000000 via ORBIS_HLE_LIGHTING=1)
+    if ((flags & 0x80000000u) != 0u) {
+        float nlen = dot(input.norm, input.norm);
+        if (nlen > 0.01) {
+            float3 N = input.norm * rsqrt(nlen);
+            float3 L = normalize(float3(0.35, 0.85, -0.40));
+            float3 V = normalize(float3(0.0, 0.45, -0.90));
+            float3 H = normalize(L + V);
+            float ndotl = saturate(dot(N, L));
+            float hemi = 0.5 + 0.5 * N.y;
+            float spec = pow(saturate(dot(N, H)), 28.0) * 0.22;
+            float3 lit = lerp(float3(0.32, 0.34, 0.40), float3(0.60, 0.60, 0.63), hemi) + ndotl * float3(0.62, 0.60, 0.55);
+            c.rgb = c.rgb * lit + spec;
+        }
     }
     return c;
 }
@@ -186,7 +191,6 @@ struct D3D11Backend::Impl {
     uint32_t                  last_fps_x10 = 0xFFFFFFFFU;
     std::vector<uint32_t>     fps_buf;
 
-    // FIX #1 : limite la taille de frame_temp_srvs et libere les plus anciens
     void push_frame_temp_srv(ID3D11ShaderResourceView* srv) {
         if (!srv) return;
         if (frame_temp_srvs.size() >= MAX_FRAME_TEMP_SRVS) {
@@ -197,7 +201,6 @@ struct D3D11Backend::Impl {
         frame_temp_srvs.push_back(srv);
     }
 
-    // FIX #3 : eviter l'overflow 32 bits de ByteWidth
     bool ensure_vb(uint32_t needed_verts) {
         if (vb && needed_verts <= vb_cap) return true;
         constexpr uint64_t max_bytes = static_cast<uint64_t>(std::numeric_limits<UINT>::max());
@@ -245,7 +248,6 @@ bool D3D11Backend::initialize(void* hwnd, int width, int height) {
 
     m_width = width;
     m_height = height;
-    // FIX #19 : new sans exception
     m_impl = new (std::nothrow) Impl();
     if (!m_impl) return false;
     m_impl->active_rt_w = static_cast<uint32_t>(width);
@@ -750,7 +752,6 @@ void D3D11Backend::draw_triangles(const D3D11Vertex* verts,
                 m_impl->device->CreateShaderResourceView(tex, nullptr, &out_srv);
                 tex->Release();
                 if (out_srv) {
-                    // FIX #2 : passe par push_frame_temp_srv (limite + liberation)
                     m_impl->push_frame_temp_srv(out_srv);
                     return out_srv;
                 }
@@ -824,7 +825,6 @@ void D3D11Backend::draw_triangles(const D3D11Vertex* verts,
                     m_impl->device->CreateShaderResourceView(tex, nullptr, &out_srv);
                     tex->Release();
                     if (out_srv) {
-                        // FIX #2 : idem
                         m_impl->push_frame_temp_srv(out_srv);
                     }
                 }
@@ -844,7 +844,6 @@ void D3D11Backend::draw_triangles(const D3D11Vertex* verts,
     ID3D11ShaderResourceView* srv  = resolve_srv(tsharp, &srv_is_rt, &srv_is_bc4);
     ID3D11ShaderResourceView* srv2 = resolve_srv(tsharp_uv);
 
-    // FIX #6 : srv == srv2 => mode 1 (evite double bind + shader qui sample la meme texture)
     uint32_t has_tex_mode = 0;
     if (srv && srv2 && srv != srv2) has_tex_mode = 2U;
     else if (srv) has_tex_mode = srv_is_bc4 ? 3U : 1U;
@@ -861,7 +860,6 @@ void D3D11Backend::draw_triangles(const D3D11Vertex* verts,
         yuv_matrix = (y_rows >= 720U) ? 1U : 0U;
     }
 
-    // FIX #4 : hack RT zero-color desactive par defaut, activable via ORBIS_RT_ZERO_COL_FIX=1
     bool rt_zero_col = false;
     if (srv_is_rt && vert_count > 0) {
         static const bool s_enable = []() {
@@ -886,10 +884,21 @@ void D3D11Backend::draw_triangles(const D3D11Vertex* verts,
     if (rt_zero_col) {
         cb_flags |= CB_FLAG_FORCE_WHITE | CB_FLAG_FORCE_OPAQUE;
     } else if (effective_blend) {
-        if (!is_pure_add) cb_flags |= CB_FLAG_ALPHA_DISCARD;
+        // FIX #3 : alpha blend standard (SRC_ALPHA / INV_SRC_ALPHA, ADD) => pas de discard
+        const bool is_std_alpha = (c_src == 4 && c_dst == 5 && c_op == 0);
+        if (!is_pure_add && !is_std_alpha) {
+            cb_flags |= CB_FLAG_ALPHA_DISCARD;
+        }
     } else {
         cb_flags |= CB_FLAG_FORCE_OPAQUE;
     }
+
+    // FIX #1 : flag HLE lighting opt-in via ORBIS_HLE_LIGHTING=1
+    static const bool s_hle_lighting = []() {
+        const char* e = std::getenv("ORBIS_HLE_LIGHTING");
+        return e && *e == '1';
+    }();
+    if (s_hle_lighting) cb_flags |= CB_FLAG_HLE_LIGHTING;
 
     if (FAILED(ctx->Map(m_impl->cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) return;
     const uint32_t cb_data[4] = { has_tex_mode, cb_flags, dst_sel, yuv_matrix };
@@ -1193,7 +1202,6 @@ void D3D11Backend::present(uint32_t fps_x10) {
                         std::vector<uint8_t> row(row_stride, 0);
                         for (int y = static_cast<int>(h) - 1; y >= 0; --y) {
                             const uint8_t* src = static_cast<const uint8_t*>(mapped.pData) + y * mapped.RowPitch;
-                            // FIX #5 : formats non supportes => magenta pour diagnostic
                             if (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
                                 for (uint32_t x = 0; x < w; ++x) {
                                     row[x * 3 + 0] = src[x * 4 + 0];
@@ -1226,7 +1234,6 @@ void D3D11Backend::present(uint32_t fps_x10) {
         }
     }
 
-    // FIX #7 : gestion device removed/reset
     HRESULT hrp = m_impl->swap_chain->Present(1, 0);
     if (hrp == DXGI_ERROR_DEVICE_REMOVED || hrp == DXGI_ERROR_DEVICE_RESET) {
         std::cerr << "[D3D11] Device removed/reset (hr=0x" << std::hex << hrp << std::dec << ") => shutdown\n";
