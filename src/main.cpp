@@ -57,9 +57,10 @@ private:
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <mmsystem.h>
 #include <atomic>
 
-static std::atomic<uint64_t> g_veh_fs_restore_count{0};
+std::atomic<uint64_t> g_veh_fs_restore_count{0};
 
 static LONG WINAPI crash_handler(EXCEPTION_POINTERS* ep) {
     DWORD code = ep->ExceptionRecord->ExceptionCode;
@@ -326,7 +327,8 @@ int main(int argc, char** argv) {
     }
 
 #ifdef _WIN32
-    LOG_INFO("Platform", "Systeme hote detecte : Windows (_WIN32)");
+    timeBeginPeriod(1);
+    LOG_INFO("Platform", "Systeme hote detecte : Windows (_WIN32, Timer 1ms actif)");
     AddVectoredExceptionHandler(1, crash_handler);
     SetUnhandledExceptionFilter(crash_handler);
     LOG_INFO("VEH", "Vectored Exception Handler (crash + auto-fix FS_BASE silencieux) enregistre.");
@@ -483,6 +485,7 @@ int main(int argc, char** argv) {
     int exit_code = run_ps4_binary(vm, loader.get_entry_point(), ps4_sp - 32, args_ptr);
 
 #ifdef _WIN32
+    timeEndPeriod(1);
     if (tcb_addr) {
         LOG_HEX("TLS", "Restauration du FS_BASE Windows d'origine", old_fs);
         Kernel::set_current_fs_base(old_fs);

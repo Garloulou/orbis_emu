@@ -1,0 +1,17 @@
+build/
+*.exe
+*.obj
+*.o
+*.a
+*.dll
+*.pdb
+*.ilk
+*.bmp
+*.png
+*.log
+*.pkg
+*.bin
+ROMS*/
+Extracted/
+.DS_Store
+Thumbs.db

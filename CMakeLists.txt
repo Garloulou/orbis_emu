@@ -9,6 +9,10 @@ if(MSVC)
     add_compile_options(/W4 /permissive-)
 else()
     add_compile_options(-Wall -Wextra -pedantic)
+    if(MINGW)
+        # GCC 16 + MinGW SEH regression: sysv_abi functions omit .seh_proc but still emit .seh_handlerdata
+        add_compile_options(-fno-exceptions)
+    endif()
 endif()
 
 add_executable(orbis_emu

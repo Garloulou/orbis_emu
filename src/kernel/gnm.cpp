@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <unordered_set>
 #include <cstring>
 #include <iostream>
 #include <unordered_map>
@@ -620,6 +621,13 @@ void GnmProcessor::handle_type3(uint8_t opcode, uint32_t header, const uint32_t*
 
         case IT_DISPATCH_DIRECT: {
             ++m_state.total_dispatches;
+            if (count >= 3) {
+                uint64_t cs_pc = (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_HI_CS] & 0xFFU) << 40) |
+                                 (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_LO_CS]) << 8);
+                if (cs_pc != 0) {
+                    GcnVm::run_compute_shader(m_state, cs_pc, payload[0], payload[1], payload[2]);
+                }
+            }
             break;
         }
 
@@ -730,6 +738,21 @@ static bool eval_z_test(uint32_t z_func, float z, float zbuf_val) {
 void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bool auto_index) {
     ++m_state.total_draws;
     uint64_t cb0_base = static_cast<uint64_t>(m_state.context_regs[CTX_CB_COLOR0_BASE]) << 8;
+    bool log_this_frame = false;
+    if (const char* lf = std::getenv("ORBIS_LOG_FRAME")) {
+        uint64_t target = std::strtoull(lf, nullptr, 10);
+        if (target > 0 && D3D11Backend::instance().frame_count() + 1 == target) {
+            log_this_frame = true;
+        }
+    }
+    static std::atomic<uint64_t> s_log_3d_frame{0};
+    if (!log_this_frame && index_count >= 100 && std::getenv("ORBIS_LOG_3D")) {
+        uint64_t cur_f = D3D11Backend::instance().frame_count() + 1;
+        uint64_t expected = 0;
+        if (s_log_3d_frame.compare_exchange_strong(expected, cur_f) || expected == cur_f) {
+            log_this_frame = true;
+        }
+    }
 
     // Vérifier si le Render Target actif est l'un des Display Buffers enregistrés
     bool is_disp = false;
@@ -935,6 +958,12 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
 
     // Clear initial uniquement par Render Target (les RECTLIST suivants avec texture sont des quads post-process/vidéo)
     if (m_state.primitive_type == 17 && index_count == 3) {
+        uint32_t cb_mode = (m_state.context_regs[CTX_CB_COLOR_CONTROL] >> 4) & 0x7U;
+        if (!tsharp_ptr && cb_mode >= 2) {
+            // CB_ELIMINATE_FAST_CLEAR / CB_RESOLVE / CB_DECOMPRESS / CB_FMASK_DECOMPRESS :
+            // passe de résolution matérielle en fin de RT, ne jamais effacer le contenu rendu !
+            return;
+        }
         bool already_cleared = (std::find(m_cleared_rts_this_submit.begin(),
                                           m_cleared_rts_this_submit.end(),
                                           cb0_base) != m_cleared_rts_this_submit.end());
@@ -956,6 +985,17 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
             return;
         }
         if (!tsharp_ptr) return;
+    }
+    if (m_state.primitive_type == 6 && index_count == 3 && !tsharp_ptr) {
+        if (std::find(m_zbuf_needs_init_rts.begin(), m_zbuf_needs_init_rts.end(), cb0_base) == m_zbuf_needs_init_rts.end()) {
+            m_zbuf_needs_init_rts.push_back(cb0_base);
+        }
+        if (use_d3d) {
+            uint32_t dctl = m_state.context_regs[CTX_DB_DEPTH_CONTROL];
+            uint32_t zf = (dctl >> 4) & 0x7U;
+            float cz = (zf == 6 || zf == 4) ? 0.0f : 1.0f;
+            D3D11Backend::instance().clear_depth(cz);
+        }
     }
 
     // Géométrie Triangle List (4), Triangle Fan (5), Triangle Strip (6), ou Rect List (17) texturé
@@ -1270,7 +1310,8 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
         }
     };
 
-    const bool color_write_en = (m_state.context_regs[CTX_CB_TARGET_MASK] & 0xFU) != 0;
+    const uint32_t color_write_mask = m_state.context_regs[CTX_CB_TARGET_MASK] & 0xFU;
+    const bool color_write_en = (color_write_mask != 0);
 
     // Fast-path GPU matériel Direct3D 11
     if (use_d3d) {
@@ -1288,6 +1329,17 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 if (i0 >= vb_num_records || i1 >= vb_num_records || i2 >= vb_num_records) continue;
                 SimpleVert a{}, b{}, c{}, v3{};
                 build_rect_quad(transform_vert(i0), transform_vert(i1), transform_vert(i2), a, b, c, v3);
+                if (tsharp_ptr &&
+                    std::fabs(b.u - a.u) < 0.1f && std::fabs(c.u - a.u) < 0.1f &&
+                    std::fabs(b.v - a.v) < 0.1f && std::fabs(c.v - a.v) < 0.1f) {
+                    auto synth_uv = [](SimpleVert& sv) {
+                        if (std::fabs(sv.w) > 1e-6f) {
+                            sv.u = (sv.x / sv.w) * 0.5f + 0.5f;
+                            sv.v = 0.5f - (sv.y / sv.w) * 0.5f;
+                        }
+                    };
+                    synth_uv(a); synth_uv(b); synth_uv(c); synth_uv(v3);
+                }
                 if (gl_clip_z) {
                     a.z = (a.z + a.w) * 0.5f; b.z = (b.z + b.w) * 0.5f;
                     c.z = (c.z + c.w) * 0.5f; v3.z = (v3.z + v3.w) * 0.5f;
@@ -1323,6 +1375,29 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 s_d3d_verts.push_back({v2.x, v2.y, v2.z, v2.w, v2.u, v2.v, v2.r, v2.g, v2.b, v2.a, v2.nx, v2.ny, v2.nz});
             }
         }
+        if (log_this_frame) {
+            float v0x = s_d3d_verts.empty() ? 0.0f : s_d3d_verts[0].x;
+            float v0y = s_d3d_verts.empty() ? 0.0f : s_d3d_verts[0].y;
+            float v0z = s_d3d_verts.empty() ? 0.0f : s_d3d_verts[0].z;
+            float v0w = s_d3d_verts.empty() ? 0.0f : s_d3d_verts[0].w;
+            uint64_t ta = 0;
+            uint32_t df = 0, tw = 0, th = 0;
+            if (tsharp_ptr) {
+                ta = (static_cast<uint64_t>(tsharp_ptr[0]) << 8) | (static_cast<uint64_t>(tsharp_ptr[1] & 0x3FU) << 40);
+                df = (tsharp_ptr[1] >> 20) & 0x3FU;
+                tw = (tsharp_ptr[2] & 0x3FFFU) + 1U;
+                th = ((tsharp_ptr[2] >> 14) & 0x3FFFU) + 1U;
+            }
+            std::cout << "[DRAW_LOG] idx=" << index_count << " prim=" << prim
+                      << " cb0=0x" << std::hex << cb0_base << (is_disp ? "(DISP)" : "(RT)")
+                      << " vs=0x" << vs_pc << " useVM=" << use_vs_vm
+                      << " hasVB=" << has_vb << " hasMVP=" << has_mvp
+                      << " verts=" << std::dec << s_d3d_verts.size()
+                      << " v0=(" << v0x << "," << v0y << "," << v0z << "," << v0w << ")"
+                      << " tex=0x" << std::hex << ta << "(df=" << std::dec << df << " " << tw << "x" << th << ")"
+                      << " zTest=" << z_test_en << " zWrite=" << z_write_en << " zFunc=" << z_func
+                      << " blend=" << blend_en << " cw=" << color_write_en << "\n";
+        }
         if (!s_d3d_verts.empty()) {
             int sc_rect[4]{};
             const int* sc_ptr = nullptr;
@@ -1353,7 +1428,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 z_write_en,
                 z_func,
                 tsharp_uv_ptr,
-                color_write_en,
+                color_write_mask,
                 sc_ptr,
                 blend0,
                 m_state.context_regs[CTX_PA_SU_SC_MODE_CNTL] & 0x7U

@@ -649,7 +649,7 @@ void D3D11Backend::draw_triangles(const D3D11Vertex* verts,
                                   bool z_write_en,
                                   uint32_t z_func,
                                   const uint32_t* tsharp_uv,
-                                  bool color_write_en,
+                                  uint32_t color_write_mask,
                                   const int* scissor_rect,
                                   uint32_t blend0_reg,
                                   uint32_t cull_mode) {
@@ -920,45 +920,49 @@ void D3D11Backend::draw_triangles(const D3D11Vertex* verts,
 
     ID3D11BlendState* bs = m_impl->bs_opaque;
     float blend_factor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-    if (!color_write_en) {
+    const uint32_t cw_mask = color_write_mask & 0xFU;
+    if (cw_mask == 0) {
         bs = m_impl->bs_nowrite;
-    } else if (effective_blend) {
-        if (blend0_reg == 0) {
+    } else if (effective_blend || cw_mask != 0xFU) {
+        if (effective_blend && blend0_reg == 0 && cw_mask == 0xFU) {
             bs = m_impl->bs_alpha;
         } else {
             if (is_pure_add) {
                 // Workaround d'atténuation HDR sur RT UNORM8
                 blend_factor[0] = blend_factor[1] = blend_factor[2] = blend_factor[3] = 0.15f;
             }
-            // Bits utiles : COLOR (0..12) + ALPHA_SRC/COMB/DST (16..28) + SEPARATE_ALPHA (29).
-            // L'ancien masque 0x2FFF1FFF perdait le bit 28 (bit 4 de ALPHA_DESTBLEND), donc deux
-            // etats de blend differents (facteurs alpha >= 16) partageaient la meme entree de cache.
-            const uint32_t norm_reg = blend0_reg & 0x3FFF1FFFU;
-            const uint32_t cache_key = is_pure_add ? (norm_reg | 0x80000000U) : norm_reg;
+            const uint32_t norm_reg = effective_blend ? ((blend0_reg == 0) ? 0x00010504U : (blend0_reg & 0x3FFF1FFFU)) : 0U;
+            const uint32_t cache_key = norm_reg | (cw_mask << 13) | (effective_blend ? 0x40000000U : 0U) | (is_pure_add ? 0x80000000U : 0U);
             auto bit = m_impl->blend_cache.find(cache_key);
             if (bit != m_impl->blend_cache.end()) {
                 bs = bit->second;
             } else {
                 D3D11_BLEND_DESC bd{};
                 auto& rt = bd.RenderTarget[0];
-                rt.BlendEnable = TRUE;
-                rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-                const bool sep_alpha = (blend0_reg & (1U << 29)) != 0;
-                const uint32_t a_src = sep_alpha ? ((blend0_reg >> 16) & 0x1FU) : c_src;
-                const uint32_t a_op  = sep_alpha ? ((blend0_reg >> 21) & 0x7U)  : c_op;
-                const uint32_t a_dst = sep_alpha ? ((blend0_reg >> 24) & 0x1FU) : c_dst;
-                rt.SrcBlend       = is_pure_add ? D3D11_BLEND_BLEND_FACTOR : map_si_blend(c_src, false);
-                rt.DestBlend      = map_si_blend(c_dst, false);
-                rt.BlendOp        = map_si_blend_op(c_op);
-                rt.SrcBlendAlpha  = map_si_blend(a_src, true);
-                rt.DestBlendAlpha = map_si_blend(a_dst, true);
-                rt.BlendOpAlpha   = map_si_blend_op(a_op);
+                rt.BlendEnable = effective_blend ? TRUE : FALSE;
+                rt.RenderTargetWriteMask = static_cast<UINT8>(cw_mask);
+                if (effective_blend) {
+                    const uint32_t eff_reg = (blend0_reg == 0) ? 0x00010504U : blend0_reg;
+                    const bool sep_alpha = (eff_reg & (1U << 29)) != 0;
+                    const uint32_t ec_src = eff_reg & 0x1FU;
+                    const uint32_t ec_op  = (eff_reg >> 5) & 0x7U;
+                    const uint32_t ec_dst = (eff_reg >> 8) & 0x1FU;
+                    const uint32_t a_src = sep_alpha ? ((eff_reg >> 16) & 0x1FU) : ec_src;
+                    const uint32_t a_op  = sep_alpha ? ((eff_reg >> 21) & 0x7U)  : ec_op;
+                    const uint32_t a_dst = sep_alpha ? ((eff_reg >> 24) & 0x1FU) : ec_dst;
+                    rt.SrcBlend       = is_pure_add ? D3D11_BLEND_BLEND_FACTOR : map_si_blend(ec_src, false);
+                    rt.DestBlend      = map_si_blend(ec_dst, false);
+                    rt.BlendOp        = map_si_blend_op(ec_op);
+                    rt.SrcBlendAlpha  = map_si_blend(a_src, true);
+                    rt.DestBlendAlpha = map_si_blend(a_dst, true);
+                    rt.BlendOpAlpha   = map_si_blend_op(a_op);
+                }
                 ID3D11BlendState* created = nullptr;
                 if (SUCCEEDED(m_impl->device->CreateBlendState(&bd, &created)) && created) {
                     m_impl->blend_cache[cache_key] = created;
                     bs = created;
                 } else {
-                    bs = m_impl->bs_alpha;
+                    bs = effective_blend ? m_impl->bs_alpha : m_impl->bs_opaque;
                 }
             }
         }
@@ -978,6 +982,33 @@ void D3D11Backend::draw_triangles(const D3D11Vertex* verts,
     ID3D11ShaderResourceView* srvs[2] = { srv, srv2 };
     ctx->PSSetShaderResources(0, 2, srvs);
 
+    static uint64_t s_log_frame_d3d = []() -> uint64_t {
+        const char* lf = std::getenv("ORBIS_LOG_FRAME");
+        return lf ? std::strtoull(lf, nullptr, 10) : 0ULL;
+    }();
+    bool log_d3d = (s_log_frame_d3d > 0 && m_frame_count.load(std::memory_order_relaxed) + 1 == s_log_frame_d3d && vert_count >= 3);
+    if (log_d3d) {
+        float minx = 1e9f, maxx = -1e9f, miny = 1e9f, maxy = -1e9f, minz = 1e9f, maxz = -1e9f;
+        uint32_t valid_w = 0;
+        for (uint32_t vi = 0; vi < vert_count; ++vi) {
+            float w = verts[vi].w;
+            if (w > 1e-5f || w < -1e-5f) {
+                ++valid_w;
+                float nx = verts[vi].x / w, ny = verts[vi].y / w, nz = verts[vi].z / w;
+                minx = std::min(minx, nx); maxx = std::max(maxx, nx);
+                miny = std::min(miny, ny); maxy = std::max(maxy, ny);
+                minz = std::min(minz, nz); maxz = std::max(maxz, nz);
+            }
+        }
+        std::cout << "[D3D_DRAW] verts=" << vert_count << " rt=0x" << std::hex << m_impl->active_rt_base << std::dec
+                  << " (" << vp_w << "x" << vp_h << ") cull=" << cull_mode << " texMode=" << has_tex_mode << " srv=" << (srv ? 1 : 0)
+                  << " ndcX=[" << minx << "," << maxx << "] ndcY=[" << miny << "," << maxy << "] ndcZ=[" << minz << "," << maxz << "] validW=" << valid_w
+                  << " uv0=(" << verts[0].u << "," << verts[0].v << ") uv1=(" << verts[1].u << "," << verts[1].v << ") uv2=(" << verts[2].u << "," << verts[2].v << ")"
+                  << " c0=(" << verts[0].r << "," << verts[0].g << "," << verts[0].b << "," << verts[0].a << ")"
+                  << " b0=0x" << std::hex << blend0_reg << std::dec << " effB=" << effective_blend
+                  << " sc=(" << sc.left << "," << sc.top << "," << sc.right << "," << sc.bottom << ")"
+                  << " z=" << z_test_en << "/" << z_write_en << "/" << z_func << " cw=0x" << std::hex << cw_mask << std::dec << "\n";
+    }
     ctx->Draw(vert_count, 0);
 }
 
@@ -1103,6 +1134,93 @@ void D3D11Backend::present(uint32_t fps_x10) {
         }
     }
 
+    // Optionnel : dump d'une ou plusieurs frames en BMP si ORBIS_DUMP_FRAME=<num> ou ORBIS_DUMP_FRAMES=<n1,n2,...>
+    uint64_t s_present_idx = m_frame_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    bool should_dump = false;
+    std::string dump_file_path;
+    if (const char* dump_env = std::getenv("ORBIS_DUMP_FRAME")) {
+        uint64_t target_frame = std::strtoull(dump_env, nullptr, 10);
+        if (target_frame > 0 && s_present_idx == target_frame) {
+            should_dump = true;
+            const char* out_path = std::getenv("ORBIS_DUMP_PATH");
+            dump_file_path = (out_path && *out_path) ? out_path : "frame_dump.bmp";
+        }
+    }
+    if (!should_dump) {
+        if (const char* list_env = std::getenv("ORBIS_DUMP_FRAMES")) {
+            const char* p = list_env;
+            while (*p) {
+                char* endp = nullptr;
+                uint64_t val = std::strtoull(p, &endp, 10);
+                if (val == s_present_idx) {
+                    should_dump = true;
+                    const char* dir_env = std::getenv("ORBIS_DUMP_DIR");
+                    std::string dir = (dir_env && *dir_env) ? dir_env : ".";
+                    dump_file_path = dir + "/frame_" + std::to_string(s_present_idx) + ".bmp";
+                    break;
+                }
+                if (endp == p) break;
+                p = (*endp == ',') ? (endp + 1) : endp;
+            }
+        }
+    }
+    if (should_dump && m_impl->swap_chain) {
+        ID3D11Texture2D* backbuf = nullptr;
+        if (SUCCEEDED(m_impl->swap_chain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&backbuf))) && backbuf) {
+            D3D11_TEXTURE2D_DESC desc{};
+            backbuf->GetDesc(&desc);
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.BindFlags = 0;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            desc.MiscFlags = 0;
+            ID3D11Texture2D* staging = nullptr;
+            if (SUCCEEDED(m_impl->device->CreateTexture2D(&desc, nullptr, &staging)) && staging) {
+                ctx->CopyResource(staging, backbuf);
+                D3D11_MAPPED_SUBRESOURCE mapped{};
+                if (SUCCEEDED(ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mapped))) {
+                    if (FILE* fp = std::fopen(dump_file_path.c_str(), "wb")) {
+                        const uint32_t w = desc.Width, h = desc.Height;
+                        const uint32_t row_stride = (w * 3 + 3) & ~3u;
+                        const uint32_t img_size = row_stride * h;
+                        uint8_t hdr[54]{};
+                        hdr[0] = 'B'; hdr[1] = 'M';
+                        uint32_t fsize = 54 + img_size;
+                        std::memcpy(hdr + 2, &fsize, 4);
+                        uint32_t off = 54; std::memcpy(hdr + 10, &off, 4);
+                        uint32_t ihdr = 40; std::memcpy(hdr + 14, &ihdr, 4);
+                        std::memcpy(hdr + 18, &w, 4);
+                        std::memcpy(hdr + 22, &h, 4);
+                        uint16_t planes = 1, bpp = 24;
+                        std::memcpy(hdr + 26, &planes, 2);
+                        std::memcpy(hdr + 28, &bpp, 2);
+                        std::memcpy(hdr + 34, &img_size, 4);
+                        std::fwrite(hdr, 1, 54, fp);
+                        std::vector<uint8_t> row(row_stride, 0);
+                        for (int y = static_cast<int>(h) - 1; y >= 0; --y) {
+                            const uint8_t* src = static_cast<const uint8_t*>(mapped.pData) + y * mapped.RowPitch;
+                            for (uint32_t x = 0; x < w; ++x) {
+                                if (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
+                                    row[x * 3 + 0] = src[x * 4 + 0];
+                                    row[x * 3 + 1] = src[x * 4 + 1];
+                                    row[x * 3 + 2] = src[x * 4 + 2];
+                                } else {
+                                    row[x * 3 + 0] = src[x * 4 + 2];
+                                    row[x * 3 + 1] = src[x * 4 + 1];
+                                    row[x * 3 + 2] = src[x * 4 + 0];
+                                }
+                            }
+                            std::fwrite(row.data(), 1, row_stride, fp);
+                        }
+                        std::fclose(fp);
+                        std::cout << "[D3D11] Frame #" << s_present_idx << " sauvegardee dans " << dump_file_path << "\n";
+                    }
+                    ctx->Unmap(staging, 0);
+                }
+                staging->Release();
+            }
+            backbuf->Release();
+        }
+    }
     m_impl->swap_chain->Present(1, 0); // VSync 60 FPS matériel
 
     ID3D11ShaderResourceView* null_srvs[2] = { nullptr, nullptr };

@@ -6,6 +6,7 @@
 #include <unordered_map>
 #include <mutex>
 #include <vector>
+#include <iostream>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -737,32 +738,54 @@ struct GcnThread {
     }
 
     void exec_tbuffer_load(uint64_t base, uint32_t stride, uint32_t num_rec,
-                           uint32_t dfmt, uint32_t vindex, uint32_t voffset,
+                           uint32_t dfmt, uint32_t nfmt, uint32_t vindex, uint32_t voffset,
                            uint32_t soffset, uint32_t vdata, uint32_t count) {
         uint64_t addr = base + static_cast<uint64_t>(vindex) * stride + voffset + soffset;
+        if (trace_en) {
+            std::cout << "[GCN_TBUF] base=0x" << std::hex << base << std::dec
+                      << " stride=" << stride << " nrec=" << num_rec
+                      << " dfmt=" << dfmt << " nfmt=" << nfmt
+                      << " vidx=" << vindex << " voff=" << voffset << " soff=" << soffset
+                      << " cnt=" << count << " addr=0x" << std::hex << addr << std::dec << "\n";
+        }
         if (num_rec > 0 && vindex >= num_rec) {
             for (uint32_t c = 0; c < count; ++c) vgpr[(vdata + c) & 0xFF] = 0;
             return;
         }
         // Formats V# courants:
         // dfmt 14 = 32_32_32_32, 13 = 32_32_32, 11 = 32_32, 4 = 32, 10 = 8_8_8_8, 12 = 16_16_16_16
-        if (dfmt == 10 /* 8_8_8_8 UNORM */) {
+        if (dfmt == 10 /* 8_8_8_8 */) {
             if (gcn_is_valid_ptr(addr, 4)) {
                 const uint8_t* p = reinterpret_cast<const uint8_t*>(addr);
                 for (uint32_t c = 0; c < count && c < 4; ++c) {
-                    vgpr[(vdata + c) & 0xFF] = f32_to_u32(p[c] / 255.0f);
+                    uint32_t out_v = 0;
+                    if (nfmt == 4)      out_v = p[c];
+                    else if (nfmt == 5) out_v = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(p[c])));
+                    else if (nfmt == 2) out_v = f32_to_u32(static_cast<float>(p[c]));
+                    else if (nfmt == 3) out_v = f32_to_u32(static_cast<float>(static_cast<int8_t>(p[c])));
+                    else if (nfmt == 1) out_v = f32_to_u32(std::max(-1.0f, static_cast<int8_t>(p[c]) / 127.0f));
+                    else                out_v = f32_to_u32(p[c] / 255.0f);
+                    vgpr[(vdata + c) & 0xFF] = out_v;
                 }
             }
             return;
         }
-        if (dfmt == 12 /* 16_16_16_16 */ || dfmt == 5 /* 16_16 */) {
-            uint32_t ncomp = (dfmt == 12) ? 4 : 2;
+        if (dfmt == 12 /* 16_16_16_16 */ || dfmt == 5 /* 16_16 */ || dfmt == 2 /* 16 */) {
+            uint32_t ncomp = (dfmt == 12) ? 4 : ((dfmt == 5) ? 2 : 1);
             if (gcn_is_valid_ptr(addr, ncomp * 2)) {
                 const uint16_t* p = reinterpret_cast<const uint16_t*>(addr);
                 for (uint32_t c = 0; c < count && c < ncomp; ++c) {
-                    vgpr[(vdata + c) & 0xFF] = f32_to_u32(f16_to_f32(p[c]));
+                    uint32_t out_v = 0;
+                    if (nfmt == 4)      out_v = p[c];
+                    else if (nfmt == 5) out_v = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(p[c])));
+                    else if (nfmt == 0) out_v = f32_to_u32(p[c] / 65535.0f);
+                    else if (nfmt == 1) out_v = f32_to_u32(std::max(-1.0f, static_cast<int16_t>(p[c]) / 32767.0f));
+                    else if (nfmt == 2) out_v = f32_to_u32(static_cast<float>(p[c]));
+                    else if (nfmt == 3) out_v = f32_to_u32(static_cast<float>(static_cast<int16_t>(p[c])));
+                    else                out_v = f32_to_u32(f16_to_f32(p[c]));
+                    vgpr[(vdata + c) & 0xFF] = out_v;
                 }
-                if (count > ncomp && ncomp < 4) vgpr[(vdata + 3) & 0xFF] = f32_to_u32(1.0f);
+                if (count > ncomp && ncomp < 4 && nfmt != 4 && nfmt != 5) vgpr[(vdata + 3) & 0xFF] = f32_to_u32(1.0f);
             }
             return;
         }
@@ -775,6 +798,7 @@ struct GcnThread {
         }
     }
 
+    bool trace_en = false;
     void run(uint32_t max_steps = 16384) {
         const uint64_t code_lo = pc & ~0xFFFULL;
         const uint64_t code_hi = code_lo + 0x10000ULL;
@@ -785,6 +809,20 @@ struct GcnThread {
             }
             uint32_t inst = *reinterpret_cast<const uint32_t*>(pc);
             uint32_t lit  = *reinterpret_cast<const uint32_t*>(pc + 4);
+            if (trace_en && step < 120) {
+                std::cout << "[GCN_TRC] step=" << step << " pc=0x" << std::hex << pc
+                          << " inst=0x" << inst << " inst1=0x" << lit
+                          << " v0=0x" << vgpr[0] << " v1=0x" << vgpr[1]
+                          << " v2=0x" << vgpr[2] << " v3=0x" << vgpr[3]
+                          << " scc=" << scc << " vcc=" << vcc << std::dec << "\n";
+                if (step == 19) {
+                    std::cout << "[GCN_TRC_V] v4..19:";
+                    for (int k = 4; k < 20; ++k) std::cout << " v" << k << "=0x" << std::hex << vgpr[k];
+                    std::cout << "\n[GCN_TRC_S] s16..31:";
+                    for (int k = 16; k < 32; ++k) std::cout << " s" << k << "=0x" << sgpr[k];
+                    std::cout << std::dec << "\n";
+                }
+            }
 
             // --- VOP2 (bit 31 == 0, hors VOP1/VOPC) ---
             if ((inst & 0x80000000U) == 0) {
@@ -802,7 +840,7 @@ struct GcnThread {
                         case 1: res = u0; break; // V_MOV_B32
                         case 5: res = f32_to_u32(static_cast<float>(static_cast<int32_t>(u0))); break; // V_CVT_F32_I32
                         case 6: res = f32_to_u32(static_cast<float>(u0)); break; // V_CVT_F32_U32
-                        case 7: res = static_cast<uint32_t>(static_cast<int32_t>(u0)); break; // V_CVT_U32_F32
+                        case 7: res = (f0 > 0.0f) ? static_cast<uint32_t>(f0) : 0U; break; // V_CVT_U32_F32
                         case 8: res = static_cast<uint32_t>(static_cast<int32_t>(f0)); break; // V_CVT_I32_F32
                         case 11: res = f32_to_u32(f16_to_f32(static_cast<uint16_t>(u0 & 0xFFFFU))); break; // V_CVT_F32_F16
                         case 32: res = f32_to_u32(f0 - std::floor(f0)); break; // V_FRACT_F32
@@ -1176,8 +1214,15 @@ struct GcnThread {
                     else if (v2 == 8) res = f32_to_u32(f0 * f1);
                     else if (v2 == 13) res = f32_to_u32(std::min(f0, f1));
                     else if (v2 == 14) res = f32_to_u32(std::max(f0, f1));
+                    else if (v2 == 15) res = static_cast<uint32_t>(std::min(static_cast<int32_t>(u0), static_cast<int32_t>(u1)));
+                    else if (v2 == 16) res = static_cast<uint32_t>(std::max(static_cast<int32_t>(u0), static_cast<int32_t>(u1)));
+                    else if (v2 == 17) res = std::min(u0, u1);
+                    else if (v2 == 18) res = std::max(u0, u1);
+                    else if (v2 == 21) res = u0 >> (u1 & 31U);
                     else if (v2 == 22) res = u1 >> (u0 & 31U);
+                    else if (v2 == 23) res = static_cast<uint32_t>(static_cast<int32_t>(u0) >> (u1 & 31U));
                     else if (v2 == 24) res = static_cast<uint32_t>(static_cast<int32_t>(u1) >> (u0 & 31U));
+                    else if (v2 == 25) res = u0 << (u1 & 31U);
                     else if (v2 == 26) res = u1 << (u0 & 31U);
                     else if (v2 == 27) res = u0 & u1;
                     else if (v2 == 28) res = u0 | u1;
@@ -1209,6 +1254,26 @@ struct GcnThread {
                         uint32_t b = read_src(s1, 0) & 0xFFFFFFU;
                         uint32_t c = read_src(s2, 0);
                         ures = a * b + c;
+                        is_f = false;
+                    } else if (op == 328) { // V_BFE_U32
+                        uint32_t val = read_src(s0, 0);
+                        uint32_t off = read_src(s1, 0) & 31U;
+                        uint32_t wid = read_src(s2, 0) & 31U;
+                        ures = (wid == 0) ? 0U : ((wid >= 32) ? (val >> off) : ((val >> off) & ((1U << wid) - 1U)));
+                        is_f = false;
+                    } else if (op == 329) { // V_BFE_I32
+                        int32_t val = static_cast<int32_t>(read_src(s0, 0));
+                        uint32_t off = read_src(s1, 0) & 31U;
+                        uint32_t wid = read_src(s2, 0) & 31U;
+                        if (wid == 0) ures = 0;
+                        else {
+                            uint32_t sh = 32U - wid;
+                            ures = static_cast<uint32_t>((val << (sh - off)) >> sh);
+                        }
+                        is_f = false;
+                    } else if (op == 330) { // V_BFI_B32
+                        uint32_t m = read_src(s0, 0), a = read_src(s1, 0), b = read_src(s2, 0);
+                        ures = (m & a) | (~m & b);
                         is_f = false;
                     }
                     else if (op == 333) fres = std::min({f0, f1, f2}); // V_MIN3_F32
@@ -1269,14 +1334,22 @@ struct GcnThread {
 
                 uint32_t op = (enc6 == 0x3AU) ? ((inst >> 16) & 0x7U) : ((inst >> 18) & 0x7FU);
                 uint32_t dfmt = (enc6 == 0x3AU) ? ((inst >> 19) & 0xFU) : ((sgpr[srsrc + 3] >> 15) & 0xFU);
+                uint32_t nfmt = (enc6 == 0x3AU) ? ((inst >> 23) & 0x7U) : ((sgpr[srsrc + 3] >> 12) & 0x7U);
+                bool is_store = false;
                 uint32_t count = 4;
                 if (enc6 == 0x3AU) {
                     count = (op <= 3) ? (op + 1) : 4;
                 } else {
                     if (op <= 3) count = op + 1;                  // BUFFER_LOAD_FORMAT_X..XYZW
-                    else if (op >= 12 && op <= 15) {
+                    else if (op >= 4 && op <= 7) {
+                        count = op - 3;
+                        is_store = true;                          // BUFFER_STORE_FORMAT_X..XYZW
+                    } else if (op >= 12 && op <= 15) {
                         count = op - 11;                          // BUFFER_LOAD_DWORD..DWORDX4
                         dfmt = 14;                                // Lecture brute 32-bit x count
+                    } else if (op >= 28 && op <= 31) {
+                        count = op - 27;                          // BUFFER_STORE_DWORD..DWORDX4
+                        is_store = true;
                     }
                 }
 
@@ -1288,7 +1361,21 @@ struct GcnThread {
                 uint32_t vindex = idxen ? vgpr[vaddr] : 0;
                 uint32_t voff   = offen ? vgpr[(vaddr + (idxen ? 1 : 0)) & 0xFF] : 0;
                 uint32_t s_off  = read_src(soff, 0);
-                exec_tbuffer_load(base, stride, nrec, dfmt, vindex, offset + voff, s_off, vdata, count);
+                if (is_store) {
+                    if (base != 0 && !(stride > 0 && nrec > 0 && vindex >= nrec)) {
+                        uint64_t addr = base + static_cast<uint64_t>(vindex) * stride +
+                                        static_cast<uint64_t>(offset) + static_cast<uint64_t>(voff) +
+                                        static_cast<uint64_t>(s_off);
+                        if (addr >= 0x100000000ULL && addr < 0x2000000000ULL) {
+                            auto* dst = reinterpret_cast<uint32_t*>(addr);
+                            for (uint32_t i = 0; i < count; ++i) {
+                                dst[i] = vgpr[(vdata + i) & 0xFFU];
+                            }
+                        }
+                    }
+                } else {
+                    exec_tbuffer_load(base, stride, nrec, dfmt, nfmt, vindex, offset + voff, s_off, vdata, count);
+                }
                 pc += 8;
                 continue;
             }
@@ -1356,10 +1443,87 @@ struct GcnThread {
             }
 
             // Instruction non reconnue -> avancer de 4 octets
+            {
+                static std::mutex s_unk_mtx;
+                static std::unordered_map<uint32_t, uint32_t> s_unk_seen;
+                if (s_unk_seen.size() < 64) {
+                    std::lock_guard<std::mutex> lk(s_unk_mtx);
+                    if (s_unk_seen.size() < 64 && s_unk_seen.emplace(inst, 1).second) {
+                        std::cout << "[GCN_VM] Unknown " << (is_ps ? "PS" : "VS")
+                                  << " instr @ 0x" << std::hex << pc
+                                  << " : inst=0x" << inst << std::dec << "\n";
+                    }
+                }
+            }
             pc += 4;
         }
     }
 };
+
+void GcnVm::trace_compute_shader(const GpuState& state, uint64_t cs_pc) {
+    if (!get_or_compile_shader(cs_pc)) return;
+    GcnThread th;
+    th.pc = cs_pc;
+    th.is_ps = false;
+    th.trace_en = true;
+    for (int i = 0; i < 16; ++i) th.sgpr[i] = state.sh_regs[SH_SPI_SHADER_USER_DATA_CS0 + i];
+    th.run(80);
+}
+
+void GcnVm::run_compute_shader(const GpuState& state,
+                               uint64_t cs_pc,
+                               uint32_t tg_x,
+                               uint32_t tg_y,
+                               uint32_t tg_z) {
+    if (cs_pc == 0 || tg_x == 0 || tg_y == 0 || tg_z == 0) return;
+    if (!get_or_compile_shader(cs_pc)) return;
+
+    uint32_t ntx = state.sh_regs[0x207] & 0xFFFFU;
+    uint32_t nty = state.sh_regs[0x208] & 0xFFFFU;
+    uint32_t ntz = state.sh_regs[0x209] & 0xFFFFU;
+    if (ntx == 0 || ntx > 1024) ntx = 64;
+    if (nty == 0 || nty > 1024) nty = 1;
+    if (ntz == 0 || ntz > 1024) ntz = 1;
+
+    uint32_t rsrc2 = state.sh_regs[0x213];
+    uint32_t user_sgpr = (rsrc2 >> 1) & 0x1FU;
+    if (user_sgpr == 0 || user_sgpr > 15) user_sgpr = 14;
+
+    uint32_t total_threads = tg_x * tg_y * tg_z * ntx * nty * ntz;
+    if (total_threads > 262144U) return; // Garde-fou anti-boucle infinie
+
+    static thread_local GcnThread th;
+    for (uint32_t gz = 0; gz < tg_z; ++gz) {
+        for (uint32_t gy = 0; gy < tg_y; ++gy) {
+            for (uint32_t gx = 0; gx < tg_x; ++gx) {
+                for (uint32_t lz = 0; lz < ntz; ++lz) {
+                    for (uint32_t ly = 0; ly < nty; ++ly) {
+                        for (uint32_t lx = 0; lx < ntx; ++lx) {
+                            th.pc = cs_pc;
+                            th.is_ps = false;
+                            th.vs_out = nullptr;
+                            th.ps_out = nullptr;
+                            th.scc = 0;
+                            th.vcc = 0;
+                            th.exec = 1;
+                            th.trace_en = false;
+                            for (int i = 0; i < 16; ++i) {
+                                th.sgpr[i] = state.sh_regs[SH_SPI_SHADER_USER_DATA_CS0 + i];
+                            }
+                            th.sgpr[user_sgpr] = gx;
+                            if (user_sgpr + 1 < 104) th.sgpr[user_sgpr + 1] = gy;
+                            if (user_sgpr + 2 < 104) th.sgpr[user_sgpr + 2] = gz;
+                            th.vgpr[0] = lx;
+                            th.vgpr[1] = ly;
+                            th.vgpr[2] = lz;
+                            th.run(4096);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 VsOutput GcnVm::run_vertex_shader(const GpuState& state,
                                   uint64_t vs_pc,
@@ -1389,7 +1553,9 @@ VsOutput GcnVm::run_vertex_shader(const GpuState& state,
     th.vgpr[1] = instance_id;
     th.vgpr[2] = instance_id;
 
+    th.trace_en = false;
     th.run(8192);
+    th.trace_en = false;
     return out;
 }
 
