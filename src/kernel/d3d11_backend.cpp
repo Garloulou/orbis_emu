@@ -6,6 +6,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <new>
 #include <unordered_map>
 #include <vector>
 
@@ -19,10 +20,11 @@
 namespace Kernel {
 
 namespace {
-constexpr uint32_t CB_FLAG_ALPHA_DISCARD = 1u << 0; // discard si c.a < 0.01
-constexpr uint32_t CB_FLAG_FORCE_WHITE   = 1u << 1; // ignore vertex color (col = 1)
-constexpr uint32_t CB_FLAG_FORCE_OPAQUE  = 1u << 2; // force c.a = 1.0
+constexpr uint32_t CB_FLAG_ALPHA_DISCARD = 1u << 0;
+constexpr uint32_t CB_FLAG_FORCE_WHITE   = 1u << 1;
+constexpr uint32_t CB_FLAG_FORCE_OPAQUE  = 1u << 2;
 constexpr uint32_t MAX_D3D11_TEX_DIM     = 16384u;
+constexpr size_t   MAX_FRAME_TEMP_SRVS   = 64;
 } // namespace
 
 static const char* g_hlsl_source = R"(
@@ -30,7 +32,7 @@ cbuffer DrawCB : register(b0) {
     uint hasTex;
     uint flags;
     uint dstSel;
-    uint yuvMatrix; // 0 = BT.601, 1 = BT.709 (uniquement pour hasTex == 2)
+    uint yuvMatrix;
 };
 
 struct VSIn {
@@ -74,18 +76,16 @@ float4 PSMain(PSIn input) : SV_TARGET {
     if (hasTex == 2u) {
         float y = g_tex.Sample(g_samp, input.uv).r;
         float2 uv = g_tex2.Sample(g_samp, input.uv).rg;
-        // H.264 est en "limited range" : Y 16..235, Cb/Cr 16..240 (le noir vaut Y=16, pas 0).
-        // Sans cette remise a l'echelle le noir est grisatre et les couleurs sont ternes.
         y  = (y - 16.0 / 255.0) * (255.0 / 219.0);
         uv = (uv - 128.0 / 255.0) * (255.0 / 224.0);
         float3 rgb;
-        if (yuvMatrix == 1u) { // BT.709 (HD)
+        if (yuvMatrix == 1u) {
             rgb = float3(
                 y + 1.5748 * uv.y,
                 y - 0.187324 * uv.x - 0.468124 * uv.y,
                 y + 1.8556 * uv.x
             );
-        } else {               // BT.601 (SD)
+        } else {
             rgb = float3(
                 y + 1.402 * uv.y,
                 y - 0.344136 * uv.x - 0.714136 * uv.y,
@@ -153,7 +153,7 @@ struct D3D11Backend::Impl {
     ID3D11BlendState*        bs_alpha = nullptr;
     ID3D11BlendState*        bs_nowrite = nullptr;
     ID3D11DepthStencilState* dss_off = nullptr;
-    ID3D11DepthStencilState* dss_table[8][2] = {}; // [z_func 0..7][z_write 0..1]
+    ID3D11DepthStencilState* dss_table[8][2] = {};
     ID3D11SamplerState*      sampler = nullptr;
     ID3D11SamplerState*      sampler_clamp = nullptr;
 
@@ -181,26 +181,38 @@ struct D3D11Backend::Impl {
     uint32_t active_rt_w = 0;
     uint32_t active_rt_h = 0;
 
-    // Overlay FPS (192x36)
     ID3D11Texture2D*          fps_tex = nullptr;
     ID3D11ShaderResourceView* fps_srv = nullptr;
     uint32_t                  last_fps_x10 = 0xFFFFFFFFU;
     std::vector<uint32_t>     fps_buf;
 
+    // FIX #1 : limite la taille de frame_temp_srvs et libere les plus anciens
+    void push_frame_temp_srv(ID3D11ShaderResourceView* srv) {
+        if (!srv) return;
+        if (frame_temp_srvs.size() >= MAX_FRAME_TEMP_SRVS) {
+            auto* old = frame_temp_srvs.front();
+            frame_temp_srvs.erase(frame_temp_srvs.begin());
+            if (old) old->Release();
+        }
+        frame_temp_srvs.push_back(srv);
+    }
+
+    // FIX #3 : eviter l'overflow 32 bits de ByteWidth
     bool ensure_vb(uint32_t needed_verts) {
         if (vb && needed_verts <= vb_cap) return true;
-        constexpr uint32_t max_verts = std::numeric_limits<UINT>::max() / static_cast<UINT>(sizeof(D3D11Vertex));
-        if (needed_verts == 0 || needed_verts > max_verts) return false;
+        constexpr uint64_t max_bytes = static_cast<uint64_t>(std::numeric_limits<UINT>::max());
+        constexpr uint64_t max_verts = max_bytes / static_cast<uint64_t>(sizeof(D3D11Vertex));
+        if (needed_verts == 0 || static_cast<uint64_t>(needed_verts) > max_verts) return false;
 
-        if (vb) {
-            vb->Release();
-            vb = nullptr;
-        }
+        if (vb) { vb->Release(); vb = nullptr; }
         vb_cap = 0;
 
-        uint32_t new_cap = std::max(needed_verts, 8192U);
+        uint64_t new_cap64 = std::max<uint64_t>(needed_verts, 8192ULL);
+        if (new_cap64 > max_verts) new_cap64 = max_verts;
+        uint32_t new_cap = static_cast<uint32_t>(new_cap64);
+
         D3D11_BUFFER_DESC vbd{};
-        vbd.ByteWidth = static_cast<UINT>(static_cast<size_t>(new_cap) * sizeof(D3D11Vertex));
+        vbd.ByteWidth = static_cast<UINT>(new_cap64 * sizeof(D3D11Vertex));
         vbd.Usage = D3D11_USAGE_DYNAMIC;
         vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
         vbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -233,7 +245,9 @@ bool D3D11Backend::initialize(void* hwnd, int width, int height) {
 
     m_width = width;
     m_height = height;
-    m_impl = new Impl();
+    // FIX #19 : new sans exception
+    m_impl = new (std::nothrow) Impl();
+    if (!m_impl) return false;
     m_impl->active_rt_w = static_cast<uint32_t>(width);
     m_impl->active_rt_h = static_cast<uint32_t>(height);
 
@@ -258,7 +272,6 @@ bool D3D11Backend::initialize(void* hwnd, int width, int height) {
         return false;
     }
 
-    // RTV
     ID3D11Texture2D* backbuf = nullptr;
     hr = m_impl->swap_chain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&backbuf));
     if (FAILED(hr) || !backbuf ||
@@ -270,7 +283,6 @@ bool D3D11Backend::initialize(void* hwnd, int width, int height) {
     }
     backbuf->Release();
 
-    // Depth-Stencil Buffer
     D3D11_TEXTURE2D_DESC dsd{};
     dsd.Width = static_cast<UINT>(width);
     dsd.Height = static_cast<UINT>(height);
@@ -291,7 +303,6 @@ bool D3D11Backend::initialize(void* hwnd, int width, int height) {
         return false;
     }
 
-    // Compiler VS & PS HLSL
     ID3DBlob* vs_blob = nullptr;
     ID3DBlob* ps_blob = nullptr;
     ID3DBlob* err_blob = nullptr;
@@ -339,7 +350,6 @@ bool D3D11Backend::initialize(void* hwnd, int width, int height) {
         return false;
     }
 
-    // Constant Buffer
     D3D11_BUFFER_DESC cbd{};
     cbd.ByteWidth = 16;
     cbd.Usage = D3D11_USAGE_DYNAMIC;
@@ -351,7 +361,6 @@ bool D3D11Backend::initialize(void* hwnd, int width, int height) {
         return false;
     }
 
-    // Rasterizer NoCull / CullBack / CullFront + ScissorEnable
     D3D11_RASTERIZER_DESC rd{};
     rd.FillMode = D3D11_FILL_SOLID;
     rd.CullMode = D3D11_CULL_NONE;
@@ -363,7 +372,6 @@ bool D3D11Backend::initialize(void* hwnd, int width, int height) {
     rd.CullMode = D3D11_CULL_FRONT; rd.FrontCounterClockwise = TRUE;  m_impl->device->CreateRasterizerState(&rd, &m_impl->rs_cull_front_ccw);
     rd.CullMode = D3D11_CULL_FRONT; rd.FrontCounterClockwise = FALSE; m_impl->device->CreateRasterizerState(&rd, &m_impl->rs_cull_front_cw);
 
-    // Blend States
     D3D11_BLEND_DESC bd{};
     bd.RenderTarget[0].BlendEnable = FALSE;
     bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
@@ -383,7 +391,6 @@ bool D3D11Backend::initialize(void* hwnd, int width, int height) {
     bd_nw.RenderTarget[0].RenderTargetWriteMask = 0;
     m_impl->device->CreateBlendState(&bd_nw, &m_impl->bs_nowrite);
 
-    // DepthStencil States (table complète des 8 fonctions GCN x write off/on)
     auto make_dss = [&](bool en, bool wr, D3D11_COMPARISON_FUNC fn) {
         D3D11_DEPTH_STENCIL_DESC d{};
         d.DepthEnable = en ? TRUE : FALSE;
@@ -394,14 +401,14 @@ bool D3D11Backend::initialize(void* hwnd, int width, int height) {
         return out;
     };
     static const D3D11_COMPARISON_FUNC kGcnZFuncs[8] = {
-        D3D11_COMPARISON_NEVER,         // 0
-        D3D11_COMPARISON_LESS,          // 1
-        D3D11_COMPARISON_EQUAL,         // 2
-        D3D11_COMPARISON_LESS_EQUAL,    // 3
-        D3D11_COMPARISON_GREATER,       // 4
-        D3D11_COMPARISON_NOT_EQUAL,     // 5
-        D3D11_COMPARISON_GREATER_EQUAL, // 6
-        D3D11_COMPARISON_ALWAYS         // 7
+        D3D11_COMPARISON_NEVER,
+        D3D11_COMPARISON_LESS,
+        D3D11_COMPARISON_EQUAL,
+        D3D11_COMPARISON_LESS_EQUAL,
+        D3D11_COMPARISON_GREATER,
+        D3D11_COMPARISON_NOT_EQUAL,
+        D3D11_COMPARISON_GREATER_EQUAL,
+        D3D11_COMPARISON_ALWAYS
     };
     m_impl->dss_off = make_dss(false, false, D3D11_COMPARISON_ALWAYS);
     for (int f = 0; f < 8; ++f) {
@@ -409,7 +416,6 @@ bool D3D11Backend::initialize(void* hwnd, int width, int height) {
         m_impl->dss_table[f][1] = make_dss(true, true,  kGcnZFuncs[f]);
     }
 
-    // Sampler anisotrope (x8)
     D3D11_SAMPLER_DESC sd{};
     sd.Filter = D3D11_FILTER_ANISOTROPIC;
     sd.MaxAnisotropy = 8;
@@ -423,7 +429,6 @@ bool D3D11Backend::initialize(void* hwnd, int width, int height) {
     sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
     m_impl->device->CreateSamplerState(&sd, &m_impl->sampler_clamp);
 
-    // Texture FPS Overlay (192x36)
     D3D11_TEXTURE2D_DESC ftd{};
     ftd.Width = 192; ftd.Height = 36; ftd.MipLevels = 1; ftd.ArraySize = 1;
     ftd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -450,17 +455,11 @@ void D3D11Backend::shutdown_locked() {
         m_initialized.store(false, std::memory_order_release);
         return;
     }
-    for (auto* s : m_impl->frame_temp_srvs) {
-        if (s) s->Release();
-    }
+    for (auto* s : m_impl->frame_temp_srvs) if (s) s->Release();
     m_impl->frame_temp_srvs.clear();
-    for (auto& kv : m_impl->tex_cache) {
-        if (kv.second.srv) kv.second.srv->Release();
-    }
+    for (auto& kv : m_impl->tex_cache) if (kv.second.srv) kv.second.srv->Release();
     m_impl->tex_cache.clear();
-    for (auto& kv : m_impl->blend_cache) {
-        if (kv.second) kv.second->Release();
-    }
+    for (auto& kv : m_impl->blend_cache) if (kv.second) kv.second->Release();
     m_impl->blend_cache.clear();
     for (auto& kv : m_impl->offscreen_rts) {
         if (kv.second.dsv) kv.second.dsv->Release();
@@ -506,7 +505,6 @@ void D3D11Backend::set_render_target(uint64_t cb_base, uint32_t width, uint32_t 
         return;
     }
 
-    // Éviter une entrée VRAM orpheline dans tex_cache à la même adresse
     auto tcit = m_impl->tex_cache.find(cb_base);
     if (tcit != m_impl->tex_cache.end()) {
         if (tcit->second.srv) tcit->second.srv->Release();
@@ -594,7 +592,6 @@ void D3D11Backend::clear_depth(float clear_z) {
     }
     if (target_dsv) m_impl->ctx->ClearDepthStencilView(target_dsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, clear_z, 0);
 }
-
 static D3D11_BLEND map_si_blend(uint32_t v, bool is_alpha) {
     D3D11_BLEND b = D3D11_BLEND_ONE;
     switch (v) {
@@ -656,7 +653,6 @@ void D3D11Backend::draw_triangles(const D3D11Vertex* verts,
     std::lock_guard<std::mutex> lock(m_mtx);
     if (!m_initialized.load(std::memory_order_relaxed) || !m_impl || !verts || vert_count < 3) return;
 
-    // Cull front + back simultanément => aucun triangle visible
     const bool c_front = (cull_mode & 1U) != 0;
     const bool c_back  = (cull_mode & 2U) != 0;
     const bool cw_face = (cull_mode & 4U) != 0;
@@ -665,7 +661,6 @@ void D3D11Backend::draw_triangles(const D3D11Vertex* verts,
     m_has_gpu_draws.store(true, std::memory_order_release);
     auto* ctx = m_impl->ctx;
 
-    // Déterminer RT + viewport + scissor avant upload VB
     ID3D11RenderTargetView* target_rtv = m_impl->rtv;
     ID3D11DepthStencilView* target_dsv = m_impl->dsv;
     uint32_t vp_w = static_cast<uint32_t>(m_width);
@@ -689,7 +684,6 @@ void D3D11Backend::draw_triangles(const D3D11Vertex* verts,
         if (sc.right <= sc.left || sc.bottom <= sc.top) return;
     }
 
-    // Redimensionner et remplir le VB dynamique de manière sûre
     if (!m_impl->ensure_vb(vert_count)) return;
     D3D11_MAPPED_SUBRESOURCE ms{};
     if (FAILED(ctx->Map(m_impl->vb, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) return;
@@ -699,7 +693,6 @@ void D3D11Backend::draw_triangles(const D3D11Vertex* verts,
     bool srv_is_rt = false;
     bool srv_is_bc4 = false;
 
-    // Helper de chargement/cache SRV pour un T#
     auto resolve_srv = [&](const uint32_t* ts, bool* out_is_rt = nullptr, bool* out_is_bc4 = nullptr) -> ID3D11ShaderResourceView* {
         if (!ts) return nullptr;
         const uint64_t key = (static_cast<uint64_t>(ts[0]) << 8) |
@@ -708,7 +701,6 @@ void D3D11Backend::draw_triangles(const D3D11Vertex* verts,
 
         auto rtit = m_impl->offscreen_rts.find(key);
         if (rtit != m_impl->offscreen_rts.end()) {
-            // Éviter le self-sampling du RT actif (et ne pas tomber dans le décodeur CPU)
             if (key == m_impl->active_rt_base) return nullptr;
             if (rtit->second.srv) {
                 if (out_is_rt) *out_is_rt = true;
@@ -724,7 +716,6 @@ void D3D11Backend::draw_triangles(const D3D11Vertex* verts,
         if (pitch_t < w_t) pitch_t = w_t;
         const bool is_dyn_yuv = (tsharp_uv != nullptr && (dfmt_t == 1 || dfmt_t == 3) && (tile_t == 8 || tile_t == 31));
 
-        // Vérifier tex_cache uniquement pour les textures statiques, avec validation des métadonnées
         if (!is_dyn_yuv) {
             auto it = m_impl->tex_cache.find(key);
             if (it != m_impl->tex_cache.end()) {
@@ -759,7 +750,8 @@ void D3D11Backend::draw_triangles(const D3D11Vertex* verts,
                 m_impl->device->CreateShaderResourceView(tex, nullptr, &out_srv);
                 tex->Release();
                 if (out_srv) {
-                    m_impl->frame_temp_srvs.push_back(out_srv);
+                    // FIX #2 : passe par push_frame_temp_srv (limite + liberation)
+                    m_impl->push_frame_temp_srv(out_srv);
                     return out_srv;
                 }
             }
@@ -831,7 +823,10 @@ void D3D11Backend::draw_triangles(const D3D11Vertex* verts,
                 if (SUCCEEDED(m_impl->device->CreateTexture2D(&td, &init, &tex)) && tex) {
                     m_impl->device->CreateShaderResourceView(tex, nullptr, &out_srv);
                     tex->Release();
-                    if (out_srv) m_impl->frame_temp_srvs.push_back(out_srv);
+                    if (out_srv) {
+                        // FIX #2 : idem
+                        m_impl->push_frame_temp_srv(out_srv);
+                    }
                 }
             } else if (SUCCEEDED(m_impl->device->CreateTexture2D(&td, nullptr, &tex)) && tex) {
                 ctx->UpdateSubresource(tex, 0, nullptr, px, tw * 4U, 0);
@@ -849,28 +844,35 @@ void D3D11Backend::draw_triangles(const D3D11Vertex* verts,
     ID3D11ShaderResourceView* srv  = resolve_srv(tsharp, &srv_is_rt, &srv_is_bc4);
     ID3D11ShaderResourceView* srv2 = resolve_srv(tsharp_uv);
 
-    uint32_t has_tex_mode = (srv && srv2) ? 2U : (srv ? (srv_is_bc4 ? 3U : 1U) : 0U);
+    // FIX #6 : srv == srv2 => mode 1 (evite double bind + shader qui sample la meme texture)
+    uint32_t has_tex_mode = 0;
+    if (srv && srv2 && srv != srv2) has_tex_mode = 2U;
+    else if (srv) has_tex_mode = srv_is_bc4 ? 3U : 1U;
     uint32_t dst_sel = tsharp ? (tsharp[3] & 0xFFFU) : 0U;
 
-    // Plan Y fourni avec un plan UV qui n'a pas pu etre charge : on affiche la luminance en
-    // niveaux de gris (mode 3 + dst_sel 0) plutot que le swizzle (R,0,0,1) du jeu, qui donne du rouge.
     if (srv && !srv2 && tsharp_uv && tsharp && ((tsharp[1] >> 20) & 0x3FU) == 1U) {
         has_tex_mode = 3U;
         dst_sel = 0U;
     }
 
-    // Matrice YUV->RGB : BT.709 pour le HD (>= 720 lignes), BT.601 en SD.
     uint32_t yuv_matrix = 0U;
     if (has_tex_mode == 2U && tsharp) {
         const uint32_t y_rows = ((tsharp[2] >> 14) & 0x3FFFU) + 1U;
         yuv_matrix = (y_rows >= 720U) ? 1U : 0U;
     }
 
+    // FIX #4 : hack RT zero-color desactive par defaut, activable via ORBIS_RT_ZERO_COL_FIX=1
     bool rt_zero_col = false;
     if (srv_is_rt && vert_count > 0) {
-        const auto& v0 = verts[0];
-        if (v0.r == 0.0f && v0.g == 0.0f && v0.b == 0.0f && v0.a == 0.0f) {
-            rt_zero_col = true;
+        static const bool s_enable = []() {
+            const char* e = std::getenv("ORBIS_RT_ZERO_COL_FIX");
+            return e && *e == '1';
+        }();
+        if (s_enable) {
+            const auto& v0 = verts[0];
+            if (v0.r == 0.0f && v0.g == 0.0f && v0.b == 0.0f && v0.a == 0.0f) {
+                rt_zero_col = true;
+            }
         }
     }
 
@@ -884,13 +886,11 @@ void D3D11Backend::draw_triangles(const D3D11Vertex* verts,
     if (rt_zero_col) {
         cb_flags |= CB_FLAG_FORCE_WHITE | CB_FLAG_FORCE_OPAQUE;
     } else if (effective_blend) {
-        // Ne pas jeter les pixels à alpha=0 sur un blend additif (glow/particules)
         if (!is_pure_add) cb_flags |= CB_FLAG_ALPHA_DISCARD;
     } else {
         cb_flags |= CB_FLAG_FORCE_OPAQUE;
     }
 
-    // Mettre à jour Constant Buffer
     if (FAILED(ctx->Map(m_impl->cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) return;
     const uint32_t cb_data[4] = { has_tex_mode, cb_flags, dst_sel, yuv_matrix };
     std::memcpy(ms.pData, cb_data, sizeof(cb_data));
@@ -905,14 +905,13 @@ void D3D11Backend::draw_triangles(const D3D11Vertex* verts,
     else if (c_front && !c_back) rs = cw_face ? m_impl->rs_cull_front_cw : m_impl->rs_cull_front_ccw;
     ctx->RSSetState(rs);
 
-    // Débinder les 2 slots SRV (t0, t1) avant OMSetRenderTargets pour éviter tout conflit R/W
     ID3D11ShaderResourceView* null_srvs[2] = { nullptr, nullptr };
     ctx->PSSetShaderResources(0, 2, null_srvs);
     ctx->OMSetRenderTargets(1, &target_rtv, target_dsv);
 
     ID3D11DepthStencilState* dss = m_impl->dss_off;
     if (!z_test_en && z_write_en) {
-        dss = m_impl->dss_table[7][1]; // ALWAYS + write
+        dss = m_impl->dss_table[7][1];
     } else if (z_test_en) {
         dss = m_impl->dss_table[z_func & 7U][z_write_en ? 1 : 0];
     }
@@ -928,7 +927,6 @@ void D3D11Backend::draw_triangles(const D3D11Vertex* verts,
             bs = m_impl->bs_alpha;
         } else {
             if (is_pure_add) {
-                // Workaround d'atténuation HDR sur RT UNORM8
                 blend_factor[0] = blend_factor[1] = blend_factor[2] = blend_factor[3] = 0.15f;
             }
             const uint32_t norm_reg = effective_blend ? ((blend0_reg == 0) ? 0x00010504U : (blend0_reg & 0x3FFF1FFFU)) : 0U;
@@ -1042,7 +1040,7 @@ static void render_fps_to_rgba(uint32_t* buf, int w, int h, uint32_t fps_x10) {
 
     const int scale = 2, pad_x = 8, pad_y = 8;
     const int len = static_cast<int>(std::strlen(text));
-    const uint32_t fg = 0xFF60FF20U; // RGBA: R=0x20, G=0xFF, B=0x60, A=0xFF
+    const uint32_t fg = 0xFF60FF20U;
     for (int i = 0; i < len; ++i) {
         uint8_t glyph[7];
         get_glyph(text[i], glyph);
@@ -1069,7 +1067,6 @@ void D3D11Backend::present(uint32_t fps_x10) {
 
     auto* ctx = m_impl->ctx;
 
-    // Dessiner l'overlay FPS en haut à gauche via GPU
     if (m_impl->fps_tex && m_impl->fps_srv && m_impl->rtv && m_width > 0 && m_height > 0) {
         if (fps_x10 != m_impl->last_fps_x10) {
             m_impl->last_fps_x10 = fps_x10;
@@ -1099,7 +1096,6 @@ void D3D11Backend::present(uint32_t fps_x10) {
             ready = false;
         }
         if (ready && SUCCEEDED(ctx->Map(m_impl->cb, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
-            // flags = 0 : préserve l'alpha 0xCC du fond sans discard ni forçage à 1.0
             const uint32_t cb_data[4] = { 1u, 0u, 0u, 0u };
             std::memcpy(ms.pData, cb_data, sizeof(cb_data));
             ctx->Unmap(m_impl->cb, 0);
@@ -1134,7 +1130,6 @@ void D3D11Backend::present(uint32_t fps_x10) {
         }
     }
 
-    // Optionnel : dump d'une ou plusieurs frames en BMP si ORBIS_DUMP_FRAME=<num> ou ORBIS_DUMP_FRAMES=<n1,n2,...>
     uint64_t s_present_idx = m_frame_count.fetch_add(1, std::memory_order_relaxed) + 1;
     bool should_dump = false;
     std::string dump_file_path;
@@ -1198,15 +1193,24 @@ void D3D11Backend::present(uint32_t fps_x10) {
                         std::vector<uint8_t> row(row_stride, 0);
                         for (int y = static_cast<int>(h) - 1; y >= 0; --y) {
                             const uint8_t* src = static_cast<const uint8_t*>(mapped.pData) + y * mapped.RowPitch;
-                            for (uint32_t x = 0; x < w; ++x) {
-                                if (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
+                            // FIX #5 : formats non supportes => magenta pour diagnostic
+                            if (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
+                                for (uint32_t x = 0; x < w; ++x) {
                                     row[x * 3 + 0] = src[x * 4 + 0];
                                     row[x * 3 + 1] = src[x * 4 + 1];
                                     row[x * 3 + 2] = src[x * 4 + 2];
-                                } else {
+                                }
+                            } else if (desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM || desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) {
+                                for (uint32_t x = 0; x < w; ++x) {
                                     row[x * 3 + 0] = src[x * 4 + 2];
                                     row[x * 3 + 1] = src[x * 4 + 1];
                                     row[x * 3 + 2] = src[x * 4 + 0];
+                                }
+                            } else {
+                                for (uint32_t x = 0; x < w; ++x) {
+                                    row[x * 3 + 0] = 0xFF;
+                                    row[x * 3 + 1] = 0x00;
+                                    row[x * 3 + 2] = 0xFF;
                                 }
                             }
                             std::fwrite(row.data(), 1, row_stride, fp);
@@ -1221,13 +1225,20 @@ void D3D11Backend::present(uint32_t fps_x10) {
             backbuf->Release();
         }
     }
-    m_impl->swap_chain->Present(1, 0); // VSync 60 FPS matériel
+
+    // FIX #7 : gestion device removed/reset
+    HRESULT hrp = m_impl->swap_chain->Present(1, 0);
+    if (hrp == DXGI_ERROR_DEVICE_REMOVED || hrp == DXGI_ERROR_DEVICE_RESET) {
+        std::cerr << "[D3D11] Device removed/reset (hr=0x" << std::hex << hrp << std::dec << ") => shutdown\n";
+        for (auto* s : m_impl->frame_temp_srvs) if (s) s->Release();
+        m_impl->frame_temp_srvs.clear();
+        shutdown_locked();
+        return;
+    }
 
     ID3D11ShaderResourceView* null_srvs[2] = { nullptr, nullptr };
     ctx->PSSetShaderResources(0, 2, null_srvs);
-    for (auto* s : m_impl->frame_temp_srvs) {
-        if (s) s->Release();
-    }
+    for (auto* s : m_impl->frame_temp_srvs) if (s) s->Release();
     m_impl->frame_temp_srvs.clear();
 }
 
@@ -1246,7 +1257,8 @@ void D3D11Backend::invalidate_texture_range(uint64_t addr, size_t size) {
 
 } // namespace Kernel
 
-#else
+#else  // !_WIN32
+
 namespace Kernel {
 D3D11Backend& D3D11Backend::instance() { static D3D11Backend s; return s; }
 D3D11Backend::~D3D11Backend() {}
@@ -1256,8 +1268,9 @@ void D3D11Backend::shutdown_locked() {}
 void D3D11Backend::set_render_target(uint64_t, uint32_t, uint32_t) {}
 void D3D11Backend::clear(float, float, float, float, float) {}
 void D3D11Backend::clear_depth(float) {}
-void D3D11Backend::draw_triangles(const D3D11Vertex*, uint32_t, const uint32_t*, bool, bool, bool, uint32_t, const uint32_t*, bool, const int*, uint32_t, uint32_t) {}
+void D3D11Backend::draw_triangles(const D3D11Vertex*, uint32_t, const uint32_t*, bool, bool, bool, uint32_t, const uint32_t*, uint32_t, const int*, uint32_t, uint32_t) {}
 void D3D11Backend::present(uint32_t) {}
 void D3D11Backend::invalidate_texture_range(uint64_t, size_t) {}
 } // namespace Kernel
+
 #endif
