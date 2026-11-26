@@ -1335,14 +1335,21 @@ struct GcnThread {
                 uint32_t op = (enc6 == 0x3AU) ? ((inst >> 16) & 0x7U) : ((inst >> 18) & 0x7FU);
                 uint32_t dfmt = (enc6 == 0x3AU) ? ((inst >> 19) & 0xFU) : ((sgpr[srsrc + 3] >> 15) & 0xFU);
                 uint32_t nfmt = (enc6 == 0x3AU) ? ((inst >> 23) & 0x7U) : ((sgpr[srsrc + 3] >> 12) & 0x7U);
+                bool is_store = false;
                 uint32_t count = 4;
                 if (enc6 == 0x3AU) {
                     count = (op <= 3) ? (op + 1) : 4;
                 } else {
                     if (op <= 3) count = op + 1;                  // BUFFER_LOAD_FORMAT_X..XYZW
-                    else if (op >= 12 && op <= 15) {
+                    else if (op >= 4 && op <= 7) {
+                        count = op - 3;
+                        is_store = true;                          // BUFFER_STORE_FORMAT_X..XYZW
+                    } else if (op >= 12 && op <= 15) {
                         count = op - 11;                          // BUFFER_LOAD_DWORD..DWORDX4
                         dfmt = 14;                                // Lecture brute 32-bit x count
+                    } else if (op >= 28 && op <= 31) {
+                        count = op - 27;                          // BUFFER_STORE_DWORD..DWORDX4
+                        is_store = true;
                     }
                 }
 
@@ -1354,7 +1361,21 @@ struct GcnThread {
                 uint32_t vindex = idxen ? vgpr[vaddr] : 0;
                 uint32_t voff   = offen ? vgpr[(vaddr + (idxen ? 1 : 0)) & 0xFF] : 0;
                 uint32_t s_off  = read_src(soff, 0);
-                exec_tbuffer_load(base, stride, nrec, dfmt, nfmt, vindex, offset + voff, s_off, vdata, count);
+                if (is_store) {
+                    if (base != 0 && !(stride > 0 && nrec > 0 && vindex >= nrec)) {
+                        uint64_t addr = base + static_cast<uint64_t>(vindex) * stride +
+                                        static_cast<uint64_t>(offset) + static_cast<uint64_t>(voff) +
+                                        static_cast<uint64_t>(s_off);
+                        if (addr >= 0x100000000ULL && addr < 0x2000000000ULL) {
+                            auto* dst = reinterpret_cast<uint32_t*>(addr);
+                            for (uint32_t i = 0; i < count; ++i) {
+                                dst[i] = vgpr[(vdata + i) & 0xFFU];
+                            }
+                        }
+                    }
+                } else {
+                    exec_tbuffer_load(base, stride, nrec, dfmt, nfmt, vindex, offset + voff, s_off, vdata, count);
+                }
                 pc += 8;
                 continue;
             }
@@ -1447,6 +1468,61 @@ void GcnVm::trace_compute_shader(const GpuState& state, uint64_t cs_pc) {
     th.trace_en = true;
     for (int i = 0; i < 16; ++i) th.sgpr[i] = state.sh_regs[SH_SPI_SHADER_USER_DATA_CS0 + i];
     th.run(80);
+}
+
+void GcnVm::run_compute_shader(const GpuState& state,
+                               uint64_t cs_pc,
+                               uint32_t tg_x,
+                               uint32_t tg_y,
+                               uint32_t tg_z) {
+    if (cs_pc == 0 || tg_x == 0 || tg_y == 0 || tg_z == 0) return;
+    if (!get_or_compile_shader(cs_pc)) return;
+
+    uint32_t ntx = state.sh_regs[0x207] & 0xFFFFU;
+    uint32_t nty = state.sh_regs[0x208] & 0xFFFFU;
+    uint32_t ntz = state.sh_regs[0x209] & 0xFFFFU;
+    if (ntx == 0 || ntx > 1024) ntx = 64;
+    if (nty == 0 || nty > 1024) nty = 1;
+    if (ntz == 0 || ntz > 1024) ntz = 1;
+
+    uint32_t rsrc2 = state.sh_regs[0x213];
+    uint32_t user_sgpr = (rsrc2 >> 1) & 0x1FU;
+    if (user_sgpr == 0 || user_sgpr > 15) user_sgpr = 14;
+
+    uint32_t total_threads = tg_x * tg_y * tg_z * ntx * nty * ntz;
+    if (total_threads > 262144U) return; // Garde-fou anti-boucle infinie
+
+    static thread_local GcnThread th;
+    for (uint32_t gz = 0; gz < tg_z; ++gz) {
+        for (uint32_t gy = 0; gy < tg_y; ++gy) {
+            for (uint32_t gx = 0; gx < tg_x; ++gx) {
+                for (uint32_t lz = 0; lz < ntz; ++lz) {
+                    for (uint32_t ly = 0; ly < nty; ++ly) {
+                        for (uint32_t lx = 0; lx < ntx; ++lx) {
+                            th.pc = cs_pc;
+                            th.is_ps = false;
+                            th.vs_out = nullptr;
+                            th.ps_out = nullptr;
+                            th.scc = 0;
+                            th.vcc = 0;
+                            th.exec = 1;
+                            th.trace_en = false;
+                            for (int i = 0; i < 16; ++i) {
+                                th.sgpr[i] = state.sh_regs[SH_SPI_SHADER_USER_DATA_CS0 + i];
+                            }
+                            th.sgpr[user_sgpr] = gx;
+                            if (user_sgpr + 1 < 104) th.sgpr[user_sgpr + 1] = gy;
+                            if (user_sgpr + 2 < 104) th.sgpr[user_sgpr + 2] = gz;
+                            th.vgpr[0] = lx;
+                            th.vgpr[1] = ly;
+                            th.vgpr[2] = lz;
+                            th.run(4096);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 VsOutput GcnVm::run_vertex_shader(const GpuState& state,

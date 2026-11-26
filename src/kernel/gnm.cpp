@@ -624,14 +624,8 @@ void GnmProcessor::handle_type3(uint8_t opcode, uint32_t header, const uint32_t*
             if (count >= 3) {
                 uint64_t cs_pc = (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_HI_CS] & 0xFFU) << 40) |
                                  (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_LO_CS]) << 8);
-                static std::unordered_set<uint64_t> s_seen_cs;
-                if (s_seen_cs.size() < 20 && s_seen_cs.insert(cs_pc).second) {
-                    std::cout << "[DISPATCH_DIRECT] #" << m_state.total_dispatches
-                              << " cs_pc=0x" << std::hex << cs_pc << std::dec
-                              << " dim=(" << payload[0] << "," << payload[1] << "," << payload[2] << ")\n";
-                    if ((m_state.total_dispatches == 1 || cs_pc == 0x10d0094500ULL) && cs_pc != 0) {
-                        GcnVm::trace_compute_shader(m_state, cs_pc);
-                    }
+                if (cs_pc != 0) {
+                    GcnVm::run_compute_shader(m_state, cs_pc, payload[0], payload[1], payload[2]);
                 }
             }
             break;

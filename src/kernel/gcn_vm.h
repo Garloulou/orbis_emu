@@ -31,6 +31,11 @@ public:
                                       uint32_t instance_id);
 
     static void trace_compute_shader(const GpuState& state, uint64_t cs_pc);
+    static void run_compute_shader(const GpuState& state,
+                                   uint64_t cs_pc,
+                                   uint32_t tg_x,
+                                   uint32_t tg_y,
+                                   uint32_t tg_z);
 
     // Exécute un Pixel Shader avec paramètres interpolés (barycentriques perspectifs)
     static PsOutput run_pixel_shader(const GpuState& state,
