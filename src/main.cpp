@@ -353,22 +353,34 @@ static std::string resolve_pkg_to_eboot(const std::string& input_path, const cha
               << " vers " << out_dir.string() << "...\n";
 
 #ifdef _WIN32
-    std::string cmd = "\"" + pkgtool.string() + "\" pkg_extract \"" + p.string() + "\" \"" + out_dir.string() + "\"";
-    STARTUPINFOA si{};
-    PROCESS_INFORMATION pi{};
-    si.cb = sizeof(si);
-    std::vector<char> cmd_buf(cmd.begin(), cmd.end());
-    cmd_buf.push_back('\0');
-    if (!CreateProcessA(nullptr, cmd_buf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+    auto run_pkgtool = [&](const std::string& extra_args) -> DWORD {
+        std::string cmd = "\"" + pkgtool.string() + "\" pkg_extract " + extra_args +
+                          "\"" + p.string() + "\" \"" + out_dir.string() + "\"";
+        STARTUPINFOA si{};
+        PROCESS_INFORMATION pi{};
+        si.cb = sizeof(si);
+        std::vector<char> cmd_buf(cmd.begin(), cmd.end());
+        cmd_buf.push_back('\0');
+        if (!CreateProcessA(nullptr, cmd_buf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+            return 0xFFFFFFFFu;
+        }
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        DWORD exit_code = 1;
+        GetExitCodeProcess(pi.hProcess, &exit_code);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        return exit_code;
+    };
+    DWORD exit_code = run_pkgtool("");
+    if (exit_code != 0) {
+        std::cout << "[PKG] Nouvel essai avec --passcode 0000...0000...\n";
+        exit_code = run_pkgtool("--passcode 00000000000000000000000000000000 ");
+    }
+    if (exit_code == 0xFFFFFFFFu) {
         std::cerr << "[PKG][ERREUR] Impossible de lancer PkgTool.exe (" << pkgtool.string()
                   << "). Definissez ORBIS_PKGTOOL ou placez PkgTool.exe a cote de orbis_emu.exe.\n";
         return {};
     }
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD exit_code = 1;
-    GetExitCodeProcess(pi.hProcess, &exit_code);
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
     if (exit_code != 0) {
         std::cerr << "[PKG][ERREUR] PkgTool a echoue (code=" << exit_code << ").\n";
         return {};
