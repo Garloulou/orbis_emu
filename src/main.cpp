@@ -8,6 +8,10 @@
 #include <cstring>
 #include <cstdio>
 #include <chrono>
+#include <filesystem>
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
 
 // Flux fichier global dans le dossier de la ROM chargee
 static std::ofstream g_log_file;
@@ -287,6 +291,103 @@ static int run_ps4_binary(Kernel::VirtualMemoryManager& vm, uintptr_t entry_poin
     return return_code;
 }
 
+static std::string resolve_pkg_to_eboot(const std::string& input_path, const char* argv0) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path p(input_path);
+    std::string ext = p.extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (ext != ".pkg") {
+        return input_path;
+    }
+
+    fs::path exe_dir = argv0 ? fs::path(argv0).parent_path() : fs::current_path(ec);
+    if (exe_dir.empty()) exe_dir = fs::current_path(ec);
+
+    fs::path cache_root;
+    if (const char* env_cache = std::getenv("ORBIS_PKG_CACHE")) {
+        if (*env_cache) cache_root = env_cache;
+    }
+    if (cache_root.empty()) {
+        cache_root = exe_dir / "pkg_cache";
+    }
+
+    fs::path out_dir = cache_root / p.stem();
+    auto find_eboot = [&]() -> std::string {
+        if (fs::exists(out_dir / "uroot" / "eboot.bin", ec)) {
+            return (out_dir / "uroot" / "eboot.bin").string();
+        }
+        if (fs::exists(out_dir / "eboot.bin", ec)) {
+            return (out_dir / "eboot.bin").string();
+        }
+        return {};
+    };
+
+    if (std::string existing = find_eboot(); !existing.empty()) {
+        std::cout << "[PKG] Cache trouve : " << existing << "\n";
+        return existing;
+    }
+
+    fs::path pkgtool;
+    if (const char* env_pt = std::getenv("ORBIS_PKGTOOL")) {
+        if (*env_pt && fs::exists(env_pt, ec)) pkgtool = env_pt;
+    }
+    if (pkgtool.empty()) {
+        const fs::path candidates[] = {
+            exe_dir / "PkgTool.exe",
+            exe_dir / "tools" / "PkgTool" / "PkgTool.exe",
+            exe_dir / ".." / "tools" / "PkgTool" / "PkgTool.exe",
+            exe_dir / ".." / ".." / "tools" / "PkgTool" / "PkgTool.exe",
+        };
+        for (const auto& c : candidates) {
+            if (fs::exists(c, ec)) { pkgtool = fs::weakly_canonical(c, ec); break; }
+        }
+    }
+    if (pkgtool.empty()) {
+        pkgtool = "PkgTool.exe";
+    }
+
+    fs::create_directories(out_dir, ec);
+    std::cout << "[PKG] Extraction automatique de " << p.filename().string()
+              << " vers " << out_dir.string() << "...\n";
+
+#ifdef _WIN32
+    std::string cmd = "\"" + pkgtool.string() + "\" pkg_extract \"" + p.string() + "\" \"" + out_dir.string() + "\"";
+    STARTUPINFOA si{};
+    PROCESS_INFORMATION pi{};
+    si.cb = sizeof(si);
+    std::vector<char> cmd_buf(cmd.begin(), cmd.end());
+    cmd_buf.push_back('\0');
+    if (!CreateProcessA(nullptr, cmd_buf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        std::cerr << "[PKG][ERREUR] Impossible de lancer PkgTool.exe (" << pkgtool.string()
+                  << "). Definissez ORBIS_PKGTOOL ou placez PkgTool.exe a cote de orbis_emu.exe.\n";
+        return {};
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exit_code = 1;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    if (exit_code != 0) {
+        std::cerr << "[PKG][ERREUR] PkgTool a echoue (code=" << exit_code << ").\n";
+        return {};
+    }
+#else
+    std::string cmd = "\"" + pkgtool.string() + "\" pkg_extract \"" + p.string() + "\" \"" + out_dir.string() + "\"";
+    if (std::system(cmd.c_str()) != 0) {
+        std::cerr << "[PKG][ERREUR] Extraction echouee.\n";
+        return {};
+    }
+#endif
+
+    std::string extracted = find_eboot();
+    if (extracted.empty()) {
+        std::cerr << "[PKG][ERREUR] eboot.bin introuvable apres extraction dans " << out_dir.string() << "\n";
+    }
+    return extracted;
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);
@@ -296,13 +397,17 @@ int main(int argc, char** argv) {
     if (argc < 2) {
         print_banner();
         std::cerr << "Usage :\n";
-        std::cerr << "  " << argv[0] << " <chemin_vers_fichier.elf | eboot.bin>\n\n";
+        std::cerr << "  " << argv[0] << " <chemin_vers_fichier.elf | eboot.bin | jeu.pkg>\n\n";
         std::cerr << "Exemple :\n";
         std::cerr << "  " << argv[0] << " eboot.bin\n";
+        std::cerr << "  " << argv[0] << " CUSA07023.pkg\n";
         return 1;
     }
 
-    const std::string elf_path = argv[1];
+    const std::string elf_path = resolve_pkg_to_eboot(argv[1], argv[0]);
+    if (elf_path.empty()) {
+        return 1;
+    }
 
     // Ouverture du fichier de log directement dans le dossier de la ROM chargee (ex: eboot.bin.log)
     const std::string log_path = elf_path + ".log";
