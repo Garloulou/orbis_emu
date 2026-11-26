@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <array>
+#include <functional>
 #include <vector>
 
 namespace Kernel {
@@ -66,5 +67,9 @@ public:
 
 // Helper de validation mémoire partagé
 bool gcn_is_valid_ptr(uint64_t addr, size_t size = 4);
+
+// Repartit [0, total) en tranches executees en parallele par le pool de threads GPU.
+// fn(begin, end) doit etre thread-safe. Ne pas appeler depuis une tache du pool.
+void gpu_parallel_for(uint32_t total, const std::function<void(uint32_t, uint32_t)>& fn);
 
 } // namespace Kernel

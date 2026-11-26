@@ -1,0 +1,200 @@
+// =========================================================================
+// libSceVideoOut : sortie video, flips et evenements vblank
+// =========================================================================
+
+#include "kernel/hle/hle_internal.h"
+
+namespace Kernel {
+
+// =========================================================================
+// VideoOut & Display Sync
+// =========================================================================
+
+std::atomic<uint64_t> g_last_flip_arg{0};
+static std::mutex g_video_eq_mutex;
+struct VideoEqEntry {
+    int32_t eq = 0;
+    void*   udata = nullptr;
+};
+static std::vector<VideoEqEntry> g_flip_eqs;
+
+static std::vector<VideoEqEntry> g_vblank_eqs;
+
+void notify_flip_events(int64_t flipArg) {
+    std::vector<VideoEqEntry> entries;
+    {
+        std::lock_guard<std::mutex> lock(g_video_eq_mutex);
+        entries = g_flip_eqs;
+    }
+    for (const auto& e : entries) {
+        SyscallManager::trigger_equeue_event(e.eq, 0, -0x09 /* SCE_VIDEO_OUT_EVENT_FLIP */, flipArg, e.udata);
+    }
+    // Approximation : chaque flip correspond a un vblank (evite les blocages des jeux
+    // qui attendent un evenement VBLANK sur leur equeue).
+    std::vector<VideoEqEntry> vb;
+    {
+        std::lock_guard<std::mutex> lock(g_video_eq_mutex);
+        vb = g_vblank_eqs;
+    }
+    for (const auto& e : vb) {
+        SyscallManager::trigger_equeue_event(e.eq, 1, -0x09 /* SCE_VIDEO_OUT_EVENT_VBLANK */, 0, e.udata);
+    }
+}
+
+
+static int SYSV_ABI hle_sceVideoOutOpen(int32_t userId, int32_t type, int32_t index, const void* param) {
+    (void)userId; (void)type; (void)index; (void)param;
+    std::cout << "[HLE - sceVideoOutOpen] Sortie video HDMI ouverte (handle=0x200).\n";
+    DisplayManager::instance().initialize(1280, 720, "Orbis PS4 Emulator");
+    return 0x200;
+}
+
+static int SYSV_ABI hle_sceVideoOutClose(int32_t handle) {
+    (void)handle;
+    return 0;
+}
+
+static int SYSV_ABI hle_sceVideoOutRegisterBuffers(int32_t handle, int32_t startIdx, void* const* addresses, int32_t numBuffers, const void* param) {
+    (void)handle; (void)startIdx; (void)param;
+    std::cout << "[HLE - sceVideoOutRegisterBuffers] " << numBuffers << " tampons de rendu video enregistres.\n";
+    DisplayManager::instance().initialize(1280, 720, "Orbis PS4 Emulator");
+    DisplayManager::instance().register_buffers(addresses, numBuffers);
+    GnmProcessor::instance().set_display_buffers(addresses, numBuffers);
+    return 0;
+}
+
+static int SYSV_ABI hle_sceVideoOutUnregisterBuffers(int32_t handle, int32_t attrIndex) {
+    (void)handle; (void)attrIndex;
+    return 0;
+}
+
+static int SYSV_ABI hle_sceVideoOutSubmitFlip(int32_t handle, int32_t bufferIndex, uint32_t flipMode, int64_t flipArg) {
+    (void)handle; (void)flipMode;
+    g_last_flip_arg = static_cast<uint64_t>(flipArg);
+    DisplayManager::instance().submit_flip(bufferIndex);
+    notify_flip_events(flipArg);
+    restore_current_tcb_fs();
+    return 0;
+}
+
+static int SYSV_ABI hle_sceVideoOutGetFlipStatus(int32_t handle, SceVideoOutFlipStatus* status) {
+    (void)handle;
+    if (status) {
+        uint64_t fc = DisplayManager::instance().get_frame_count();
+        auto now = std::chrono::steady_clock::now().time_since_epoch();
+        uint64_t tsc = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+        status->count          = fc;
+        status->processTime    = 16666666ULL; // ~16.6ms en nanosecondes (60 FPS)
+        status->tsc            = tsc;
+        status->flipArg        = static_cast<int64_t>(g_last_flip_arg);
+        status->submitTsc      = tsc > 16666666ULL ? tsc - 16666666ULL : 0;
+        status->gcQueueNum     = 0;
+        status->flipPendingNum = 0;
+        status->currentBuffer  = 0;
+    }
+    restore_current_tcb_fs();
+    return 0;
+}
+
+static int SYSV_ABI hle_sceVideoOutGetVblankStatus(int32_t handle, void* status) {
+    (void)handle;
+    if (status) {
+        static const auto s_t0 = std::chrono::steady_clock::now();
+        auto elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - s_t0).count();
+        uint64_t vb_count = static_cast<uint64_t>(elapsed_ns / 16666667LL) + 1ULL;
+        uint64_t* qw = reinterpret_cast<uint64_t*>(status);
+        qw[0] = vb_count;                                      // count (60 Hz)
+        qw[1] = static_cast<uint64_t>(elapsed_ns / 1000LL);    // processTime (us)
+        qw[2] = static_cast<uint64_t>(elapsed_ns);             // tsc
+        qw[3] = 0;                                             // flags + pad
+    }
+    return 0;
+}
+
+static int SYSV_ABI hle_sceVideoOutGetResolutionStatus(int32_t handle, SceVideoOutResolutionStatus* st) {
+    (void)handle;
+    if (st) {
+        st->fullWidth  = 1920;
+        st->fullHeight = 1080;
+        st->paneWidth  = 1920;
+        st->paneHeight = 1080;
+    }
+    return 0;
+}
+
+static int SYSV_ABI hle_sceVideoOutAddFlipEvent(int32_t eq, int32_t handle, void* udata) {
+    (void)handle;
+    std::lock_guard<std::mutex> lock(g_video_eq_mutex);
+    for (auto& e : g_flip_eqs) {
+        if (e.eq == eq) { e.udata = udata; return 0; } // pas de doublon
+    }
+    g_flip_eqs.push_back({eq, udata});
+    return 0;
+}
+
+static int SYSV_ABI hle_sceVideoOutDeleteFlipEvent(int32_t eq, int32_t handle) {
+    (void)handle;
+    std::lock_guard<std::mutex> lock(g_video_eq_mutex);
+    g_flip_eqs.erase(std::remove_if(g_flip_eqs.begin(), g_flip_eqs.end(),
+                     [eq](const VideoEqEntry& e) { return e.eq == eq; }), g_flip_eqs.end());
+    return 0;
+}
+
+static int SYSV_ABI hle_sceVideoOutAddVblankEvent(int32_t eq, int32_t handle, void* udata) {
+    (void)handle;
+    std::lock_guard<std::mutex> lock(g_video_eq_mutex);
+    for (auto& e : g_vblank_eqs) {
+        if (e.eq == eq) { e.udata = udata; return 0; }
+    }
+    g_vblank_eqs.push_back({eq, udata});
+    return 0;
+}
+
+static int SYSV_ABI hle_sceVideoOutDeleteVblankEvent(int32_t eq, int32_t handle) {
+    (void)handle;
+    std::lock_guard<std::mutex> lock(g_video_eq_mutex);
+    g_vblank_eqs.erase(std::remove_if(g_vblank_eqs.begin(), g_vblank_eqs.end(),
+                       [eq](const VideoEqEntry& e) { return e.eq == eq; }), g_vblank_eqs.end());
+    return 0;
+}
+
+static int SYSV_ABI hle_sceVideoOutIsFlipPending(int32_t handle) { (void)handle; return 0; }
+static int SYSV_ABI hle_sceVideoOutSetBufferAttribute(int32_t h, int32_t s, int32_t t, int32_t a, const void* o) {
+    (void)h; (void)s; (void)t; (void)a; (void)o; return 0;
+}
+static int SYSV_ABI hle_sceVideoOutSetFlipRate(int32_t h, int32_t rate) { (void)h; (void)rate; return 0; }
+static int SYSV_ABI hle_sceVideoOutGetDeviceCapabilityInfo_(int32_t handle, void* info, uint32_t busSpecifier) {
+    (void)handle; (void)busSpecifier;
+    if (info) std::memset(info, 0, 8);
+    return 0;
+}
+static int SYSV_ABI hle_sceVideoOutZero() { return 0; }
+
+// -------------------------------------------------------------------------
+// Enregistrement des symboles HLE de ce module
+// -------------------------------------------------------------------------
+void register_sce_videoout(SyscallManager& mgr) {
+    REG_HLE("sceVideoOutOpen", hle_sceVideoOutOpen);
+    REG_HLE("sceVideoOutClose", hle_sceVideoOutClose);
+    REG_HLE("sceVideoOutRegisterBuffers", hle_sceVideoOutRegisterBuffers);
+    REG_HLE("sceVideoOutUnregisterBuffers", hle_sceVideoOutUnregisterBuffers);
+    REG_HLE("sceVideoOutSubmitFlip", hle_sceVideoOutSubmitFlip);
+    REG_HLE("sceVideoOutGetFlipStatus", hle_sceVideoOutGetFlipStatus);
+    REG_HLE("sceVideoOutGetVblankStatus", hle_sceVideoOutGetVblankStatus);
+    REG_HLE("sceVideoOutGetResolutionStatus", hle_sceVideoOutGetResolutionStatus);
+    REG_HLE("sceVideoOutAddFlipEvent", hle_sceVideoOutAddFlipEvent);
+    REG_HLE("sceVideoOutDeleteFlipEvent", hle_sceVideoOutDeleteFlipEvent);
+    REG_HLE("sceVideoOutAddVblankEvent", hle_sceVideoOutAddVblankEvent);
+    REG_HLE("sceVideoOutDeleteVblankEvent", hle_sceVideoOutDeleteVblankEvent);
+    REG_HLE("sceVideoOutIsFlipPending", hle_sceVideoOutIsFlipPending);
+    REG_HLE("sceVideoOutSetBufferAttribute", hle_sceVideoOutSetBufferAttribute);
+    REG_HLE("sceVideoOutSetFlipRate", hle_sceVideoOutSetFlipRate);
+    REG_HLE("sceVideoOutGetDeviceCapabilityInfo_", hle_sceVideoOutGetDeviceCapabilityInfo_);
+    REG_HLE("sceVideoOutAdjustColor_", hle_sceVideoOutZero);
+    REG_HLE("sceVideoOutColorSettingsSetGamma_", hle_sceVideoOutZero);
+    REG_HLE("sceVideoOutConfigureOutputMode_", hle_sceVideoOutZero);
+    REG_HLE("sceVideoOutModeSetAny_", hle_sceVideoOutZero);
+}
+
+} // namespace Kernel

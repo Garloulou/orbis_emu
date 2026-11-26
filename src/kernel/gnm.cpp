@@ -646,8 +646,17 @@ void GnmProcessor::handle_type3(uint8_t opcode, uint32_t header, const uint32_t*
             break;
         }
 
-        default:
+        default: {
+            static const uint64_t s_log_frame_op = []() -> uint64_t {
+                const char* lf = std::getenv("ORBIS_LOG_FRAME");
+                return lf ? std::strtoull(lf, nullptr, 10) : 0ULL;
+            }();
+            if (s_log_frame_op && D3D11Backend::instance().frame_count() + 1 == s_log_frame_op) {
+                std::cout << "[PM4_UNHANDLED] op=0x" << std::hex << static_cast<int>(opcode) << std::dec
+                          << " count=" << count << "\n";
+            }
             break;
+        }
     }
 }
 
@@ -665,6 +674,14 @@ void GnmProcessor::exec_dma_data(const uint32_t* payload, uint32_t count) {
                         (static_cast<uint64_t>(payload[4] & 0xFFFFU) << 32);
     uint32_t byte_cnt = payload[5] & 0x1FFFFFU;
 
+    static const uint64_t s_log_frame_dma = []() -> uint64_t {
+        const char* lf = std::getenv("ORBIS_LOG_FRAME");
+        return lf ? std::strtoull(lf, nullptr, 10) : 0ULL;
+    }();
+    if (s_log_frame_dma && D3D11Backend::instance().frame_count() + 1 == s_log_frame_dma) {
+        std::cout << "[DMA_LOG] src_sel=" << src_sel << " dst_sel=" << dst_sel << std::hex
+                  << " src=0x" << src_addr << " dst=0x" << dst_addr << std::dec << " bytes=" << byte_cnt << "\n";
+    }
     if (byte_cnt == 0 || dst_sel == 1 /* GDS */ || dst_sel == 2 /* NOWHERE */) return;
     if (!is_writable_gpu_ptr(dst_addr, byte_cnt)) return;
 
@@ -739,19 +756,28 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
     ++m_state.total_draws;
     uint64_t cb0_base = static_cast<uint64_t>(m_state.context_regs[CTX_CB_COLOR0_BASE]) << 8;
     bool log_this_frame = false;
-    if (const char* lf = std::getenv("ORBIS_LOG_FRAME")) {
-        uint64_t target = std::strtoull(lf, nullptr, 10);
-        if (target > 0 && D3D11Backend::instance().frame_count() + 1 == target) {
-            log_this_frame = true;
-        }
+    // Variables d'environnement lues une seule fois (getenv a chaque draw coutait cher)
+    static const uint64_t s_log_frame_target = []() -> uint64_t {
+        const char* lf = std::getenv("ORBIS_LOG_FRAME");
+        return lf ? std::strtoull(lf, nullptr, 10) : 0ULL;
+    }();
+    static const bool s_log_3d = std::getenv("ORBIS_LOG_3D") != nullptr;
+    if (s_log_frame_target > 0 && D3D11Backend::instance().frame_count() + 1 == s_log_frame_target) {
+        log_this_frame = true;
     }
     static std::atomic<uint64_t> s_log_3d_frame{0};
-    if (!log_this_frame && index_count >= 100 && std::getenv("ORBIS_LOG_3D")) {
+    if (!log_this_frame && index_count >= 100 && s_log_3d) {
         uint64_t cur_f = D3D11Backend::instance().frame_count() + 1;
         uint64_t expected = 0;
         if (s_log_3d_frame.compare_exchange_strong(expected, cur_f) || expected == cur_f) {
             log_this_frame = true;
         }
+    }
+
+    if (log_this_frame) {
+        std::cout << "[DRAW_ENTER] idx=" << index_count << " prim=" << m_state.primitive_type
+                  << " cb0=0x" << std::hex << cb0_base << " cbinfo=0x" << m_state.context_regs[CTX_CB_COLOR_CONTROL]
+                  << std::dec << " auto=" << auto_index << "\n";
     }
 
     // Vérifier si le Render Target actif est l'un des Display Buffers enregistrés
@@ -1000,9 +1026,13 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
         }
     }
 
-    // Géométrie Triangle List (4), Triangle Fan (5), Triangle Strip (6), ou Rect List (17) texturé
+    // Géométrie Triangle List (4), Triangle Fan (5), Triangle Strip (6), Rect List (17),
+    // Quad List (19), Quad Strip (20) ou Polygon (21). Les quads etaient rejetes : Unity
+    // s'en sert pour la copie finale camera -> ecran (ecran vide sauf l'interface).
     const uint32_t prim = m_state.primitive_type;
-    if ((prim != 4 && prim != 5 && prim != 6 && prim != 17) || index_count < 3) {
+    const bool prim_ok = (prim == 4 || prim == 5 || prim == 6 || prim == 17 ||
+                          prim == 19 || prim == 20 || prim == 21);
+    if (!prim_ok || index_count < 3 || (prim == 19 && index_count < 4) || (prim == 20 && index_count < 4)) {
         return;
     }
 
@@ -1142,6 +1172,18 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
         s_vstamp.resize(vb_num_records, 0);
     }
 
+    // Validation des buffers de sommets UNE fois par draw (avant : is_valid_gpu_ptr par sommet
+    // et par attribut, soit des millions d'appels par seconde sur les scenes 3D).
+    auto range_ok = [&](uint64_t base, uint32_t stride, uint32_t nrec, uint32_t elem) -> bool {
+        if (!base || !stride || !nrec) return false;
+        const uint64_t bytes = static_cast<uint64_t>(nrec - 1) * stride + elem;
+        return bytes < (1ULL << 31) && is_valid_gpu_ptr(base, static_cast<size_t>(bytes));
+    };
+    const bool vb_all_ok   = has_vb && range_ok(vb_addr, vb_stride, vb_num_records, 12);
+    const bool uv_all_ok   = uv_addr && uv_nrec && range_ok(uv_addr, uv_stride, uv_nrec, 8);
+    const bool col_all_ok  = col_addr && col_nrec && range_ok(col_addr, col_stride, col_nrec, 4);
+    const bool norm_all_ok = norm_addr && norm_nrec && range_ok(norm_addr, norm_stride, norm_nrec, 12);
+
     auto transform_vert = [&](uint32_t v_idx) -> SimpleVert {
         if (v_idx < s_vcache.size() && s_vstamp[v_idx] == s_draw_stamp) {
             return s_vcache[v_idx];
@@ -1162,7 +1204,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
         }
         if (!vm_ok && has_vb) {
             uint64_t p_addr = vb_addr + static_cast<uint64_t>(v_idx) * vb_stride;
-            if (is_valid_gpu_ptr(p_addr, 12)) {
+            if ((vb_all_ok && v_idx < vb_num_records) || is_valid_gpu_ptr(p_addr, 12)) {
                 const float* p = reinterpret_cast<const float*>(p_addr);
                 float x = p[0], y = p[1], z = p[2];
                 if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) {
@@ -1183,10 +1225,11 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
         }
         if (uv_addr && (uv_nrec == 0 || v_idx < uv_nrec)) {
             uint64_t ua = uv_addr + static_cast<uint64_t>(v_idx) * uv_stride;
-            if ((uv_dfmt == 11 || uv_dfmt == 13 || uv_dfmt == 14) && is_valid_gpu_ptr(ua, 8)) {
+            const bool ua_ok = (uv_all_ok && v_idx < uv_nrec);
+            if ((uv_dfmt == 11 || uv_dfmt == 13 || uv_dfmt == 14) && (ua_ok || is_valid_gpu_ptr(ua, 8))) {
                 const float* uv = reinterpret_cast<const float*>(ua);
                 if (std::isfinite(uv[0]) && std::isfinite(uv[1])) { sv.u = uv[0]; sv.v = uv[1]; }
-            } else if (uv_dfmt == 5 && is_valid_gpu_ptr(ua, 4)) {
+            } else if (uv_dfmt == 5 && (ua_ok || is_valid_gpu_ptr(ua, 4))) {
                 const uint16_t* uv = reinterpret_cast<const uint16_t*>(ua);
                 auto decode_u16 = [uv_nfmt](uint16_t h) -> float {
                     if (uv_nfmt == 0) return static_cast<float>(h) / 65535.0f;
@@ -1218,7 +1261,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
         }
         if (col_addr && col_dfmt == 10 && (col_nrec == 0 || v_idx < col_nrec)) {
             uint64_t ca = col_addr + static_cast<uint64_t>(v_idx) * col_stride;
-            if (is_valid_gpu_ptr(ca, 4)) {
+            if ((col_all_ok && v_idx < col_nrec) || is_valid_gpu_ptr(ca, 4)) {
                 const uint8_t* c = reinterpret_cast<const uint8_t*>(ca);
                 sv.r = c[0] / 255.0f; sv.g = c[1] / 255.0f; sv.b = c[2] / 255.0f; sv.a = c[3] / 255.0f;
             }
@@ -1226,12 +1269,13 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
         if (norm_addr && (norm_nrec == 0 || v_idx < norm_nrec)) {
             uint64_t na = norm_addr + static_cast<uint64_t>(v_idx) * norm_stride;
             float lx = 0.0f, ly = 0.0f, lz = 0.0f;
-            if ((norm_dfmt == 13 || norm_dfmt == 14) && is_valid_gpu_ptr(na, 12)) {
+            const bool na_ok = (norm_all_ok && v_idx < norm_nrec);
+            if ((norm_dfmt == 13 || norm_dfmt == 14) && (na_ok || is_valid_gpu_ptr(na, 12))) {
                 const float* n = reinterpret_cast<const float*>(na);
                 if (std::isfinite(n[0]) && std::isfinite(n[1]) && std::isfinite(n[2])) {
                     lx = n[0]; ly = n[1]; lz = n[2];
                 }
-            } else if (norm_dfmt == 10 && norm_nfmt == 1 && is_valid_gpu_ptr(na, 4)) {
+            } else if (norm_dfmt == 10 && norm_nfmt == 1 && (na_ok || is_valid_gpu_ptr(na, 4))) {
                 const int8_t* n = reinterpret_cast<const int8_t*>(na);
                 lx = n[0] / 127.0f; ly = n[1] / 127.0f; lz = n[2] / 127.0f;
             }
@@ -1287,14 +1331,24 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
 
     const uint32_t raw_tris = (prim == 4)  ? (index_count / 3U)
                             : (prim == 17) ? ((index_count / 3U) * 2U)
-                                           : (index_count - 2U);
+                            : (prim == 19) ? ((index_count / 4U) * 2U)
+                            : (prim == 20) ? (((index_count - 2U) / 2U) * 2U)
+                                           : (index_count - 2U); // strip / fan / polygon
     const uint32_t num_tris = std::min<uint32_t>(raw_tris, 2000000U);
 
     auto get_tri_indices = [&](uint32_t t, uint32_t& i0, uint32_t& i1, uint32_t& i2) {
-        if (prim == 5) { // TRIFAN
+        if (prim == 5 || prim == 21) { // TRIFAN / POLYGON (meme decoupage en eventail)
             i0 = fetch_index(0);
             i1 = fetch_index(t + 1);
             i2 = fetch_index(t + 2);
+        } else if (prim == 19) { // QUADLIST : quad q = (0,1,2) + (0,2,3)
+            const uint32_t q = (t >> 1) * 4U;
+            if ((t & 1U) == 0) { i0 = fetch_index(q); i1 = fetch_index(q + 1); i2 = fetch_index(q + 2); }
+            else               { i0 = fetch_index(q); i1 = fetch_index(q + 2); i2 = fetch_index(q + 3); }
+        } else if (prim == 20) { // QUADSTRIP : quad q = sommets 2q..2q+3 -> (0,1,3) + (0,3,2)
+            const uint32_t q = (t >> 1) * 2U;
+            if ((t & 1U) == 0) { i0 = fetch_index(q); i1 = fetch_index(q + 1); i2 = fetch_index(q + 3); }
+            else               { i0 = fetch_index(q); i1 = fetch_index(q + 3); i2 = fetch_index(q + 2); }
         } else if (prim == 6) { // TRISTRIP
             if ((t & 1U) == 0) {
                 i0 = fetch_index(t + 0);

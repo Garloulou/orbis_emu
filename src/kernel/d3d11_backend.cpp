@@ -985,7 +985,16 @@ void D3D11Backend::draw_triangles(const D3D11Vertex* verts,
     ctx->VSSetShader(m_impl->vs, nullptr, 0);
     ctx->PSSetShader(m_impl->ps, nullptr, 0);
     ctx->PSSetConstantBuffers(0, 1, &m_impl->cb);
-    ID3D11SamplerState* active_samp = (srv_is_rt || tsharp_uv != nullptr) ? m_impl->sampler_clamp : m_impl->sampler;
+    // Si toutes les UV restent dans [0,1], le draw n'a pas besoin de repetition : en WRAP,
+    // le filtrage bilineaire melangeait le bord oppose de la texture -> lignes parasites
+    // aux jointures des sprites / tuiles 2D (ex: Flappy Bird).
+    bool uv_in_unit = true;
+    for (uint32_t vi = 0; vi < vert_count && uv_in_unit; ++vi) {
+        const float u = verts[vi].u, v = verts[vi].v;
+        if (!(u >= -0.001f && u <= 1.001f && v >= -0.001f && v <= 1.001f)) uv_in_unit = false;
+    }
+    ID3D11SamplerState* active_samp = (srv_is_rt || tsharp_uv != nullptr || uv_in_unit)
+                                          ? m_impl->sampler_clamp : m_impl->sampler;
     ctx->PSSetSamplers(0, 1, &active_samp);
     ID3D11ShaderResourceView* srvs[2] = { srv, srv2 };
     ctx->PSSetShaderResources(0, 2, srvs);

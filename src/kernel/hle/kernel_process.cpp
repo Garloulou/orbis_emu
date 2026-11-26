@@ -1,0 +1,387 @@
+// =========================================================================
+// libkernel : processus, modules PRX, RTLD, infos systeme et libc minimale
+// =========================================================================
+
+#include "kernel/hle/hle_internal.h"
+
+namespace Kernel {
+
+void install_guest_debug_hooks() {}
+
+// =========================================================================
+// Process, RTLD, Exceptions & Dynamic Module Loading
+// =========================================================================
+
+static int SYSV_ABI hle_sceKernelLoadStartModule(const char* name, size_t argc, const void* argv, uint32_t flags, void* pOpt, int* pRes) {
+    (void)flags; (void)pOpt;
+    std::cout << "[HLE - sceKernelLoadStartModule] Chargement du module : " << (name ? name : "inconnu") << "\n";
+    if (pRes) *pRes = 0;
+
+    int handle = 0x2001;
+    if (name && SyscallManager::instance() && SyscallManager::instance()->get_module_loader()) {
+        int loaded_id = SyscallManager::instance()->get_module_loader()->load_prx_runtime(name, *SyscallManager::instance(), argc, argv);
+        if (loaded_id >= 0) {
+            handle = loaded_id;
+        }
+    }
+    restore_current_tcb_fs();
+    return handle;
+}
+
+static int SYSV_ABI hle_sceKernelStopUnloadModule(int handle, size_t argc, const void* argv, uint32_t flags, void* opt, int* res) {
+    (void)handle; (void)argc; (void)argv; (void)flags; (void)opt;
+    if (res) *res = 0;
+    return 0;
+}
+
+static int SYSV_ABI hle_sceKernelDlsym(int handle, const char* symbol, void** addrp) {
+    if (!symbol || !addrp) return -0x7FFDFFEA;
+    *addrp = nullptr;
+    if (SyscallManager::instance() && SyscallManager::instance()->get_module_loader()) {
+        uintptr_t addr = SyscallManager::instance()->get_module_loader()->dlsym(handle, symbol);
+        if (addr != 0) {
+            *addrp = reinterpret_cast<void*>(addr);
+            return 0;
+        }
+    }
+    // Fallback HLE par nom
+    if (SyscallManager::instance()) {
+        bool ok = false;
+        uintptr_t addr = SyscallManager::instance()->resolve(symbol, &ok);
+        if (ok && addr) {
+            *addrp = reinterpret_cast<void*>(addr);
+            return 0;
+        }
+    }
+    std::cout << "[HLE - sceKernelDlsym] Symbole introuvable dans module " << handle << " : " << symbol << "\n";
+    return -0x7FFDFFFD; // ESRCH
+}
+
+static void* SYSV_ABI hle_sceKernelGetProcParam() {
+    if (SyscallManager::instance() && SyscallManager::instance()->get_module_loader()) {
+        uintptr_t addr = SyscallManager::instance()->get_module_loader()->get_proc_param_address();
+        if (addr) {
+            const uint64_t* qw = reinterpret_cast<const uint64_t*>(addr);
+            if (qw[0] >= 0x38 && qw[6] == 0) {
+                // Chaque valeur pointee est donnee au jeu : une case dediee par champ,
+                // espacees et isolees sur leur propre page (avant, un meme s_zero etait
+                // partage par 5 champs et pouvait deborder sur les globales voisines).
+                alignas(4096) static uint64_t s_values[512] = {};
+                uint64_t& s_heap_size   = s_values[0];
+                uint64_t& s_delayed     = s_values[64];
+                uint64_t& s_extended    = s_values[128];
+                uint64_t& s_initial     = s_values[192];
+                uint64_t& s_max_sys     = s_values[256];
+                uint64_t& s_high_addr   = s_values[320];
+                uint64_t& s_init_size   = s_values[384];
+                s_heap_size = 0x10000000ULL; // 256 MB
+                s_extended  = 1;
+                struct DefaultLibcParam {
+                    uint64_t size;
+                    uint64_t unk08;
+                    uint64_t* heap_size;
+                    uint64_t* delayed_alloc;
+                    uint64_t* extended_alloc;
+                    uint64_t* initial_size;
+                    uint64_t* max_sys_size;
+                    uint64_t  unk38;
+                    uint64_t* high_addr_alloc;
+                    uint64_t  unk48;
+                    uint64_t* init_size;
+                };
+                static DefaultLibcParam s_libc_param{
+                    sizeof(DefaultLibcParam), 0x100000001ULL,
+                    &s_heap_size, &s_delayed, &s_extended, &s_initial, &s_max_sys, 0, &s_high_addr, 0, &s_init_size
+                };
+                alignas(64) static uint64_t s_pp_copy[64]{};
+                size_t copy_qwords = std::min<size_t>(qw[0] / 8, 64);
+                std::memcpy(s_pp_copy, qw, copy_qwords * 8);
+                s_pp_copy[6] = reinterpret_cast<uint64_t>(&s_libc_param);
+                return s_pp_copy;
+            }
+            return reinterpret_cast<void*>(addr);
+        }
+    }
+    static SceProcessParam dummy_pp{ sizeof(SceProcessParam), 0x4942524FU, 0, 0x04508000ULL };
+    return &dummy_pp;
+}
+
+static int SYSV_ABI hle__sceKernelRtldSetApplicationHeapAPI(void** api) {
+    (void)api;
+    return 0;
+}
+
+static int SYSV_ABI hle_sceKernelInternalMemoryGetModuleSegmentInfo(void* info) {
+    (void)info;
+    return -1;
+}
+
+static int SYSV_ABI hle_sceKernelGetModuleList(int* list, size_t numArray, size_t* actualNum) {
+    if (!actualNum) return -0x7FFDFFEA;
+    if (SyscallManager::instance() && SyscallManager::instance()->get_module_loader()) {
+        auto ids = SyscallManager::instance()->get_module_loader()->get_module_ids();
+        *actualNum = ids.size();
+        if (list) {
+            size_t n = std::min(numArray, ids.size());
+            for (size_t i = 0; i < n; ++i) list[i] = ids[i];
+        }
+        return 0;
+    }
+    *actualNum = 0;
+    return 0;
+}
+
+static int SYSV_ABI hle_sceKernelGetModuleInfo(int handle, void* info) {
+    (void)handle;
+    if (!info) return -0x7FFDFFEA;
+    return 0;
+}
+
+static int SYSV_ABI hle_sceKernelGetModuleInfoFromAddr(void* addr, int flags, void* info) {
+    (void)addr; (void)flags; (void)info;
+    return -0x7FFDFFF3;
+}
+
+static int SYSV_ABI hle___elf_phdr_match_addr(void* info, void* addr) {
+    (void)info; (void)addr;
+    return 0;
+}
+
+
+static int SYSV_ABI hle_sceKernelDebugRaiseException(int error, int id) {
+#if defined(_MSC_VER)
+    void* ra = _ReturnAddress();
+#else
+    void* ra = __builtin_return_address(0);
+#endif
+    std::cerr << "\n[HLE - sceKernelDebugRaiseException] Code=0x" << std::hex << error << " id=0x" << id
+              << " RA=" << ra << std::dec << "\n";
+    return 0;
+}
+
+static int SYSV_ABI hle_sceKernelDebugRaiseExceptionOnReleaseMode(int error, int id) {
+#if defined(_MSC_VER)
+    void* ra = _ReturnAddress();
+#else
+    void* ra = __builtin_return_address(0);
+#endif
+    std::cerr << "\n[HLE - sceKernelDebugRaiseExceptionOnReleaseMode] Code=0x" << std::hex << error << " id=0x" << id
+              << " RA=" << ra << std::dec << "\n";
+    return 0;
+}
+
+static void SYSV_ABI hle_exit(int status) {
+    std::cout << "\n[HLE - exit] Le binaire PS4 a demande l'arret du processus. Code de retour : " << status << "\n";
+    std::exit(status);
+}
+
+static void SYSV_ABI hle_abort() {
+#if defined(_MSC_VER)
+    void* ra = _ReturnAddress();
+#else
+    void* ra = __builtin_return_address(0);
+#endif
+    std::cerr << "\n[HLE - abort] Le jeu a appele abort() depuis RA=" << ra << "\n";
+    std::exit(134);
+}
+
+static void SYSV_ABI hle___stack_chk_fail() {
+#if defined(_MSC_VER)
+    void* ret_addr = _ReturnAddress();
+#else
+    void* ret_addr = __builtin_return_address(0);
+#endif
+    std::cerr << "\n[HLE - CRASH] __stack_chk_fail declenche depuis RA=" << ret_addr << " !\n";
+    std::exit(1);
+}
+
+static int* SYSV_ABI hle___error() {
+    return &t_errno;
+}
+
+static int SYSV_ABI hle_getpid() { return 1000; }
+static int SYSV_ABI hle_getpagesize() { return 4096; }
+static int64_t SYSV_ABI hle_sysconf(int name) { (void)name; return 4096; }
+static int SYSV_ABI hle_sigprocmask(int how, const void* set, void* oset) { (void)how; (void)set; (void)oset; return 0; }
+static int SYSV_ABI hle_sigaction(int sig, const void* act, void* oact) { (void)sig; (void)act; (void)oact; return 0; }
+static int SYSV_ABI hle_sigfillset(void* set) { if (set) std::memset(set, 0xFF, 16); return 0; }
+static void* SYSV_ABI hle_signal(int sig, void* func) { (void)sig; (void)func; return nullptr; }
+static int SYSV_ABI hle_raise(int sig) { (void)sig; return 0; }
+static int SYSV_ABI hle_getrusage(int who, void* usage) { (void)who; if (usage) std::memset(usage, 0, 144); return 0; }
+static int SYSV_ABI hle_sceKernelIsNeoMode() { return 0; }
+static int SYSV_ABI hle_sceKernelGetCpumode() { return 0; }
+static int SYSV_ABI hle_sceKernelIsAddressSanitizerEnabled() { return 0; }
+static int SYSV_ABI hle_sceLibcHeapGetTraceInfo(void* info) {
+    // libc.prx ecrit des structures entieres (pas un simple qword) a travers ces pointeurs :
+    // des slots de 8 octets debordaient sur les globales voisines (ex: g_sync_map_mutex)
+    // et faisaient crasher winpthreads selon la disposition du .bss du compilateur.
+    alignas(4096) static uint8_t s_trace_slot0[4096] = {};
+    alignas(4096) static uint8_t s_trace_slot1[4096] = {};
+    if (info) {
+        uint64_t sz = 0;
+        std::memcpy(&sz, info, sizeof(sz));
+        // Le caller remplit info[0] = sizeof(struct) (ex: 32 octets = 0x20).
+        // +0x10 et +0x18 sont des pointeurs écrits par libc.prx même quand le trace est désactivé.
+        if (sz > 16 && sz <= 256) {
+            auto* p = static_cast<uint8_t*>(info);
+            std::memset(p + 16, 0, static_cast<size_t>(sz - 16));
+            if (sz >= 24) {
+                uint64_t ptr0 = reinterpret_cast<uint64_t>(&s_trace_slot0);
+                std::memcpy(p + 16, &ptr0, sizeof(ptr0));
+            }
+            if (sz >= 32) {
+                uint64_t ptr1 = reinterpret_cast<uint64_t>(&s_trace_slot1);
+                std::memcpy(p + 24, &ptr1, sizeof(ptr1));
+            }
+        }
+    }
+    return 0;
+}
+
+// =========================================================================
+// Console & Allocation Fallback (OpenOrbis 2048)
+// =========================================================================
+
+static void* SYSV_ABI hle_malloc(size_t size) { return std::malloc(size); }
+static void SYSV_ABI hle_free(void* ptr) { std::free(ptr); }
+static int SYSV_ABI hle_puts(const char* str) { if (str) std::cout << str << "\n"; return 0; }
+static int SYSV_ABI hle_printf(const char* fmt, ...) { if (fmt) { std::cout << fmt; std::cout.flush(); } return 0; }
+
+// =========================================================================
+// HLE manquants frequents pour Unity PS4 & Mono (SDK 4.50+)
+// =========================================================================
+
+static int SYSV_ABI hle_sceKernelGetCompiledSdkVersion(uint32_t* ver) {
+    if (ver) *ver = 0x04508101;
+    return 0;
+}
+
+struct SceKernelSwVersion {
+    uint64_t size;
+    char     version_string[0x1C];
+    uint32_t version;
+};
+
+static int SYSV_ABI hle_sceKernelGetSystemSwVersion(SceKernelSwVersion* info) {
+    if (!info) return static_cast<int>(0x8002000E); // EFAULT
+    std::memset(info, 0, sizeof(SceKernelSwVersion));
+    info->size = sizeof(SceKernelSwVersion);
+    std::strncpy(info->version_string, "04.508.101", sizeof(info->version_string) - 1);
+    info->version = 0x04508101;
+    return 0;
+}
+
+static int SYSV_ABI hle_sceKernelAvailableFlexibleMemorySize(size_t* size) {
+    if (size) *size = 512ULL * 1024 * 1024; // 512 Mo disponibles
+    return 0;
+}
+
+static int SYSV_ABI hle_sceKernelConfiguredFlexibleMemorySize(size_t* size) {
+    if (size) *size = 512ULL * 1024 * 1024;
+    return 0;
+}
+
+static uint64_t SYSV_ABI hle_sceKernelGetCpuFrequency() {
+    return 1600000000ULL; // 1.6 GHz (CPU Jaguar PS4)
+}
+
+static int SYSV_ABI hle_sceKernelUuidCreate(void* uuid_out) {
+    if (!uuid_out) return static_cast<int>(0x80020016); // EINVAL
+    static uint64_t counter = 0x123456789ABCDEF0ULL;
+    counter += 0x10001;
+    std::memcpy(uuid_out, &counter, 8);
+    std::memcpy(static_cast<uint8_t*>(uuid_out) + 8, &counter, 8);
+    return 0;
+}
+
+static int SYSV_ABI hle_sceKernelGetModuleInfoForUnwind(uintptr_t addr, int flags, void* info) {
+    (void)addr; (void)flags;
+    if (info) std::memset(info, 0, 0x130);
+    return static_cast<int>(0x80020002); // ENOENT (pas de table unwind externe)
+}
+
+static int64_t SYSV_ABI hle_sceKernelGetSanitizerReplaceExternal(uint64_t* info) {
+    // Meme piege que sceLibcHeapGetTraceInfo : la libc ecrit a travers ces pointeurs,
+    // il faut des zones isolees et non des qwords colles a d'autres globales.
+    alignas(4096) static uint8_t s_dummy_slot0[4096] = {};
+    alignas(4096) static uint8_t s_dummy_slot1[4096] = {};
+    if (info && info[0] >= 0x20) {
+        uint32_t* flags = reinterpret_cast<uint32_t*>(&info[1]);
+        flags[1] = 0; // Sanitizer désactivé
+        info[2] = reinterpret_cast<uint64_t>(&s_dummy_slot0);
+        info[3] = reinterpret_cast<uint64_t>(&s_dummy_slot1);
+    }
+    return 0;
+}
+
+// -------------------------------------------------------------------------
+// Enregistrement des symboles HLE de ce module
+// -------------------------------------------------------------------------
+void register_kernel_process(SyscallManager& mgr) {
+    // Objets globaux de donnees (STT_OBJECT)
+    static uint64_t g_stack_chk_guard = 0xDEADBEEFCAFEBABEULL;
+    static const char* g_progname_str = "eboot.bin";
+    static uint64_t g_need_sce_libc   = 1;
+    static const char* g_dummy_env[1] = { nullptr };
+    static const char** g_environ_ptr = g_dummy_env;
+
+    mgr.register_data_symbol("__stack_chk_guard", 0, &g_stack_chk_guard);
+    mgr.register_data_symbol("__progname", 0, &g_progname_str);
+    mgr.register_data_symbol("Need_sceLibcInternal", 0, &g_need_sce_libc);
+    mgr.register_data_symbol("Need_sceLibc", 0, &g_need_sce_libc);
+    mgr.register_data_symbol("environ", 0, &g_environ_ptr);
+    mgr.register_data_symbol("__environ", 0, &g_environ_ptr);
+
+    // Modules, Processus, Signaux & RTLD
+    REG_HLE("sceKernelLoadStartModule", hle_sceKernelLoadStartModule);
+    REG_HLE("sceKernelStopUnloadModule", hle_sceKernelStopUnloadModule);
+    REG_HLE("sceKernelDlsym", hle_sceKernelDlsym);
+    REG_HLE("sceKernelGetModuleList", hle_sceKernelGetModuleList);
+    REG_HLE("sceKernelGetModuleInfo", hle_sceKernelGetModuleInfo);
+    REG_HLE("sceKernelGetModuleInfoFromAddr", hle_sceKernelGetModuleInfoFromAddr);
+    REG_HLE("sceKernelGetProcParam", hle_sceKernelGetProcParam);
+    REG_HLE("_sceKernelRtldSetApplicationHeapAPI", hle__sceKernelRtldSetApplicationHeapAPI);
+    REG_HLE("sceKernelInternalMemoryGetModuleSegmentInfo", hle_sceKernelInternalMemoryGetModuleSegmentInfo);
+    REG_HLE("__elf_phdr_match_addr", hle___elf_phdr_match_addr);
+    REG_HLE("sceKernelDebugRaiseException", hle_sceKernelDebugRaiseException);
+    REG_HLE("sceKernelDebugRaiseExceptionOnReleaseMode", hle_sceKernelDebugRaiseExceptionOnReleaseMode);
+    REG_HLE("sceKernelExitProcess", hle_exit);
+    REG_HLE("sceKernelIsNeoMode", hle_sceKernelIsNeoMode);
+    REG_HLE("sceKernelGetCpumode", hle_sceKernelGetCpumode);
+    REG_HLE("sceKernelIsAddressSanitizerEnabled", hle_sceKernelIsAddressSanitizerEnabled);
+    REG_HLE("sceLibcHeapGetTraceInfo", hle_sceLibcHeapGetTraceInfo);
+    REG_HLE("__stack_chk_fail", hle___stack_chk_fail);
+    REG_HLE("abort", hle_abort);
+    REG_HLE("__error", hle___error);
+    REG_HLE("exit", hle_exit);
+    REG_HLE("_exit", hle_exit);
+    REG_HLE("getpid", hle_getpid);
+    REG_HLE("getpagesize", hle_getpagesize);
+    REG_HLE("sysconf", hle_sysconf);
+    REG_HLE("sigprocmask", hle_sigprocmask);
+    REG_HLE("_sigprocmask", hle_sigprocmask);
+    REG_HLE("sigaction", hle_sigaction);
+    REG_HLE("sigfillset", hle_sigfillset);
+    REG_HLE("signal", hle_signal);
+    REG_HLE("raise", hle_raise);
+    REG_HLE("getrusage", hle_getrusage);
+    REG_HLE("malloc", hle_malloc);
+    REG_HLE("free", hle_free);
+    REG_HLE("printf", hle_printf);
+    REG_HLE("puts", hle_puts);
+    REG_HLE("sceKernelGetModuleInfoForUnwind", hle_sceKernelGetModuleInfoForUnwind);
+    REG_HLE("sceKernelPrintBacktraceWithModuleInfo", hle_sceCommonStubZero);
+    REG_HLE("sceKernelGetCompiledSdkVersion", hle_sceKernelGetCompiledSdkVersion);
+    REG_HLE("sceKernelGetSystemSwVersion", hle_sceKernelGetSystemSwVersion);
+    REG_HLE("sceKernelGetProsperoSystemSwVersion", hle_sceKernelGetSystemSwVersion);
+    REG_HLE("sceKernelAvailableFlexibleMemorySize", hle_sceKernelAvailableFlexibleMemorySize);
+    REG_HLE("sceKernelConfiguredFlexibleMemorySize", hle_sceKernelConfiguredFlexibleMemorySize);
+    REG_HLE("sceKernelGetCpuFrequency", hle_sceKernelGetCpuFrequency);
+    REG_HLE("sceKernelUuidCreate", hle_sceKernelUuidCreate);
+    REG_HLE("sceKernelCheckReachability", hle_sceCommonStubZero);
+    REG_HLE("sceKernelSetProcessProperty", hle_sceCommonStubZero);
+    REG_HLE("sceKernelGetSanitizerNewReplaceExternal", hle_sceKernelGetSanitizerReplaceExternal);
+    REG_HLE("sceKernelGetSanitizerMallocReplaceExternal", hle_sceKernelGetSanitizerReplaceExternal);
+}
+
+} // namespace Kernel

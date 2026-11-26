@@ -7,6 +7,10 @@
 #include <mutex>
 #include <vector>
 #include <iostream>
+#include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <thread>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -32,11 +36,15 @@ bool gcn_is_valid_ptr(uint64_t addr, size_t size) {
     uintptr_t e = b + mbi.RegionSize;
     if (addr + size > e) return false;
     DWORD p = mbi.Protect & 0xFF;
-    if (p == PAGE_READWRITE || p == PAGE_READONLY || p == PAGE_EXECUTE_READ || p == PAGE_EXECUTE_READWRITE) {
+    if ((mbi.Protect & PAGE_GUARD) != 0) return false;
+    if (p == PAGE_READWRITE || p == PAGE_READONLY || p == PAGE_EXECUTE_READ || p == PAGE_EXECUTE_READWRITE ||
+        p == PAGE_WRITECOPY || p == PAGE_EXECUTE_WRITECOPY) {
         s_cache[s_next] = {b, e};
         s_next = (s_next + 1) & 7;
+        return true;
     }
-    return true;
+    // Page commitee mais illisible (PAGE_NOACCESS...) : la lire ferait crasher l'emulateur
+    return false;
 #else
     (void)size;
     return true;
@@ -135,6 +143,8 @@ struct DecodedTex {
 
 static std::mutex g_tex_cache_mutex;
 static std::unordered_map<uint64_t, DecodedTex> g_tex_cache;
+// Incremente a chaque dispatch / draw / invalidation : invalide les caches de sampling par thread
+static std::atomic<uint64_t> g_sample_generation{1};
 
 static inline uint32_t pack_rgba_f(const float rgba[4]) {
     uint32_t r = static_cast<uint32_t>(std::clamp(rgba[0], 0.0f, 1.0f) * 255.0f);
@@ -636,6 +646,7 @@ const uint32_t* GcnVm::get_decoded_texture(const uint32_t tsharp[8], uint32_t& o
 
 void GcnVm::invalidate_texture_range(uint64_t addr, size_t size) {
     if (addr == 0 || size == 0) return;
+    g_sample_generation.fetch_add(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(g_tex_cache_mutex);
     for (auto it = g_tex_cache.begin(); it != g_tex_cache.end(); ) {
         if (it->first >= addr && it->first < addr + size) {
@@ -700,8 +711,18 @@ bool GcnVm::untile_bc_texture(const uint32_t tsharp[8],
 void GcnVm::sample_texture_2d(const uint32_t tsharp[8], float u, float v, float out_rgba[4]) {
     out_rgba[0] = out_rgba[1] = out_rgba[2] = 0.8f;
     out_rgba[3] = 1.0f;
-    uint32_t w = 0, h = 0;
-    const uint32_t* px = get_decoded_texture(tsharp, w, h);
+    // Cache par thread du dernier T# echantillonne : avant, chaque echantillon rappelait
+    // get_decoded_texture(), qui re-decodait TOUTE la texture pour les textures lineaires.
+    struct SampleCache { uint32_t ts[8]; uint64_t gen; const uint32_t* px; uint32_t w, h; };
+    static thread_local SampleCache s_sc{{}, 0, nullptr, 0, 0};
+    const uint64_t gen = g_sample_generation.load(std::memory_order_relaxed);
+    if (s_sc.gen != gen || std::memcmp(s_sc.ts, tsharp, 32) != 0) {
+        s_sc.px = get_decoded_texture(tsharp, s_sc.w, s_sc.h);
+        std::memcpy(s_sc.ts, tsharp, 32);
+        s_sc.gen = gen;
+    }
+    const uint32_t* px = s_sc.px;
+    const uint32_t w = s_sc.w, h = s_sc.h;
     if (!px || w == 0 || h == 0) return;
 
     u = u - std::floor(u);
@@ -719,8 +740,10 @@ void GcnVm::sample_texture_2d(const uint32_t tsharp[8], float u, float v, float 
     auto c10 = px[static_cast<size_t>(y0) * w + x1];
     auto c01 = px[static_cast<size_t>(y1) * w + x0];
     auto c11 = px[static_cast<size_t>(y1) * w + x1];
+    // Interpolation en flottant : (b - a) en uint32 debordait quand b < a (couleurs fausses)
     auto lerp8 = [](uint32_t a, uint32_t b, float t) {
-        return static_cast<uint32_t>(a + (b - a) * t + 0.5f);
+        const float fa = static_cast<float>(a), fb = static_cast<float>(b);
+        return static_cast<uint32_t>(std::clamp(fa + (fb - fa) * t + 0.5f, 0.0f, 255.0f));
     };
     auto ch = [](uint32_t c, int shift) { return (c >> shift) & 0xFFU; };
     uint32_t r = lerp8(lerp8(ch(c00,0), ch(c10,0), ax), lerp8(ch(c01,0), ch(c11,0), ax), ay);
@@ -1684,6 +1707,95 @@ struct GcnThread {
     }
 };
 
+// =========================================================================
+// Pool de threads pour les dispatchs compute (un dispatch a la fois)
+// =========================================================================
+namespace {
+class ComputePool {
+public:
+    static ComputePool& get() {
+        static ComputePool* s_pool = new ComputePool(); // jamais detruit : threads detaches
+        return *s_pool;
+    }
+
+    void parallel_for(uint32_t total, const std::function<void(uint32_t, uint32_t)>& fn) {
+        if (m_workers == 0) { fn(0, total); return; }
+        std::lock_guard<std::mutex> run_lk(m_run_mtx);
+        const uint32_t chunk = std::max<uint32_t>(64U, total / ((m_workers + 1U) * 8U));
+        {
+            std::lock_guard<std::mutex> lk(m_mtx);
+            m_fn = &fn;
+            m_total = total;
+            m_chunk = chunk;
+            m_next.store(0, std::memory_order_relaxed);
+            m_busy = m_workers;
+            ++m_job_id;
+        }
+        m_cv.notify_all();
+        work();
+        std::unique_lock<std::mutex> lk(m_mtx);
+        m_done_cv.wait(lk, [&]() { return m_busy == 0; });
+        m_fn = nullptr;
+    }
+
+private:
+    ComputePool() {
+        unsigned n = std::thread::hardware_concurrency();
+        n = (n > 1) ? (n - 1) : 0;
+        n = std::min(n, 15U);
+        m_workers = n;
+        for (unsigned i = 0; i < n; ++i) {
+            std::thread([this]() { loop(); }).detach();
+        }
+    }
+
+    void work() {
+        for (;;) {
+            const uint32_t b = m_next.fetch_add(m_chunk, std::memory_order_relaxed);
+            if (b >= m_total) break;
+            (*m_fn)(b, std::min(b + m_chunk, m_total));
+        }
+    }
+
+    void loop() {
+        uint64_t seen = 0;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(m_mtx);
+                m_cv.wait(lk, [&]() { return m_job_id != seen; });
+                seen = m_job_id;
+            }
+            work();
+            std::lock_guard<std::mutex> lk(m_mtx);
+            if (--m_busy == 0) m_done_cv.notify_all();
+        }
+    }
+
+    unsigned m_workers = 0;
+    std::mutex m_run_mtx;
+    std::mutex m_mtx;
+    std::condition_variable m_cv;
+    std::condition_variable m_done_cv;
+    const std::function<void(uint32_t, uint32_t)>* m_fn = nullptr;
+    uint32_t m_total = 0;
+    uint32_t m_chunk = 64;
+    std::atomic<uint32_t> m_next{0};
+    unsigned m_busy = 0;
+    uint64_t m_job_id = 0;
+};
+} // namespace
+
+void gpu_parallel_for(uint32_t total, const std::function<void(uint32_t, uint32_t)>& fn) {
+    if (total == 0) return;
+    ComputePool::get().parallel_for(total, fn);
+}
+
+template <typename Fn>
+static void compute_pool_parallel_for(uint32_t total, Fn& fn) {
+    std::function<void(uint32_t, uint32_t)> f = [&fn](uint32_t b, uint32_t e) { fn(b, e); };
+    ComputePool::get().parallel_for(total, f);
+}
+
 void GcnVm::trace_compute_shader(const GpuState& state, uint64_t cs_pc) {
     if (!get_or_compile_shader(cs_pc)) return;
     GcnThread th;
@@ -1713,40 +1825,53 @@ void GcnVm::run_compute_shader(const GpuState& state,
     uint32_t user_sgpr = (rsrc2 >> 1) & 0x1FU;
     if (user_sgpr == 0 || user_sgpr > 15) user_sgpr = 14;
 
-    uint32_t total_threads = tg_x * tg_y * tg_z * ntx * nty * ntz;
-    if (total_threads > 262144U) return; // Garde-fou anti-boucle infinie
+    const uint64_t total64 = static_cast<uint64_t>(tg_x) * tg_y * tg_z * ntx * nty * ntz;
+    if (total64 > 262144U) return; // Garde-fou anti-boucle infinie
+    const uint32_t total_threads = static_cast<uint32_t>(total64);
 
-    static thread_local GcnThread th;
-    for (uint32_t gz = 0; gz < tg_z; ++gz) {
-        for (uint32_t gy = 0; gy < tg_y; ++gy) {
-            for (uint32_t gx = 0; gx < tg_x; ++gx) {
-                for (uint32_t lz = 0; lz < ntz; ++lz) {
-                    for (uint32_t ly = 0; ly < nty; ++ly) {
-                        for (uint32_t lx = 0; lx < ntx; ++lx) {
-                            th.pc = cs_pc;
-                            th.is_ps = false;
-                            th.vs_out = nullptr;
-                            th.ps_out = nullptr;
-                            th.scc = 0;
-                            th.vcc = 0;
-                            th.exec = 1;
-                            th.trace_en = false;
-                            for (int i = 0; i < 16; ++i) {
-                                th.sgpr[i] = state.sh_regs[SH_SPI_SHADER_USER_DATA_CS0 + i];
-                            }
-                            th.sgpr[user_sgpr] = gx;
-                            if (user_sgpr + 1 < 104) th.sgpr[user_sgpr + 1] = gy;
-                            if (user_sgpr + 2 < 104) th.sgpr[user_sgpr + 2] = gz;
-                            th.vgpr[0] = lx;
-                            th.vgpr[1] = ly;
-                            th.vgpr[2] = lz;
-                            th.run(4096);
-                        }
-                    }
-                }
-            }
+    uint32_t user_regs[16];
+    for (int i = 0; i < 16; ++i) user_regs[i] = state.sh_regs[SH_SPI_SHADER_USER_DATA_CS0 + i];
+    g_sample_generation.fetch_add(1, std::memory_order_relaxed);
+
+    const uint32_t per_group = ntx * nty * ntz;
+    // Execute les invocations [begin, end) : index lineaire -> (groupe, thread local)
+    auto run_range = [&](uint32_t begin, uint32_t end) {
+        static thread_local GcnThread th;
+        for (uint32_t idx = begin; idx < end; ++idx) {
+            const uint32_t g  = idx / per_group;
+            const uint32_t l  = idx % per_group;
+            const uint32_t gx = g % tg_x;
+            const uint32_t gy = (g / tg_x) % tg_y;
+            const uint32_t gz = g / (tg_x * tg_y);
+            const uint32_t lx = l % ntx;
+            const uint32_t ly = (l / ntx) % nty;
+            const uint32_t lz = l / (ntx * nty);
+            th.pc = cs_pc;
+            th.is_ps = false;
+            th.vs_out = nullptr;
+            th.ps_out = nullptr;
+            th.scc = 0;
+            th.vcc = 0;
+            th.exec = 1;
+            th.trace_en = false;
+            std::memcpy(th.sgpr, user_regs, sizeof(user_regs));
+            th.sgpr[user_sgpr] = gx;
+            if (user_sgpr + 1 < 104) th.sgpr[user_sgpr + 1] = gy;
+            if (user_sgpr + 2 < 104) th.sgpr[user_sgpr + 2] = gz;
+            th.vgpr[0] = lx;
+            th.vgpr[1] = ly;
+            th.vgpr[2] = lz;
+            th.run(4096);
         }
+    };
+
+    // Les invocations sont independantes (la VM n'emule ni LDS ni barrieres) : on les
+    // repartit sur tous les coeurs. Avant, tout tournait sur un seul thread.
+    if (total_threads < 512U) {
+        run_range(0, total_threads);
+        return;
     }
+    compute_pool_parallel_for(total_threads, run_range);
 }
 
 VsOutput GcnVm::run_vertex_shader(const GpuState& state,

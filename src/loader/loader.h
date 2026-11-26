@@ -30,6 +30,10 @@ struct LoadedModule {
     bool      initialized       = false;
     uintptr_t elf_header_offset = 0;
     uintptr_t base_address      = 0;
+    // Decalage a ajouter aux adresses virtuelles ELF (p_vaddr, r_offset, st_value, d_ptr...).
+    // = base_address - min_vaddr. Vaut base_address pour les PRX / eboot a vaddr 0, mais
+    // differe pour les executables ET_SCE_EXEC lies a une adresse absolue (ex: 0x400000).
+    uintptr_t load_bias         = 0;
     uintptr_t entry_point       = 0;
     size_t    total_size        = 0;
     uintptr_t proc_param_addr   = 0;

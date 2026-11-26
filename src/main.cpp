@@ -1,5 +1,6 @@
 #include "kernel/memory.h"
 #include "kernel/syscalls.h"
+#include "kernel/profiler.h"
 #include "loader/loader.h"
 #include <iostream>
 #include <fstream>
@@ -125,6 +126,16 @@ static LONG WINAPI crash_handler(EXCEPTION_POINTERS* ep) {
             std::cerr << " (" << m->name << "+0x" << std::hex << (ep->ContextRecord->Rip - m->base_address) << std::dec << ")";
         }
     }
+    {
+        HMODULE host_mod = nullptr;
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCSTR>(ep->ContextRecord->Rip), &host_mod) && host_mod) {
+            char mod_path[MAX_PATH] = {};
+            GetModuleFileNameA(host_mod, mod_path, MAX_PATH);
+            std::cerr << " [host: " << mod_path << "+0x" << std::hex
+                      << (ep->ContextRecord->Rip - reinterpret_cast<uintptr_t>(host_mod)) << std::dec << "]";
+        }
+    }
     std::cerr << "\n";
     MEMORY_BASIC_INFORMATION mbi_rip{};
     if (ep->ContextRecord->Rip >= 0x10000 &&
@@ -151,6 +162,11 @@ static LONG WINAPI crash_handler(EXCEPTION_POINTERS* ep) {
     std::cerr << "  R12 / R14 / R15  : 0x" << std::hex << ep->ContextRecord->R12
               << " / 0x" << ep->ContextRecord->R14
               << " / 0x" << ep->ContextRecord->R15 << std::dec << "\n";
+    std::cerr << "  R8 / R9 / R10    : 0x" << std::hex << ep->ContextRecord->R8
+              << " / 0x" << ep->ContextRecord->R9
+              << " / 0x" << ep->ContextRecord->R10 << std::dec << "\n";
+    std::cerr << "  R11 / R13        : 0x" << std::hex << ep->ContextRecord->R11
+              << " / 0x" << ep->ContextRecord->R13 << std::dec << "\n";
     auto try_str = [&](const char* lbl, uint64_t ptr) {
         MEMORY_BASIC_INFORMATION mbi{};
         if (ptr >= 0x10000 && VirtualQuery(reinterpret_cast<const void*>(ptr), &mbi, sizeof(mbi)) &&
@@ -171,9 +187,21 @@ static LONG WINAPI crash_handler(EXCEPTION_POINTERS* ep) {
     uint64_t* sp = reinterpret_cast<uint64_t*>(ep->ContextRecord->Rsp);
     MEMORY_BASIC_INFORMATION mbi_sp{};
     if (sp && VirtualQuery(sp, &mbi_sp, sizeof(mbi_sp)) && mbi_sp.State == MEM_COMMIT) {
-        for (int i = 0; i < 16; ++i) {
+        const size_t max_q = (reinterpret_cast<uintptr_t>(mbi_sp.BaseAddress) + mbi_sp.RegionSize -
+                              reinterpret_cast<uintptr_t>(sp)) / 8;
+        for (int i = 0; i < 48 && static_cast<size_t>(i) < max_q; ++i) {
             std::cerr << "  [RSP+" << std::setw(2) << std::setfill('0') << std::hex << (i * 8) << "] : 0x"
-                      << sp[i] << "\n";
+                      << sp[i];
+            HMODULE sm = nullptr;
+            if (sp[i] >= 0x10000 &&
+                GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   reinterpret_cast<LPCSTR>(sp[i]), &sm) && sm) {
+                char mp[MAX_PATH] = {};
+                GetModuleFileNameA(sm, mp, MAX_PATH);
+                const char* base = std::strrchr(mp, '\\');
+                std::cerr << " (" << (base ? base + 1 : mp) << "+0x" << (sp[i] - reinterpret_cast<uintptr_t>(sm)) << ")";
+            }
+            std::cerr << std::dec << "\n";
         }
     }
     std::cerr << "=====================================================\n";
@@ -599,6 +627,7 @@ int main(int argc, char** argv) {
     Kernel::SyscallManager::set_main_thread_stack(stack_base, STACK_SIZE);
     Kernel::restore_current_tcb_fs();
 
+    Kernel::start_sampling_profiler_if_requested();
     int exit_code = run_ps4_binary(vm, loader.get_entry_point(), ps4_sp - 32, args_ptr);
 
 #ifdef _WIN32
