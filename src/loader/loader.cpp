@@ -251,6 +251,7 @@ LoadedModule* ElfLoader::load_single_file(const std::string& filepath, bool as_p
     }
 
     mod->base_address = reinterpret_cast<uintptr_t>(allocated_memory);
+    mod->load_bias = is_relocatable ? (mod->base_address - min_vaddr) : 0;
     m_vm.set_region_name(mod->base_address, mod->total_size, mod->name.c_str());
 
     if (mod->is_prx) {
@@ -265,7 +266,7 @@ LoadedModule* ElfLoader::load_single_file(const std::string& filepath, bool as_p
         const auto& phdr = mod->phdrs[i];
 
         if (phdr.p_type == PT_LOAD || phdr.p_type == PT_SCE_RELRO) {
-            uintptr_t dest_addr = is_relocatable ? (mod->base_address + phdr.p_vaddr - min_vaddr) : phdr.p_vaddr;
+            uintptr_t dest_addr = is_relocatable ? (mod->load_bias + phdr.p_vaddr) : phdr.p_vaddr;
             uint64_t src_offset = phdr.p_offset;
             uint64_t src_filesz = phdr.p_filesz;
 
@@ -302,23 +303,23 @@ LoadedModule* ElfLoader::load_single_file(const std::string& filepath, bool as_p
                 );
             }
         } else if (phdr.p_type == PT_TLS) {
-            mod->tls_image_addr = is_relocatable ? (mod->base_address + phdr.p_vaddr - min_vaddr) : phdr.p_vaddr;
+            mod->tls_image_addr = is_relocatable ? (mod->load_bias + phdr.p_vaddr) : phdr.p_vaddr;
             mod->tls_filesz     = phdr.p_filesz;
             mod->tls_memsz      = phdr.p_memsz;
             mod->tls_align      = phdr.p_align ? phdr.p_align : 16;
         } else if (phdr.p_type == PT_SCE_PROCPARAM) {
-            mod->proc_param_addr = is_relocatable ? (mod->base_address + phdr.p_vaddr - min_vaddr) : phdr.p_vaddr;
+            mod->proc_param_addr = is_relocatable ? (mod->load_bias + phdr.p_vaddr) : phdr.p_vaddr;
             const auto* proc_param = reinterpret_cast<const SceProcessParam*>(mod->proc_param_addr);
             if (proc_param->size >= sizeof(SceProcessParam)) {
                 std::cout << "[ELF Loader] Segment PT_SCE_PROCPARAM detecte. SDK Version: 0x"
                           << std::hex << proc_param->sdk_version << std::dec << "\n";
             }
         } else if (phdr.p_type == PT_SCE_MODULE_PARAM) {
-            mod->module_param_addr = is_relocatable ? (mod->base_address + phdr.p_vaddr - min_vaddr) : phdr.p_vaddr;
+            mod->module_param_addr = is_relocatable ? (mod->load_bias + phdr.p_vaddr) : phdr.p_vaddr;
         }
     }
 
-    mod->entry_point = is_relocatable ? (mod->base_address + ehdr->e_entry - min_vaddr) : ehdr->e_entry;
+    mod->entry_point = is_relocatable ? (mod->load_bias + ehdr->e_entry) : ehdr->e_entry;
     parse_dynamic_section(*mod);
 
     std::string key = canonical_mod_key(mod->name);
@@ -397,7 +398,7 @@ bool ElfLoader::parse_dynamic_section(LoadedModule& mod) {
         size_t offset_in_dynlib = dynamic_phdr->p_offset - dynlib_phdr->p_offset;
         dyn_entries = reinterpret_cast<const Elf64_Dyn*>(mod.dynlib_data.data() + offset_in_dynlib);
     } else {
-        dyn_entries = reinterpret_cast<const Elf64_Dyn*>(mod.base_address + dynamic_phdr->p_vaddr);
+        dyn_entries = reinterpret_cast<const Elf64_Dyn*>(mod.load_bias + dynamic_phdr->p_vaddr);
     }
 
     if (!dyn_entries) return false;
@@ -406,7 +407,7 @@ bool ElfLoader::parse_dynamic_section(LoadedModule& mod) {
         if (!mod.dynlib_data.empty() && val < mod.dynlib_data.size()) {
             return reinterpret_cast<uintptr_t>(mod.dynlib_data.data() + val);
         }
-        return mod.base_address + val;
+        return mod.load_bias + val;
     };
 
     // Passe 1 : adresses des tables
@@ -415,32 +416,32 @@ bool ElfLoader::parse_dynamic_section(LoadedModule& mod) {
         if (dyn.d_tag == DT_NULL) break;
 
         switch (dyn.d_tag) {
-            case DT_RELA:            mod.rela_addr = mod.base_address + dyn.d_un.d_ptr; break;
+            case DT_RELA:            mod.rela_addr = mod.load_bias + dyn.d_un.d_ptr; break;
             case DT_RELASZ:          mod.rela_size = dyn.d_un.d_val; break;
             case DT_RELAENT:         mod.rela_ent = dyn.d_un.d_val; break;
             case DT_SCE_RELA:        mod.rela_addr = resolve_dl_ptr(dyn.d_un.d_ptr); break;
             case DT_SCE_RELASZ:      mod.rela_size = dyn.d_un.d_val; break;
             case DT_SCE_RELAENT:     mod.rela_ent = dyn.d_un.d_val; break;
 
-            case DT_JMPREL:          mod.jmprel_addr = mod.base_address + dyn.d_un.d_ptr; break;
+            case DT_JMPREL:          mod.jmprel_addr = mod.load_bias + dyn.d_un.d_ptr; break;
             case DT_PLTRELSZ:        mod.jmprel_size = dyn.d_un.d_val; break;
             case DT_SCE_JMPREL:      mod.jmprel_addr = resolve_dl_ptr(dyn.d_un.d_ptr); break;
             case DT_SCE_PLTRELSZ:    mod.jmprel_size = dyn.d_un.d_val; break;
 
-            case DT_SYMTAB:          mod.symtab_addr = mod.base_address + dyn.d_un.d_ptr; break;
+            case DT_SYMTAB:          mod.symtab_addr = mod.load_bias + dyn.d_un.d_ptr; break;
             case DT_SCE_SYMTAB:      mod.symtab_addr = resolve_dl_ptr(dyn.d_un.d_ptr); break;
 
-            case DT_STRTAB:          mod.strtab_addr = mod.base_address + dyn.d_un.d_ptr; break;
+            case DT_STRTAB:          mod.strtab_addr = mod.load_bias + dyn.d_un.d_ptr; break;
             case DT_SCE_STRTAB:      mod.strtab_addr = resolve_dl_ptr(dyn.d_un.d_ptr); break;
 
             case DT_STRSZ:
             case DT_SCE_STRSZ:       mod.strtab_size = dyn.d_un.d_val; break;
 
-            case DT_INIT:            if (dyn.d_un.d_ptr) mod.init_addr = mod.base_address + dyn.d_un.d_ptr; break;
-            case DT_FINI:            if (dyn.d_un.d_ptr) mod.fini_addr = mod.base_address + dyn.d_un.d_ptr; break;
-            case DT_INIT_ARRAY:      if (dyn.d_un.d_ptr) mod.init_array_addr = mod.base_address + dyn.d_un.d_ptr; break;
+            case DT_INIT:            if (dyn.d_un.d_ptr) mod.init_addr = mod.load_bias + dyn.d_un.d_ptr; break;
+            case DT_FINI:            if (dyn.d_un.d_ptr) mod.fini_addr = mod.load_bias + dyn.d_un.d_ptr; break;
+            case DT_INIT_ARRAY:      if (dyn.d_un.d_ptr) mod.init_array_addr = mod.load_bias + dyn.d_un.d_ptr; break;
             case DT_INIT_ARRAYSZ:    mod.init_array_sz = dyn.d_un.d_val; break;
-            case DT_PREINIT_ARRAY:   if (dyn.d_un.d_ptr) mod.preinit_array_addr = mod.base_address + dyn.d_un.d_ptr; break;
+            case DT_PREINIT_ARRAY:   if (dyn.d_un.d_ptr) mod.preinit_array_addr = mod.load_bias + dyn.d_un.d_ptr; break;
             case DT_PREINIT_ARRAYSZ: mod.preinit_array_sz = dyn.d_un.d_val; break;
             default: break;
         }
@@ -490,7 +491,7 @@ void ElfLoader::collect_exports(LoadedModule& mod, Kernel::SyscallManager& sysca
             (dynamic_phdr->p_offset + dynamic_phdr->p_filesz) <= (dynlib_phdr->p_offset + dynlib_phdr->p_filesz)) {
             dyn_entries = reinterpret_cast<const Elf64_Dyn*>(mod.dynlib_data.data() + (dynamic_phdr->p_offset - dynlib_phdr->p_offset));
         } else {
-            dyn_entries = reinterpret_cast<const Elf64_Dyn*>(mod.base_address + dynamic_phdr->p_vaddr);
+            dyn_entries = reinterpret_cast<const Elf64_Dyn*>(mod.load_bias + dynamic_phdr->p_vaddr);
         }
         if (dyn_entries) {
             for (size_t i = 0; i < count; ++i) {
@@ -516,7 +517,7 @@ void ElfLoader::collect_exports(LoadedModule& mod, Kernel::SyscallManager& sysca
         if (sym.st_shndx == 0 || sym.st_name == 0) continue;
 
         const char* sym_name = strtab + sym.st_name;
-        uintptr_t vaddr = mod.base_address + sym.st_value;
+        uintptr_t vaddr = mod.load_bias + sym.st_value;
         uint64_t nid = decode_ps4_b64_nid(sym_name);
         if (nid == 0) nid = compute_ps4_nid(sym_name);
 
@@ -547,14 +548,14 @@ bool ElfLoader::process_rela_table(LoadedModule& mod, uintptr_t table_addr, size
         Elf64_Word type = ELF64_R_TYPE(rela.r_info);
         Elf64_Word sym_idx = ELF64_R_SYM(rela.r_info);
 
-        uintptr_t target_patch_addr = mod.base_address + rela.r_offset;
+        uintptr_t target_patch_addr = mod.load_bias + rela.r_offset;
 
         switch (type) {
             case R_X86_64_NONE:
                 break;
 
             case R_X86_64_RELATIVE: {
-                uint64_t val = mod.base_address + rela.r_addend;
+                uint64_t val = mod.load_bias + rela.r_addend;
                 *reinterpret_cast<uint64_t*>(target_patch_addr) = val;
                 break;
             }
@@ -564,7 +565,7 @@ bool ElfLoader::process_rela_table(LoadedModule& mod, uintptr_t table_addr, size
                 if (symtab && sym_idx > 0) {
                     const auto& sym = symtab[sym_idx];
                     if (sym.st_shndx != 0) {
-                        *reinterpret_cast<uint64_t*>(target_patch_addr) = mod.base_address + sym.st_value;
+                        *reinterpret_cast<uint64_t*>(target_patch_addr) = mod.load_bias + sym.st_value;
                         resolved_count++;
                     } else if (strtab) {
                         const char* sym_name = strtab + sym.st_name;
@@ -586,7 +587,7 @@ bool ElfLoader::process_rela_table(LoadedModule& mod, uintptr_t table_addr, size
                 if (symtab && sym_idx > 0) {
                     const auto& sym = symtab[sym_idx];
                     if (sym.st_shndx != 0) {
-                        uint64_t val = mod.base_address + sym.st_value + rela.r_addend;
+                        uint64_t val = mod.load_bias + sym.st_value + rela.r_addend;
                         *reinterpret_cast<uint64_t*>(target_patch_addr) = val;
                         resolved_count++;
                     } else if (strtab) {
@@ -610,7 +611,7 @@ bool ElfLoader::process_rela_table(LoadedModule& mod, uintptr_t table_addr, size
                     const auto& sym = symtab[sym_idx];
                     uintptr_t sym_addr = 0;
                     if (sym.st_shndx != 0) {
-                        sym_addr = mod.base_address + sym.st_value;
+                        sym_addr = mod.load_bias + sym.st_value;
                     } else if (strtab) {
                         sym_addr = syscalls.resolve(strtab + sym.st_name);
                     }

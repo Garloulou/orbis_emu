@@ -1,0 +1,61 @@
+// =========================================================================
+// libSceSystemService : etat systeme, parametres, evenements
+// =========================================================================
+
+#include "kernel/hle/hle_internal.h"
+
+namespace Kernel {
+
+static int SYSV_ABI hle_sceSystemServiceHideSplashScreen() {
+    std::cout << "[HLE - sceSystemServiceHideSplashScreen] Ecran de demarrage masque.\n";
+    return 0;
+}
+static int SYSV_ABI hle_sceSystemServiceGetStatus(void* status) {
+    if (status) std::memset(status, 0, 16);
+    return 0;
+}
+static int SYSV_ABI hle_sceSystemServiceReceiveEvent(void* ev) {
+    if (ev) std::memset(ev, 0, 8192);
+    return -0x7F5EFFFB; // SCE_SYSTEM_SERVICE_ERROR_NO_EVENT (0x80A10005)
+}
+static int SYSV_ABI hle_sceSystemServiceGetDisplaySafeAreaInfo(float* info) {
+    if (info) *info = 1.0f;
+    return 0;
+}
+static int SYSV_ABI hle_sceSystemServiceParamGetInt(int paramId, int32_t* val) {
+    if (!val) return -0x7F5EFFFE;
+    switch (paramId) {
+        case 1:    *val = 1; break;    // LANG: ENGLISH_US
+        case 2:    *val = 2; break;    // DATE_FORMAT: DDMMYYYY
+        case 3:    *val = 1; break;    // TIME_FORMAT: 24h
+        case 4:    *val = 60; break;   // TIME_ZONE (minutes)
+        case 5:    *val = 0; break;    // SUMMERTIME
+        case 1000: *val = 1; break;    // ENTER_BUTTON_ASSIGN: CROSS (etait a tort sur l'id 2)
+        default:   *val = 0; break;
+    }
+    return 0;
+}
+
+static int SYSV_ABI hle_sceSystemServiceGetRenderingMode() {
+    return 0; // 1080p standard
+}
+
+// -------------------------------------------------------------------------
+// Enregistrement des symboles HLE de ce module
+// -------------------------------------------------------------------------
+void register_sce_systemservice(SyscallManager& mgr) {
+    REG_HLE("sceSystemServiceHideSplashScreen", hle_sceSystemServiceHideSplashScreen);
+    REG_HLE("sceSystemServiceGetStatus", hle_sceSystemServiceGetStatus);
+    REG_HLE("sceSystemServiceReceiveEvent", hle_sceSystemServiceReceiveEvent);
+    REG_HLE("sceSystemServiceGetDisplaySafeAreaInfo", hle_sceSystemServiceGetDisplaySafeAreaInfo);
+    REG_HLE("sceSystemServiceParamGetInt", hle_sceSystemServiceParamGetInt);
+    REG_HLE("sceSystemServiceLoadExec", hle_sceCommonStubZero);
+    REG_HLE("sceSystemServiceReportAbnormalTermination", hle_sceCommonStubZero);
+    REG_HLE("sceSystemServiceDisablePersonalEyeToEyeDistanceSetting", hle_sceCommonStubZero);
+    REG_HLE("sceSystemServiceEnablePersonalEyeToEyeDistanceSetting", hle_sceCommonStubZero);
+    REG_HLE("sceSystemServiceGetStatus", hle_sceSystemServiceGetStatus);
+    REG_HLE("sceSystemServiceGetRenderingMode", hle_sceSystemServiceGetRenderingMode);
+    REG_HLE("sceSystemServiceReportAbnormalTermination", hle_sceCommonStubZero);
+}
+
+} // namespace Kernel

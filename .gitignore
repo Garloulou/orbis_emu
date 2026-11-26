@@ -13,6 +13,21 @@ build/
 *.bin
 ROMS*/
 Extracted/
+# Jeux / homebrews de test : jamais dans le depot (contenu protege, plusieurs Go)
+RomJeu/
+RomTestHomebrew/
+Rom*/
+*.psarc
+*.qar
+*.prx
+*.sprx
+*.plt
+_emu_vfs/
+# Python
+__pycache__/
+*.pyc
+# Config locale du launcher (chemins de la machine)
+Launcher/launcher_config.json
 .DS_Store
 Thumbs.db
 pkg_cache/

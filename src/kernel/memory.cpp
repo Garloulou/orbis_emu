@@ -177,8 +177,19 @@ void* VirtualMemoryManager::allocate_aligned(uintptr_t preferred_addr, size_t si
             if (ptr) alloc_base = reinterpret_cast<uintptr_t>(ptr);
         }
         if (!ptr && fixed) {
+            // MAP_FIXED sur une zone deja commitee : on ne la reprend que si elle appartient
+            // a l'invite (region suivie par le VMM). Sinon c'est de la memoire de l'emulateur
+            // (tas, DLL, piles...) : la re-proteger/ecraser corromprait l'hote.
+            bool owned_by_guest = false;
+            for (const auto& entry : m_regions) {
+                if (preferred_addr >= entry.start && preferred_addr + aligned_size <= entry.end) {
+                    owned_by_guest = true;
+                    break;
+                }
+            }
             MEMORY_BASIC_INFORMATION mbi = {};
-            if (VirtualQuery(reinterpret_cast<LPCVOID>(preferred_addr), &mbi, sizeof(mbi)) &&
+            if (owned_by_guest &&
+                VirtualQuery(reinterpret_cast<LPCVOID>(preferred_addr), &mbi, sizeof(mbi)) &&
                 mbi.State == MEM_COMMIT && mbi.RegionSize >= aligned_size) {
                 DWORD oldp = 0;
                 if (VirtualProtect(reinterpret_cast<LPVOID>(preferred_addr), aligned_size, win_prot, &oldp)) {
@@ -428,7 +439,18 @@ bool VirtualMemoryManager::free(void* addr, size_t size) {
 
         // FIX #3 : O(1) lookup via map
         auto map_it = m_region_by_start.find(raw);
-        if (map_it != m_region_by_start.end() && map_it->second < m_regions.size()) {
+        if (map_it == m_region_by_start.end() || map_it->second >= m_regions.size()) {
+            // Adresse non allouee par le VMM (tas de l'emulateur, pile, DLL, ou milieu d'une region) :
+            // un munmap du jeu ne doit JAMAIS liberer de la memoire hote (VirtualFree MEM_RELEASE
+            // detruisait le tas et faisait crasher l'emulateur plus tard).
+            bool inside_guest_region = false;
+            for (const auto& r : m_regions) {
+                if (raw >= r.start && raw < r.end) { inside_guest_region = true; break; }
+            }
+            // Milieu d'une region invite : comme avant (VirtualFree echouait), on ne libere rien.
+            return inside_guest_region;
+        }
+        {
             size_t idx = map_it->second;
             auto& region = m_regions[idx];
             size_t tracked_size = region.end - region.start;

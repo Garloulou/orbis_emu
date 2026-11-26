@@ -1,6 +1,12 @@
 cmake_minimum_required(VERSION 3.20)
 project(orbis_emu LANGUAGES CXX)
 
+# Sans type de build, GCC/MinGW compile en -O0 (aucune optimisation) : l'emulateur
+# etait plusieurs fois plus lent. Par defaut : optimise + symboles (pour le profileur).
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Type de build" FORCE)
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -15,6 +21,9 @@ else()
     endif()
 endif()
 
+# Modules HLE : un fichier par librairie PS4 (libkernel = kernel_*, Sce* = sce_*)
+file(GLOB ORBIS_HLE_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/kernel/hle/*.cpp)
+
 add_executable(orbis_emu
     src/main.cpp
     src/kernel/memory.cpp
@@ -24,7 +33,8 @@ add_executable(orbis_emu
     src/kernel/gcn_vm.cpp
     src/kernel/videodec.cpp
     src/kernel/syscalls.cpp
-    src/kernel/syscalls_sce.cpp
+    src/kernel/profiler.cpp
+    ${ORBIS_HLE_SOURCES}
     src/loader/loader.cpp
 )
 
