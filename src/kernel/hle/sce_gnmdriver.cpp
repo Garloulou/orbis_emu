@@ -181,12 +181,14 @@ static int32_t SYSV_ABI hle_sceGnmDriverTraceInProgress() { return 0; }
 static int32_t SYSV_ABI hle_sceGnmIsUserPaEnabled() { return 0; }
 static uint32_t SYSV_ABI hle_sceGnmLogicalCuIndexToPhysicalCuIndex(uint32_t cu) { return cu; }
 static uint32_t SYSV_ABI hle_sceGnmLogicalCuMaskToPhysicalCuMask(uint32_t mask) { return mask; }
-static int32_t SYSV_ABI hle_sceGnmMapComputeQueue(uint32_t* vqueueId, uint32_t pipeId, uint32_t queueId,
-                                                  void* ringBaseAddr, uint32_t ringSizeInDW, void* readPtrAddr) {
-    (void)pipeId; (void)queueId; (void)ringBaseAddr; (void)ringSizeInDW; (void)readPtrAddr;
-    static uint32_t s_vq = 1;
-    if (vqueueId) *vqueueId = s_vq++;
-    return 0;
+// Sur PS4, sceGnmMapComputeQueue(globalPipeId, queueId, ringBaseAddr, ringSizeInDW, readPtrAddr)
+// retourne directement le vqueueId (>= 1) dans EAX (ou erreur < 0), sans pointeur de sortie en 1er arg.
+static int32_t SYSV_ABI hle_sceGnmMapComputeQueue(uint32_t globalPipeId, uint32_t queueId,
+                                                  void* ringBaseAddr, uint32_t ringSizeInDW,
+                                                  void* readPtrAddr) {
+    (void)globalPipeId; (void)queueId; (void)ringBaseAddr; (void)ringSizeInDW; (void)readPtrAddr;
+    static std::atomic<uint32_t> s_vq{1};
+    return static_cast<int32_t>(s_vq.fetch_add(1, std::memory_order_relaxed));
 }
 static int32_t SYSV_ABI hle_sceGnmCreateWorkloadStream(const char* name, uint32_t* workloadStream) {
     (void)name;
