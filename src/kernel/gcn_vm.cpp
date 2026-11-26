@@ -282,14 +282,19 @@ const uint32_t* GcnVm::get_decoded_texture(const uint32_t tsharp[8], uint32_t& o
 
     if (base_addr == 0 || width == 0 || height == 0 || width > 16384 || height > 16384) return nullptr;
 
-    std::lock_guard<std::mutex> lock(g_tex_cache_mutex);
-    auto it = g_tex_cache.find(base_addr);
-    if (it == g_tex_cache.end() || it->second.width != width || it->second.height != height || it->second.dfmt != dfmt) {
+    // FIX #1 : clé incluant swizzle + tile_mode (evite les collisions entre T# differents)
+    const uint32_t dst_sel = tsharp[3] & 0xFFFU;
+    const bool is_linear = (tile_mode == 8 || tile_mode == 31);
+
+    // Textures lineaires = dynamiques (frames video, RT) -> pas de cache
+    if (is_linear) {
+        static thread_local DecodedTex s_linear;
         DecodedTex dt;
         dt.width = width; dt.height = height; dt.dfmt = dfmt; dt.tile = tile_mode;
         dt.pixels.resize(static_cast<size_t>(width) * height, 0xFFCCCCCCU);
 
-        if (dfmt == 19 || dfmt == 20 || dfmt == 21 || dfmt == 35 || dfmt == 36 || dfmt == 37) {
+        // BC1/BC3 uniquement dans le fallback CPU (BC2/BC5/BC7 -> untile_bc_texture)
+        if (dfmt == 19 || dfmt == 21 || dfmt == 35 || dfmt == 37) {
             bool is_bc1 = (dfmt == 19 || dfmt == 35);
             bool is_bc3 = (dfmt == 21 || dfmt == 37);
             uint32_t bpitch = (pitch + 3U) >> 2;
@@ -419,7 +424,157 @@ const uint32_t* GcnVm::get_decoded_texture(const uint32_t tsharp[8], uint32_t& o
                 }
             }
         }
-        it = g_tex_cache.insert_or_assign(base_addr, std::move(dt)).first;
+        s_linear = std::move(dt);
+        out_w = s_linear.width;
+        out_h = s_linear.height;
+        return s_linear.pixels.data();
+    }
+
+    // Texture tilee : cache avec cle incluant swizzle
+    const uint64_t key = base_addr
+                       ^ (static_cast<uint64_t>(dst_sel) << 48)
+                       ^ (static_cast<uint64_t>(tile_mode & 0x1F) << 60);
+
+    std::lock_guard<std::mutex> lock(g_tex_cache_mutex);
+    auto it = g_tex_cache.find(key);
+    if (it == g_tex_cache.end() || it->second.width != width ||
+        it->second.height != height || it->second.dfmt != dfmt) {
+        DecodedTex dt;
+        dt.width = width; dt.height = height; dt.dfmt = dfmt; dt.tile = tile_mode;
+        dt.pixels.resize(static_cast<size_t>(width) * height, 0xFFCCCCCCU);
+
+        // FIX #2 : BC1/BC3 uniquement. BC2/BC5/BC7 -> untile_bc_texture (GPU).
+        if (dfmt == 19 || dfmt == 21 || dfmt == 35 || dfmt == 37) {
+            bool is_bc1 = (dfmt == 19 || dfmt == 35);
+            bool is_bc3 = (dfmt == 21 || dfmt == 37);
+            uint32_t bpitch = (pitch + 3U) >> 2;
+            uint32_t bpp = is_bc1 ? 8U : 16U;
+            uint32_t bw = (width + 3U) >> 2;
+            uint32_t bh = (height + 3U) >> 2;
+            for (uint32_t by = 0; by < bh; ++by) {
+                for (uint32_t bx = 0; bx < bw; ++bx) {
+                    uint64_t ptr = base_addr + ps4_tiled_byte_offset(bx, by, bpitch, bh, bpp * 8U, tile_mode);
+                    if (!gcn_is_valid_ptr(ptr, bpp)) continue;
+                    const uint8_t* blk = reinterpret_cast<const uint8_t*>(ptr);
+                    uint32_t base_y = by << 2;
+                    uint32_t base_x = bx << 2;
+                    uint32_t max_ly = std::min(4U, height - base_y);
+                    uint32_t max_lx = std::min(4U, width - base_x);
+                    for (uint32_t ly = 0; ly < max_ly; ++ly) {
+                        uint32_t* row = &dt.pixels[static_cast<size_t>(base_y + ly) * width + base_x];
+                        for (uint32_t lx = 0; lx < max_lx; ++lx) {
+                            float tmp[4];
+                            if (is_bc1) decode_bc1_block(blk, lx, ly, tmp);
+                            else if (is_bc3) decode_bc3_block(blk, lx, ly, tmp);
+                            else decode_bc1_block(blk + 8, lx, ly, tmp);
+                            row[lx] = pack_rgba_f(tmp);
+                        }
+                    }
+                }
+            }
+        } else if (dfmt == 10) {
+            uint32_t sel[4] = {
+                tsharp[3] & 7U, (tsharp[3] >> 3) & 7U,
+                (tsharp[3] >> 6) & 7U, (tsharp[3] >> 9) & 7U
+            };
+            bool default_swizzle = (sel[0] == 4 && sel[1] == 5 && sel[2] == 6 && sel[3] == 7) ||
+                                   (sel[0] == 0 && sel[1] == 0 && sel[2] == 0 && sel[3] == 0);
+            auto pick_c = [](uint32_t s, const uint8_t* p) -> uint32_t {
+                if (s == 0) return 0U;
+                if (s == 1) return 255U;
+                if (s >= 4 && s <= 7) return p[s - 4];
+                return p[0];
+            };
+            for (uint32_t ty = 0; ty < height; ++ty) {
+                for (uint32_t tx = 0; tx < width; ++tx) {
+                    uint64_t ptr = base_addr + ps4_tiled_byte_offset(tx, ty, pitch, height, 32U, tile_mode);
+                    if (!gcn_is_valid_ptr(ptr, 4)) continue;
+                    const uint8_t* p = reinterpret_cast<const uint8_t*>(ptr);
+                    if (default_swizzle) {
+                        dt.pixels[static_cast<size_t>(ty) * width + tx] =
+                            (static_cast<uint32_t>(p[3]) << 24) | (static_cast<uint32_t>(p[2]) << 16) |
+                            (static_cast<uint32_t>(p[1]) << 8)  | static_cast<uint32_t>(p[0]);
+                    } else {
+                        dt.pixels[static_cast<size_t>(ty) * width + tx] =
+                            (pick_c(sel[3], p) << 24) | (pick_c(sel[2], p) << 16) |
+                            (pick_c(sel[1], p) << 8)  | pick_c(sel[0], p);
+                    }
+                }
+            }
+        } else if (dfmt == 1) {
+            uint32_t sel_x = tsharp[3] & 7U, sel_y = (tsharp[3] >> 3) & 7U;
+            uint32_t sel_z = (tsharp[3] >> 6) & 7U, sel_w = (tsharp[3] >> 9) & 7U;
+            auto map_r8 = [](uint32_t sel, uint8_t r) -> uint32_t {
+                if (sel == 0) return 0U;
+                if (sel == 1) return 255U;
+                if (sel == 4) return r;
+                return r;
+            };
+            for (uint32_t ty = 0; ty < height; ++ty) {
+                for (uint32_t tx = 0; tx < width; ++tx) {
+                    uint64_t ptr = base_addr + ps4_tiled_byte_offset(tx, ty, pitch, height, 8U, tile_mode);
+                    if (!gcn_is_valid_ptr(ptr, 1)) continue;
+                    uint8_t v8 = *reinterpret_cast<const uint8_t*>(ptr);
+                    uint32_t r = map_r8(sel_x, v8), g = map_r8(sel_y, v8);
+                    uint32_t b = map_r8(sel_z, v8), a = (sel_w == 0) ? 0U : ((sel_w == 4) ? v8 : 255U);
+                    dt.pixels[static_cast<size_t>(ty) * width + tx] =
+                        (a << 24) | (b << 16) | (g << 8) | r;
+                }
+            }
+        } else if (dfmt == 3) {
+            uint32_t sel[4] = {
+                tsharp[3] & 7U, (tsharp[3] >> 3) & 7U,
+                (tsharp[3] >> 6) & 7U, (tsharp[3] >> 9) & 7U
+            };
+            bool has_swizzle = !(sel[0] == 0 && sel[1] == 0 && sel[2] == 0 && sel[3] == 0);
+            auto pick_rg = [](uint32_t s, const uint8_t* p) -> uint32_t {
+                if (s == 0) return 0U;
+                if (s == 1) return 255U;
+                if (s == 4) return p[0];
+                if (s == 5) return p[1];
+                return 0U;
+            };
+            for (uint32_t ty = 0; ty < height; ++ty) {
+                for (uint32_t tx = 0; tx < width; ++tx) {
+                    uint64_t ptr = base_addr + ps4_tiled_byte_offset(tx, ty, pitch, height, 16U, tile_mode);
+                    if (!gcn_is_valid_ptr(ptr, 2)) continue;
+                    const uint8_t* p = reinterpret_cast<const uint8_t*>(ptr);
+                    if (has_swizzle) {
+                        dt.pixels[static_cast<size_t>(ty) * width + tx] =
+                            (pick_rg(sel[3], p) << 24) | (pick_rg(sel[2], p) << 16) |
+                            (pick_rg(sel[1], p) << 8)  | pick_rg(sel[0], p);
+                    } else {
+                        dt.pixels[static_cast<size_t>(ty) * width + tx] =
+                            0xFF000000U | (static_cast<uint32_t>(p[1]) << 8) | static_cast<uint32_t>(p[0]);
+                    }
+                }
+            }
+        } else if (dfmt == 9) {
+            for (uint32_t ty = 0; ty < height; ++ty) {
+                for (uint32_t tx = 0; tx < width; ++tx) {
+                    uint64_t ptr = base_addr + ps4_tiled_byte_offset(tx, ty, pitch, height, 32U, tile_mode);
+                    if (!gcn_is_valid_ptr(ptr, 4)) continue;
+                    uint32_t v = *reinterpret_cast<const uint32_t*>(ptr);
+                    uint32_t r = ((v & 0x3FFU) * 255U) / 1023U;
+                    uint32_t g = (((v >> 10) & 0x3FFU) * 255U) / 1023U;
+                    uint32_t b = (((v >> 20) & 0x3FFU) * 255U) / 1023U;
+                    uint32_t a = (((v >> 30) & 0x3U) * 255U) / 3U;
+                    dt.pixels[static_cast<size_t>(ty) * width + tx] =
+                        (a << 24) | (b << 16) | (g << 8) | r;
+                }
+            }
+        } else if (dfmt == 12 || dfmt == 14) {
+            for (uint32_t ty = 0; ty < height; ++ty) {
+                for (uint32_t tx = 0; tx < width; ++tx) {
+                    uint64_t ptr = base_addr + ps4_tiled_byte_offset(tx, ty, pitch, height, 64U, tile_mode);
+                    if (!gcn_is_valid_ptr(ptr, 8)) continue;
+                    const uint16_t* p = reinterpret_cast<const uint16_t*>(ptr);
+                    float tmp[4] = { f16_to_f32(p[0]), f16_to_f32(p[1]), f16_to_f32(p[2]), f16_to_f32(p[3]) };
+                    dt.pixels[static_cast<size_t>(ty) * width + tx] = pack_rgba_f(tmp);
+                }
+            }
+        }
+        it = g_tex_cache.insert_or_assign(key, std::move(dt)).first;
     }
 
     out_w = it->second.width;
@@ -463,17 +618,17 @@ bool GcnVm::untile_bc_texture(const uint32_t tsharp[8],
     if (!is_bc || base_addr == 0 || width == 0 || height == 0 || width > 16384 || height > 16384) {
         return false;
     }
-    if ((width & 3U) != 0 || (height & 3U) != 0) {
-        return false;
-    }
+    // FIX #5 : plus de refus NPOT -> on aligne a 4 et on remplit le reste
 
     uint32_t bpp = (dfmt == 19 || dfmt == 35 || dfmt == 38) ? 8U : 16U;
-    uint32_t bw = width >> 2;
-    uint32_t bh = height >> 2;
+    const uint32_t aligned_w = (width + 3U) & ~3U;
+    const uint32_t aligned_h = (height + 3U) & ~3U;
+    uint32_t bw = aligned_w >> 2;
+    uint32_t bh = aligned_h >> 2;
     uint32_t bpitch = (pitch + 3U) >> 2;
 
-    out_w = width;
-    out_h = height;
+    out_w = aligned_w;
+    out_h = aligned_h;
     out_dfmt = dfmt;
     out_nfmt = nfmt;
     out_row_pitch = bw * bpp;
@@ -499,13 +654,31 @@ void GcnVm::sample_texture_2d(const uint32_t tsharp[8], float u, float v, float 
 
     u = u - std::floor(u);
     v = v - std::floor(v);
-    uint32_t tx = std::min(w - 1U, static_cast<uint32_t>(u * w));
-    uint32_t ty = std::min(h - 1U, static_cast<uint32_t>(v * h));
-    uint32_t c = px[static_cast<size_t>(ty) * w + tx];
-    out_rgba[0] = (c & 0xFF) / 255.0f;
-    out_rgba[1] = ((c >> 8) & 0xFF) / 255.0f;
-    out_rgba[2] = ((c >> 16) & 0xFF) / 255.0f;
-    out_rgba[3] = ((c >> 24) & 0xFF) / 255.0f;
+    float fx = u * w - 0.5f;
+    float fy = v * h - 0.5f;
+    int x0 = static_cast<int>(std::floor(fx));
+    int y0 = static_cast<int>(std::floor(fy));
+    int x1 = x0 + 1, y1 = y0 + 1;
+    float ax = fx - x0, ay = fy - y0;
+    auto wrap = [](int i, int n) { i %= n; return i < 0 ? i + n : i; };
+    x0 = wrap(x0, static_cast<int>(w)); x1 = wrap(x1, static_cast<int>(w));
+    y0 = wrap(y0, static_cast<int>(h)); y1 = wrap(y1, static_cast<int>(h));
+    auto c00 = px[static_cast<size_t>(y0) * w + x0];
+    auto c10 = px[static_cast<size_t>(y0) * w + x1];
+    auto c01 = px[static_cast<size_t>(y1) * w + x0];
+    auto c11 = px[static_cast<size_t>(y1) * w + x1];
+    auto lerp8 = [](uint32_t a, uint32_t b, float t) {
+        return static_cast<uint32_t>(a + (b - a) * t + 0.5f);
+    };
+    auto ch = [](uint32_t c, int shift) { return (c >> shift) & 0xFFU; };
+    uint32_t r = lerp8(lerp8(ch(c00,0), ch(c10,0), ax), lerp8(ch(c01,0), ch(c11,0), ax), ay);
+    uint32_t g = lerp8(lerp8(ch(c00,8), ch(c10,8), ax), lerp8(ch(c01,8), ch(c11,8), ax), ay);
+    uint32_t b = lerp8(lerp8(ch(c00,16), ch(c10,16), ax), lerp8(ch(c01,16), ch(c11,16), ax), ay);
+    uint32_t a = lerp8(lerp8(ch(c00,24), ch(c10,24), ax), lerp8(ch(c01,24), ch(c11,24), ax), ay);
+    out_rgba[0] = r / 255.0f;
+    out_rgba[1] = g / 255.0f;
+    out_rgba[2] = b / 255.0f;
+    out_rgba[3] = a / 255.0f;
 }
 
 // =========================================================================
@@ -819,7 +992,7 @@ struct GcnThread {
                     std::cout << "[GCN_TRC_V] v4..19:";
                     for (int k = 4; k < 20; ++k) std::cout << " v" << k << "=0x" << std::hex << vgpr[k];
                     std::cout << "\n[GCN_TRC_S] s16..31:";
-                    for (int k = 16; k < 32; ++k) std::cout << " s" << k << "=0x" << sgpr[k];
+                    for (int k = 16; k < 32; ++k) std::cout << " s" << k << "=0x" << std::hex << sgpr[k];
                     std::cout << std::dec << "\n";
                 }
             }
@@ -978,7 +1151,7 @@ struct GcnThread {
                                    (static_cast<uint64_t>(read_src(ssrc0 + 1, lit)) << 32));
                     write_sgpr64(sdst, v);
                     scc = (v != 0) ? 1 : 0;
-                } else if (op == 33) { // S_SWAPPC_B64 (0x21 sur Sea Islands)
+                } else if (op == 33) { // S_SWAPPC_B64
                     uint64_t target = read_src(ssrc0, lit) |
                                       (static_cast<uint64_t>(read_src(ssrc0 + 1, lit)) << 32);
                     write_sgpr64(sdst, pc + 4);
@@ -1030,9 +1203,17 @@ struct GcnThread {
                 uint32_t op   = (inst >> 23) & 0x1FU;
                 uint32_t sdst = (inst >> 16) & 0x7FU;
                 int16_t imm   = static_cast<int16_t>(inst & 0xFFFFU);
-                if (op == 0) write_sgpr(sdst, static_cast<uint32_t>(static_cast<int32_t>(imm)));
-                else if (op == 15) write_sgpr(sdst, sgpr[sdst] + static_cast<uint32_t>(static_cast<int32_t>(imm)));
-                else if (op == 16) write_sgpr(sdst, sgpr[sdst] * static_cast<uint32_t>(static_cast<int32_t>(imm)));
+                if (op == 0) { // S_MOVK_I32
+                    write_sgpr(sdst, static_cast<uint32_t>(static_cast<int32_t>(imm)));
+                } else if (op == 15) { // FIX #3 : S_ADDK_I32 (met a jour SCC)
+                    int32_t res = static_cast<int32_t>(sgpr[sdst]) + imm;
+                    write_sgpr(sdst, static_cast<uint32_t>(res));
+                    scc = (res != 0) ? 1 : 0;
+                } else if (op == 16) { // FIX #3 : S_MULK_I32 (met a jour SCC)
+                    int32_t res = static_cast<int32_t>(sgpr[sdst]) * imm;
+                    write_sgpr(sdst, static_cast<uint32_t>(res));
+                    scc = (res != 0) ? 1 : 0;
+                }
                 pc += 4;
                 continue;
             }
@@ -1136,7 +1317,7 @@ struct GcnThread {
                 uint32_t op   = (inst >> 16) & 0x3U;
                 uint32_t attr = (inst >> 10) & 0x3FU;
                 uint32_t chan = (inst >> 8) & 0x3U;
-                if (op == 1 || op == 2) { // P2 ou MOV -> écrire directement la valeur interpolée !
+                if (op == 1 || op == 2) { // P2 ou MOV -> ecrire directement la valeur interpolee
                     float val = (ps_params && attr < ps_num_params) ? ps_params[attr][chan] : 0.0f;
                     vgpr[vdst] = f32_to_u32(val);
                 }
@@ -1163,7 +1344,7 @@ struct GcnThread {
                 };
 
                 if (op < 256) {
-                    // VOPC encodé en VOP3 (écrit un masque 64-bit dans sdst = vdst & 0x7F)
+                    // VOPC encode en VOP3 (ecrit un masque 64-bit dans sdst = vdst & 0x7F)
                     uint32_t cmp_op = op & 0xFU;
                     bool is_int = (op >= 0x80 && op < 0xC0) || (op >= 0xC0);
                     bool cond = false;
@@ -1182,8 +1363,8 @@ struct GcnThread {
                             case 10: cond = !(f0 > f1); break;
                             case 11: cond = !(f0 <= f1); break;
                             case 12: cond = !(f0 < f1); break;
-                            case 13: cond = !(f0 < f1); break; // NLT
-                            case 14: cond = !(f0 == f1); break; // NEQ
+                            case 13: cond = !(f0 < f1); break;
+                            case 14: cond = !(f0 == f1); break;
                             case 15: cond = true; break;
                             default: cond = false; break;
                         }
@@ -1242,7 +1423,7 @@ struct GcnThread {
                     float fres = 0.0f;
                     bool is_f = true;
                     uint32_t ures = 0;
-                    if (op == 320 || op == 321 || op == 352) fres = f0 * f1 + f2; // V_MAD_LEGACY_F32 / V_MAD_F32 / V_FMA_F32
+                    if (op == 320 || op == 321 || op == 352) fres = f0 * f1 + f2;
                     else if (op == 322) { // V_MAD_I32_I24
                         int32_t a = static_cast<int32_t>(read_src(s0, 0) << 8) >> 8;
                         int32_t b = static_cast<int32_t>(read_src(s1, 0) << 8) >> 8;
@@ -1275,12 +1456,10 @@ struct GcnThread {
                         uint32_t m = read_src(s0, 0), a = read_src(s1, 0), b = read_src(s2, 0);
                         ures = (m & a) | (~m & b);
                         is_f = false;
-                    }
-                    else if (op == 333) fres = std::min({f0, f1, f2}); // V_MIN3_F32
-                    else if (op == 334) fres = std::max({f0, f1, f2}); // V_MAX3_F32
-                    else if (op == 335) { // V_MED3_F32
-                        fres = std::max(std::min(f0, f1), std::min(std::max(f0, f1), f2));
-                    } else if (op == 361) { // V_MUL_LO_U32
+                    } else if (op == 333) fres = std::min({f0, f1, f2});
+                    else if (op == 334) fres = std::max({f0, f1, f2});
+                    else if (op == 335) fres = std::max(std::min(f0, f1), std::min(std::max(f0, f1), f2));
+                    else if (op == 361) { // V_MUL_LO_U32
                         ures = read_src(s0, 0) * read_src(s1, 0);
                         is_f = false;
                     } else if (op == 362) { // V_MUL_HI_U32
@@ -1301,7 +1480,7 @@ struct GcnThread {
                     bool is_f = true;
                     float fres = f0;
                     uint32_t ures = u0;
-                    if (v1 == 1) { ures = u0; is_f = false; } // V_MOV_B32
+                    if (v1 == 1) { ures = u0; is_f = false; }
                     else if (v1 == 5) fres = static_cast<float>(static_cast<int32_t>(u0));
                     else if (v1 == 6) fres = static_cast<float>(u0);
                     else if (v1 == 7) { ures = static_cast<uint32_t>(std::max(0.0f, f0)); is_f = false; }
@@ -1340,17 +1519,10 @@ struct GcnThread {
                 if (enc6 == 0x3AU) {
                     count = (op <= 3) ? (op + 1) : 4;
                 } else {
-                    if (op <= 3) count = op + 1;                  // BUFFER_LOAD_FORMAT_X..XYZW
-                    else if (op >= 4 && op <= 7) {
-                        count = op - 3;
-                        is_store = true;                          // BUFFER_STORE_FORMAT_X..XYZW
-                    } else if (op >= 12 && op <= 15) {
-                        count = op - 11;                          // BUFFER_LOAD_DWORD..DWORDX4
-                        dfmt = 14;                                // Lecture brute 32-bit x count
-                    } else if (op >= 28 && op <= 31) {
-                        count = op - 27;                          // BUFFER_STORE_DWORD..DWORDX4
-                        is_store = true;
-                    }
+                    if (op <= 3) count = op + 1;
+                    else if (op >= 4 && op <= 7) { count = op - 3; is_store = true; }
+                    else if (op >= 12 && op <= 15) { count = op - 11; dfmt = 14; }
+                    else if (op >= 28 && op <= 31) { count = op - 27; is_store = true; }
                 }
 
                 uint64_t base = static_cast<uint64_t>(sgpr[srsrc]) |
@@ -1429,7 +1601,7 @@ struct GcnThread {
                 if (!is_ps && vs_out) {
                     if (target == 12) { // POS0
                         std::memcpy(vs_out->pos, vals, 16);
-                    } else if (target >= 32 && target < 48) { // PARAM0..15
+                    } else if (target >= 32 && target < 64) { // FIX #4 : PARAM0..31
                         std::memcpy(vs_out->params[target - 32], vals, 16);
                     }
                 } else if (is_ps && ps_out) {
