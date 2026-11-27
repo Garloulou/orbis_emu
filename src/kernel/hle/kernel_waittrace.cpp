@@ -1,5 +1,6 @@
 // Trace des attentes bloquantes des threads invites (diagnostic des blocages)
 #include "kernel/hle/hle_internal.h"
+#include "kernel/gcn_vm.h"
 #include <map>
 
 namespace Kernel {
@@ -15,6 +16,25 @@ std::map<std::pair<const char*, uint64_t>, WaitSum> g_wsum; // (quoi, ret) -> te
 bool wt_enabled() {
     static const bool on = [] {
         if (!std::getenv("ORBIS_TRACE_WAIT")) return false;
+        // ORBIS_WATCH=adresse_hex : journalise chaque changement du dword (horodatage [TL])
+        if (const char* wa = std::getenv("ORBIS_WATCH")) {
+            const uint64_t addr = std::strtoull(wa, nullptr, 16);
+            std::thread([addr] {
+                const auto t0 = std::chrono::steady_clock::now();
+                uint32_t last = 0xFFFFFFFFu;
+                for (;;) {
+                    if (gcn_is_valid_ptr(addr, 4)) {
+                        const uint32_t v = *reinterpret_cast<volatile const uint32_t*>(addr);
+                        if (v != last) {
+                            std::cout << "[TL] " << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count()
+                                      << " WATCH 0x" << std::hex << addr << " = " << std::dec << v << "\n";
+                            last = v;
+                        }
+                    }
+                    std::this_thread::sleep_for(std::chrono::microseconds(200));
+                }
+            }).detach();
+        }
         std::thread([] {
             for (;;) {
                 std::this_thread::sleep_for(std::chrono::seconds(5));
@@ -97,6 +117,26 @@ void wait_trace_tick(const char* what, uint64_t ret, const uint64_t* gs) {
     }
     auto& e = g_ticks[{GetCurrentThreadId(), what}];
     e.what = what; e.ret = ret; ++e.count;
+    // Diagnostic P.T. : objet compteur de taches attendu en boucle (adresse de retour 0xa6d97a)
+    if (std::getenv("ORBIS_PT_JOBDBG") && (e.count % 400) == 1) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(gs, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT) {
+            const uint64_t end = reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize;
+            const int lim = static_cast<int>(std::min<uint64_t>(128, (end - reinterpret_cast<uint64_t>(gs)) / 8));
+            for (int i = 2; i < lim; ++i) {
+                if (gs[i] == 0xa6d97aULL) {
+                    const uint64_t obj = gs[i - 2];
+                    std::cout << "[JOBDBG] objet=0x" << std::hex << obj;
+                    if (gcn_is_valid_ptr(obj, 0x40)) {
+                        const uint32_t* w = reinterpret_cast<const uint32_t*>(obj);
+                        for (int k = 0; k < 16; ++k) std::cout << " " << w[k];
+                    }
+                    std::cout << std::dec << "\n";
+                    break;
+                }
+            }
+        }
+    }
     if ((e.count & 1023) == 1) {
         // Pseudo pile : valeurs de la pile invitee qui ressemblent a des adresses de code de l'eboot
         int n = 0;

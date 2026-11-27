@@ -118,6 +118,8 @@ static int32_t SYSV_ABI hle_sceGnmBeginWorkload(uint32_t workloadStream, uint64_
     return 0;
 }
 
+static uint64_t SYSV_ABI hle_sceGnmGetGpuCoreClockFrequency() { return 800000000ULL; } // 800 MHz (PS4 de base)
+
 static int32_t SYSV_ABI hle_sceGnmEndWorkload(uint64_t workloadId) {
     (void)workloadId;
     return 0;
@@ -333,6 +335,7 @@ void register_sce_gnmdriver(SyscallManager& mgr) {
     REG_HLE("sceGnmCreateWorkloadStream", hle_sceGnmCreateWorkloadStream);
     REG_HLE("sceGnmBeginWorkload", hle_sceGnmBeginWorkload);
     REG_HLE("sceGnmEndWorkload", hle_sceGnmEndWorkload);
+    REG_HLE("sceGnmGetGpuCoreClockFrequency", hle_sceGnmGetGpuCoreClockFrequency);
 
     const char* gnm_zero_stubs[] = {
         "sceGnmComputeWaitOnAddress", "sceGnmComputeWaitSemaphore", "sceGnmDebugHardwareStatus",

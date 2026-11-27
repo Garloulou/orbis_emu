@@ -18,8 +18,27 @@ std::atomic<uint64_t> g_prof_sleep_us{0};
 std::atomic<uint64_t> g_render_sleep_us{0};
 std::thread::id g_render_thread_id{};
 
+// yield "adaptatif" : sur PS4 chaque thread de travail a son coeur et peut tourner a vide
+// (boucle yield) sans gener personne. Sur PC, 5 threads qui tournent a vide saturent le CPU
+// et affament le thread qui a le vrai travail (P.T. : une image toutes les 4 s). Apres 200
+// yields consecutifs (sans pause > 2 ms entre eux), on dort 1 ms au lieu de tourner.
+// Bases de temps communes (sceKernelReadTsc a 1 GHz / sceKernelGetProcessTime en us) :
+// utilisees aussi par VideoOut pour horodater les flips dans la MEME base.
+uint64_t emu_tsc_now() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - g_start_time).count());
+}
+uint64_t emu_process_time_us() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - g_start_time).count());
+}
+
+void adaptive_yield() {
+    // Note : une version qui dormait 1 ms apres 200 yields ralentissait Pinball (Unity) x4
+    // sans aider P.T. -> simple yield.
+    std::this_thread::yield();
+}
+
 void interruptible_sleep_ns(std::chrono::nanoseconds dur) {
-    if (dur.count() <= 0) return;
+    if (dur.count() <= 0) { adaptive_yield(); return; } // usleep(0) = ceder le CPU
     auto t0 = std::chrono::steady_clock::now();
     bool is_render = (std::this_thread::get_id() == g_render_thread_id);
     static std::atomic<int> s_rlog{0};
@@ -102,7 +121,7 @@ static int SYSV_ABI hle_nanosleep(const void* req, void* rem) {
     return 0;
 }
 
-static int SYSV_ABI hle_sched_yield() { TRACE_TICK("sched_yield"); std::this_thread::yield(); return 0; }
+static int SYSV_ABI hle_sched_yield() { TRACE_TICK("sched_yield"); adaptive_yield(); return 0; }
 static int SYSV_ABI hle_sched_get_priority_max(int policy) { (void)policy; return 767; }
 static int SYSV_ABI hle_sched_get_priority_min(int policy) { (void)policy; return 256; }
 
@@ -121,7 +140,7 @@ static uint64_t SYSV_ABI hle_sceKernelGetTscFrequency() {
     return 1000000000ULL;
 }
 
-static int SYSV_ABI hle_sceKernelGetCurrentCpu() { return 0; }
+static int SYSV_ABI hle_sceKernelGetCurrentCpu() { return current_thread_cpu(); }
 
 static int SYSV_ABI hle_clock_gettime(int clock_id, void* tp) {
     if (tp) {

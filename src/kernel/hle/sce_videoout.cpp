@@ -20,7 +20,15 @@ static std::vector<VideoEqEntry> g_flip_eqs;
 
 static std::vector<VideoEqEntry> g_vblank_eqs;
 
+// Horodatage du dernier flip (base sceKernelReadTsc / GetProcessTime) et nombre de flips
+static std::atomic<uint64_t> g_flip_count{0};
+static std::atomic<uint64_t> g_last_flip_tsc{0};
+static std::atomic<uint64_t> g_last_flip_ptime{0};
+
 void notify_flip_events(int64_t flipArg) {
+    g_last_flip_tsc.store(emu_tsc_now());
+    g_last_flip_ptime.store(emu_process_time_us());
+    g_flip_count.fetch_add(1);
     std::vector<VideoEqEntry> entries;
     {
         std::lock_guard<std::mutex> lock(g_video_eq_mutex);
@@ -82,14 +90,16 @@ static int SYSV_ABI hle_sceVideoOutGetFlipStatus(int32_t handle, SceVideoOutFlip
     TRACE_TICK("GetFlipStatus");
     (void)handle;
     if (status) {
-        uint64_t fc = DisplayManager::instance().get_frame_count();
-        auto now = std::chrono::steady_clock::now().time_since_epoch();
-        uint64_t tsc = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
-        status->count          = fc;
-        status->processTime    = 16666666ULL; // ~16.6ms en nanosecondes (60 FPS)
+        // Avant : tsc = horloge systeme (ns depuis le boot du PC) alors que sceKernelReadTsc part du
+        // lancement de l'emulateur -> pour le jeu, le dernier flip etait "dans le futur" ; et
+        // processTime etait une constante. Les moteurs qui cadencent leur rendu sur l'heure du
+        // dernier flip (P.T. / Fox Engine) attendaient alors plusieurs secondes par image.
+        const uint64_t tsc = g_last_flip_tsc.load();
+        status->count          = g_flip_count.load();
+        status->processTime    = g_last_flip_ptime.load();
         status->tsc            = tsc;
         status->flipArg        = static_cast<int64_t>(g_last_flip_arg);
-        status->submitTsc      = tsc > 16666666ULL ? tsc - 16666666ULL : 0;
+        status->submitTsc      = tsc > 1000000ULL ? tsc - 1000000ULL : 0; // soumis ~1 ms avant
         status->gcQueueNum     = 0;
         status->flipPendingNum = 0;
         status->currentBuffer  = 0;
@@ -101,9 +111,7 @@ static int SYSV_ABI hle_sceVideoOutGetFlipStatus(int32_t handle, SceVideoOutFlip
 static int SYSV_ABI hle_sceVideoOutGetVblankStatus(int32_t handle, void* status) {
     (void)handle;
     if (status) {
-        static const auto s_t0 = std::chrono::steady_clock::now();
-        auto elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now() - s_t0).count();
+        const auto elapsed_ns = static_cast<long long>(emu_tsc_now()); // meme base que sceKernelReadTsc
         uint64_t vb_count = static_cast<uint64_t>(elapsed_ns / 16666667LL) + 1ULL;
         uint64_t* qw = reinterpret_cast<uint64_t*>(status);
         qw[0] = vb_count;                                      // count (60 Hz)
@@ -193,7 +201,15 @@ static int SYSV_ABI hle_sceVideoOutSetWindowModeMargins(int32_t handle, int32_t 
     return 0;
 }
 
+// sceVideoOutGetEventData(const SceKernelEvent*, int64_t* data) : champ data (+0x10) de l'evenement
+static int SYSV_ABI hle_sceVideoOutGetEventData(const uint8_t* ev, int64_t* data) {
+    if (!ev || !data) return static_cast<int>(0x80290002); // INVALID_ADDRESS
+    std::memcpy(data, ev + 0x10, sizeof(int64_t));
+    return 0;
+}
+
 void register_sce_videoout(SyscallManager& mgr) {
+    REG_HLE("sceVideoOutGetEventData", hle_sceVideoOutGetEventData);
     REG_HLE("sceVideoOutWaitVblank", hle_sceVideoOutWaitVblank);
     REG_HLE("sceVideoOutSetWindowModeMargins", hle_sceVideoOutSetWindowModeMargins);
     REG_HLE("sceVideoOutOpen", hle_sceVideoOutOpen);

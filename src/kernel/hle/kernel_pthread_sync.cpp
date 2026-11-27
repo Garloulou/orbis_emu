@@ -75,6 +75,21 @@ static int SYSV_ABI hle_scePthreadMutexTrylock(void* mutex) {
     return (hle_pthread_mutex_trylock(mutex) == 0) ? 0 : -0x7FFDFFF0; // SCE_KERNEL_ERROR_EBUSY
 }
 
+// scePthreadMutexTimedlock(mutex, usec) : SCE_KERNEL_ERROR_ETIMEDOUT (0x8002003C) a l'expiration
+static int SYSV_ABI hle_scePthreadMutexTimedlock(void* mutex, uint32_t usec) {
+    TRACE_WAIT("scePthreadMutexTimedlock", mutex);
+    if (!mutex) return -0x7FFDFFEA;
+    auto obj = get_mutex_obj(mutex);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(usec);
+    bool acquired = false;
+    while (!(acquired = obj->mtx.try_lock())) {
+        if (std::chrono::steady_clock::now() >= deadline) break;
+        std::this_thread::yield();
+    }
+    restore_current_tcb_fs();
+    return acquired ? 0 : static_cast<int>(0x8002003C);
+}
+
 static int SYSV_ABI hle_pthread_mutex_unlock(void* mutex) {
     if (!mutex) return 22;
     auto obj = get_mutex_obj(mutex);
@@ -127,8 +142,11 @@ static int SYSV_ABI hle_scePthreadCondInit(void* cond, const void* attr, const c
     return hle_pthread_cond_init(cond, attr) == 0 ? 0 : -0x7FFDFFEA;
 }
 
+static bool jobdbg_cond(const void* c);
 static int SYSV_ABI hle_pthread_cond_wait(void* cond, void* mutex) {
     TRACE_WAIT("pthread_cond_wait", cond);
+    struct JD { void* c; void* m; ~JD() { if (jobdbg_cond(c)) std::cout << "[JOBDBG] reveil cond=" << c << " tid=" << GetCurrentThreadId() << "\n"; } } jd{cond, mutex};
+    if (jobdbg_cond(cond)) std::cout << "[JOBDBG] attente cond=" << cond << " mutex=" << mutex << " tid=" << GetCurrentThreadId() << "\n";
     RenderSyncScope rss;
     if (!cond || !mutex) return 22;
     auto c = get_cond_obj(cond);
@@ -209,7 +227,12 @@ static int SYSV_ABI hle_pthread_cond_timedwait(void* cond, void* mutex, const vo
 }
 
 static int SYSV_ABI hle_scePthreadCondTimedwait(void* cond, void* mutex, uint32_t usec) {
+    TRACE_WAIT("scePthreadCondTimedwait", cond);
     if (!cond || !mutex) return -0x7FFDFFEA;
+    static const bool s_tw = std::getenv("ORBIS_TRACE_WAIT") != nullptr;
+    struct TimeoutLog { void* c; uint32_t us; uint64_t ret; bool* to; ~TimeoutLog() { if (*to) std::cout << "[TL] TIMEOUT scePthreadCondTimedwait cond=" << c << " us=" << us << " ret=0x" << std::hex << ret << std::dec << "\n"; } };
+    bool timed_out = false;
+    TimeoutLog tlog{cond, usec, reinterpret_cast<uint64_t>(__builtin_return_address(0)), &timed_out};
     auto c = get_cond_obj(cond);
     auto m = get_mutex_obj(mutex);
     auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(usec);
@@ -242,12 +265,19 @@ static int SYSV_ABI hle_scePthreadCondTimedwait(void* cond, void* mutex, uint32_
             continue;
         }
         restore_current_tcb_fs();
+        if (st == std::cv_status::timeout && s_tw) timed_out = true;
         return (st == std::cv_status::timeout) ? -0x7FFDFFC4 : 0; // SCE_KERNEL_ERROR_ETIMEDOUT = 0x8002003C
     }
 }
 
+static bool jobdbg_cond(const void* c) {
+    static const bool on = std::getenv("ORBIS_PT_JOBDBG") != nullptr;
+    const uint64_t a = reinterpret_cast<uint64_t>(c);
+    return on && a >= 0x1000520000ULL && a < 0x1000521000ULL;
+}
 static int SYSV_ABI hle_pthread_cond_signal(void* cond) {
     if (!cond) return 22;
+    if (jobdbg_cond(cond)) std::cout << "[JOBDBG] signal cond=" << cond << " ret=0x" << std::hex << reinterpret_cast<uint64_t>(__builtin_return_address(0)) << std::dec << " tid=" << GetCurrentThreadId() << "\n";
     auto c = get_cond_obj(cond);
     c->seq.fetch_add(1, std::memory_order_release);
     c->cv.notify_one();
@@ -256,6 +286,7 @@ static int SYSV_ABI hle_pthread_cond_signal(void* cond) {
 
 static int SYSV_ABI hle_pthread_cond_broadcast(void* cond) {
     if (!cond) return 22;
+    if (jobdbg_cond(cond)) std::cout << "[JOBDBG] broadcast cond=" << cond << " ret=0x" << std::hex << reinterpret_cast<uint64_t>(__builtin_return_address(0)) << std::dec << " tid=" << GetCurrentThreadId() << "\n";
     auto c = get_cond_obj(cond);
     c->seq.fetch_add(1, std::memory_order_release);
     c->cv.notify_all();
@@ -362,6 +393,7 @@ void register_kernel_pthread_sync(SyscallManager& mgr) {
     REG_HLE("scePthreadMutexLock", hle_scePthreadMutexLock);
     REG_HLE("pthread_mutex_trylock", hle_pthread_mutex_trylock);
     REG_HLE("scePthreadMutexTrylock", hle_scePthreadMutexTrylock);
+    REG_HLE("scePthreadMutexTimedlock", hle_scePthreadMutexTimedlock);
     REG_HLE("pthread_mutex_unlock", hle_pthread_mutex_unlock);
     REG_HLE("scePthreadMutexUnlock", hle_scePthreadMutexUnlock);
     REG_HLE("pthread_mutex_destroy", hle_pthread_mutex_destroy);

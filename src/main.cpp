@@ -197,6 +197,21 @@ static LONG crash_handler_impl(EXCEPTION_POINTERS* ep, bool from_veh) {
         VirtualQuery(reinterpret_cast<const void*>(ep->ContextRecord->Rip - 16), &mbi_rip, sizeof(mbi_rip)) &&
         mbi_rip.State == MEM_COMMIT) {
         const uint8_t* ip = reinterpret_cast<const uint8_t*>(ep->ContextRecord->Rip);
+        if (std::getenv("ORBIS_CRASH_CODE")) {
+            std::cerr << "  CODE RIP-96 (" << std::hex << (ep->ContextRecord->Rip - 96) << "): ";
+            for (int k = -96; k < 32; ++k) std::cerr << std::setw(2) << std::setfill('0') << (int)ip[k];
+            std::cerr << std::dec << "\n";
+            const uint64_t regs[3] = {ep->ContextRecord->Rdi, ep->ContextRecord->Rsi, ep->ContextRecord->Rdx};
+            const char* rn[3] = {"RDI", "RSI", "RDX"};
+            for (int r = 0; r < 3; ++r) {
+                MEMORY_BASIC_INFORMATION mb{};
+                if (regs[r] > 0x10000 && VirtualQuery(reinterpret_cast<void*>(regs[r]), &mb, sizeof(mb)) && mb.State == MEM_COMMIT) {
+                    const char* sp = reinterpret_cast<const char*>(regs[r]); std::string s;
+                    for (int q = 0; q < 80 && sp[q] >= 0x20 && sp[q] < 0x7f; ++q) s.push_back(sp[q]);
+                    if (s.size() >= 3) std::cerr << "  " << rn[r] << " str : \"" << s << "\"\n";
+                }
+            }
+        }
         std::cerr << "  Bytes @ RIP-16   : ";
         for (int k = -16; k < 16; ++k) {
             if (k == 0) std::cerr << "| ";
