@@ -45,7 +45,7 @@ static void hle_signal_trampoline_dispatch(SceSignalFrame* frame) {
 void init_signal_trampoline(uint8_t* pool_page, size_t& pool_offset) {
 #ifdef _WIN32
     if (!pool_page || g_signal_trampoline_addr != 0) return;
-    constexpr size_t STUB_BYTES = 512;
+    constexpr size_t STUB_BYTES = 1024;
     if (pool_offset + STUB_BYTES > 256 * 1024) return;
 
     uint8_t* code = pool_page + pool_offset;
@@ -57,12 +57,41 @@ void init_signal_trampoline(uint8_t* pool_page, size_t& pool_offset) {
     auto emit64 = [&](uint64_t v) { std::memcpy(&code[i], &v, 8); i += 8; };
 
     // Entree: RSP == SceSignalFrame* (aligne 16 octets)
-    emit8(0x48); emit8(0x89); emit8(0xE1);             // mov rcx, rsp (arg1 Win64)
+    //
+    // Etat etendu (AVX) : GetThreadContext(CONTEXT_ALL) ne capture pas la moitie haute des
+    // registres ymm, et le gestionnaire (callback du GC Boehm d'IL2CPP) utilise lui-meme des
+    // vmovups ymm. Un thread interrompu au milieu d'une boucle AVX (memcpy...) reprenait avec
+    // des ymm corrompus -> corruption aleatoire du tas (Soul Hackers 2). On sauvegarde donc
+    // tout l'etat x87/SSE/AVX par XSAVE64 avant l'appel et on le restaure par XRSTOR64.
+    const bool use_xsave = __builtin_cpu_supports("avx");
+    if (use_xsave) {
+        emit8(0x49); emit8(0x89); emit8(0xE4);                          // mov r12, rsp (frame)
+        emit8(0x48); emit8(0x8D); emit8(0x84); emit8(0x24); emit32(static_cast<uint32_t>(-1152)); // lea rax, [rsp-1152]
+        emit8(0x48); emit8(0x83); emit8(0xE0); emit8(0xC0);             // and rax, -64
+        emit8(0x49); emit8(0x89); emit8(0xC5);                          // mov r13, rax (zone XSAVE)
+        emit8(0x48); emit8(0x89); emit8(0xC4);                          // mov rsp, rax
+        emit8(0x31); emit8(0xC0);                                       // xor eax, eax
+        for (int q = 0; q < 8; ++q) {                                   // en-tete XSAVE a zero
+            emit8(0x49); emit8(0x89); emit8(0x85); emit32(static_cast<uint32_t>(512 + q * 8)); // mov [r13+512+8q], rax
+        }
+        emit8(0xB8); emit32(7);                                         // mov eax, 7 (x87|SSE|AVX)
+        emit8(0x31); emit8(0xD2);                                       // xor edx, edx
+        emit8(0x49); emit8(0x0F); emit8(0xAE); emit8(0x65); emit8(0x00); // xsave64 [r13]
+        emit8(0x4C); emit8(0x89); emit8(0xE1);                          // mov rcx, r12 (arg1 Win64)
+    } else {
+        emit8(0x48); emit8(0x89); emit8(0xE1);                          // mov rcx, rsp (arg1 Win64)
+    }
     emit8(0x48); emit8(0x83); emit8(0xEC); emit8(0x20); // sub rsp, 32 (shadow space Win64)
     emit8(0x48); emit8(0xB8);
     emit64(reinterpret_cast<uintptr_t>(&hle_signal_trampoline_dispatch));
     emit8(0xFF); emit8(0xD0);                         // call rax
     emit8(0x48); emit8(0x83); emit8(0xC4); emit8(0x20); // add rsp, 32
+    if (use_xsave) {
+        emit8(0xB8); emit32(7);                                         // mov eax, 7
+        emit8(0x31); emit8(0xD2);                                       // xor edx, edx
+        emit8(0x49); emit8(0x0F); emit8(0xAE); emit8(0x6D); emit8(0x00); // xrstor64 [r13]
+        emit8(0x4C); emit8(0x89); emit8(0xE4);                          // mov rsp, r12 (frame)
+    }
 
     // Restaurer xmm0..xmm15 depuis [rsp + 0x200 + reg*16]
     for (int r = 0; r < 16; ++r) {
@@ -92,6 +121,7 @@ void init_signal_trampoline(uint8_t* pool_page, size_t& pool_offset) {
     emit8(0x48); emit8(0x8B); emit8(0xA4); emit8(0x24); emit32(0x320); // mov rsp, [rsp+0x320]
     emit8(0xFF); emit8(0xA4); emit8(0x24); emit32(static_cast<uint32_t>(-136)); // jmp [rsp-0x88]
 
+    if (i > STUB_BYTES) { std::cerr << "[HLE] trampoline de signal trop longue (" << i << " octets)\n"; std::abort(); }
     g_signal_trampoline_addr = reinterpret_cast<uintptr_t>(code);
 #else
     (void)pool_page; (void)pool_offset;
@@ -153,6 +183,18 @@ void deliver_pending_exception_on_current_thread() {
     if (handler) {
         uint8_t uctx[512];
         populate_uctx_stack_only(uctx, reinterpret_cast<uintptr_t>(uctx), 0);
+#ifdef _WIN32
+        // Le GC Boehm (IL2CPP) scanne les registres du contexte + la pile depuis son RSP : avec
+        // des registres a zero, un pointeur encore vivant dans rbx/rbp/r12-r15 (non sauvegarde
+        // sur la pile par le code hote) etait ignore -> objet libere a tort.
+        CONTEXT hc{};
+        RtlCaptureContext(&hc);
+        const uint64_t regs[16] = {hc.Rdi, hc.Rsi, hc.Rdx, hc.Rcx, hc.R8, hc.R9, hc.Rax, hc.Rbx,
+                                   hc.Rbp, hc.R10, hc.R11, hc.R12, hc.R13, hc.R14, hc.R15, 0};
+        std::memcpy(uctx + 0x48, regs, 15 * 8);
+        const uint64_t sp = hc.Rsp - 128;
+        std::memcpy(uctx + 0xf8, &sp, 8);
+#endif
         restore_current_tcb_fs();
         handler(sig, uctx);
         restore_current_tcb_fs();
@@ -182,11 +224,26 @@ static int invoke_raise_exception(uintptr_t thread_id, int signum) {
     std::shared_ptr<HostThreadObj> target;
     {
         std::lock_guard<std::mutex> lock(g_thread_mutex);
+        // L'identifiant peut etre l'id renvoye par pthread_create OU le pointeur renvoye par
+        // pthread_self/scePthreadSelf. Le GC Boehm d'IL2CPP envoie ses demandes de suspension
+        // avec pthread_self() : avant, seule la recherche par id etait faite -> ESRCH silencieux
+        // pour TOUS les threads -> le GC marquait pendant que les autres threads tournaient
+        // (objets vivants liberes, tas corrompu : plantages aleatoires de Soul Hackers 2).
         auto it = g_threads.find(thread_id);
-        if (it == g_threads.end() || it->second->finished) {
+        if (it != g_threads.end()) {
+            target = it->second;
+        } else {
+            for (const auto& kv : g_threads) {
+                if (reinterpret_cast<uintptr_t>(kv.second.get()) == thread_id) { target = kv.second; break; }
+            }
+        }
+        if (!target || target->finished) {
+            static std::atomic<int> s_miss{0};
+            if (s_miss.fetch_add(1) < 4) {
+                std::cout << "[HLE - sceKernelRaiseException] thread introuvable 0x" << std::hex << thread_id << std::dec << "\n";
+            }
             return -0x7FFDFFFD; // SCE_KERNEL_ERROR_ESRCH (0x80020003)
         }
-        target = it->second;
     }
 
     SceExceptionHandler handler = nullptr;
@@ -213,6 +270,8 @@ static int invoke_raise_exception(uintptr_t thread_id, int signum) {
     }
     if (target->finished || !target->native_handle) return -0x7FFDFFFD;
 
+    uint64_t last_rip = 0;
+    std::string host_bt;
     for (int attempt = 0; attempt < 100; ++attempt) {
         if (target->finished) return -0x7FFDFFFD;
 
@@ -244,6 +303,20 @@ static int invoke_raise_exception(uintptr_t thread_id, int signum) {
         CONTEXT ctx{};
         ctx.ContextFlags = CONTEXT_ALL;
         BOOL got_ctx = GetThreadContext(target->native_handle, &ctx);
+        if (got_ctx) last_rip = ctx.Rip;
+        if (got_ctx && attempt == 99) {
+            // Diagnostic : pile hote du thread bloque (frames dans orbis_emu.exe)
+            CONTEXT uc = ctx;
+            const uintptr_t exe = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+            for (int fr = 0; fr < 24 && uc.Rip; ++fr) {
+                DWORD64 img = 0;
+                PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(uc.Rip, &img, nullptr);
+                if (img == exe) { char b[40]; std::snprintf(b, sizeof(b), " exe+0x%llx", static_cast<unsigned long long>(uc.Rip - exe)); host_bt += b; }
+                if (!rf) break;
+                PVOID hd = nullptr; DWORD64 ef = 0;
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, img, uc.Rip, rf, &uc, &hd, &ef, nullptr);
+            }
+        }
         HMODULE host_mod = nullptr;
         BOOL in_host_module = got_ctx && GetModuleHandleExA(
             GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -276,7 +349,9 @@ static int invoke_raise_exception(uintptr_t thread_id, int signum) {
             *reinterpret_cast<uint64_t*>(frame->uctx + 0xb8) = ctx.R15;
             *reinterpret_cast<uint64_t*>(frame->uctx + 0xe0) = ctx.Rip;
             *reinterpret_cast<uint64_t*>(frame->uctx + 0xf0) = ctx.EFlags;
-            *reinterpret_cast<uint64_t*>(frame->uctx + 0xf8) = ctx.Rsp;
+            // RSP - 128 : le GC scanne aussi la zone rouge System V (pointeurs temporaires
+            // d'une fonction feuille sous RSP). Le contexte reel est restaure depuis gprs[].
+            *reinterpret_cast<uint64_t*>(frame->uctx + 0xf8) = ctx.Rsp - 128;
 
             std::memcpy(&frame->xmm[0], &ctx.Xmm0, 16 * 16);
             frame->gprs[0]  = ctx.Rax; frame->gprs[1]  = ctx.Rcx;
@@ -302,6 +377,7 @@ static int invoke_raise_exception(uintptr_t thread_id, int signum) {
         ResumeThread(target->native_handle);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+    std::cout << "[HLE - sceKernelRaiseException] ECHEC sig=" << signum << " thread id=" << target->id << " rip=0x" << std::hex << last_rip << std::dec << " pile:" << host_bt << "\n";
     return -0x7FFDFFFD;
 #else
     if (!target->has_native_pthread) return -0x7FFDFFFD;
@@ -311,6 +387,7 @@ static int invoke_raise_exception(uintptr_t thread_id, int signum) {
 
 static int SYSV_ABI hle_sceKernelInstallExceptionHandler(int signum, void* handler) {
     if (signum <= 0 || signum >= 64) return -0x7FFDFFEA;
+    std::cout << "[HLE - sceKernelInstallExceptionHandler] sig=" << signum << " handler=" << handler << "\n";
     install_exception_handler_impl(signum, handler);
     return 0;
 }
@@ -322,6 +399,10 @@ static int SYSV_ABI hle_sceKernelRemoveExceptionHandler(int signum) {
 }
 
 static int SYSV_ABI hle_sceKernelRaiseException(uintptr_t thread, int signum) {
+    static std::atomic<int> s_n{0};
+    static const bool s_log_gc = std::getenv("ORBIS_LOG_GC") != nullptr;
+    (void)s_n;
+    if (s_log_gc) std::cout << "[HLE - sceKernelRaiseException] thread=0x" << std::hex << thread << std::dec << " sig=" << signum << "\n";
     return invoke_raise_exception(thread, signum);
 }
 

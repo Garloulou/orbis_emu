@@ -13,6 +13,11 @@ namespace Kernel {
 struct HostMutexObj {
     uint8_t guest_header[128]{}; // FreeBSD libthr struct pthread_mutex compat (+0x20 m_flags)
     std::recursive_mutex mtx;
+    // Attente interruptible : un thread bloque dans mtx.lock() (code hote) ne pouvait pas etre
+    // suspendu par le GC (sceKernelRaiseException) -> ESRCH -> sa pile n'etait pas scannee.
+    std::mutex wmtx;
+    std::condition_variable wcv;
+    std::atomic<int> waiters{0};
 };
 
 static std::mutex g_sync_map_mutex;
@@ -24,6 +29,52 @@ static std::shared_ptr<HostMutexObj> get_mutex_obj(void* key) {
     if (!ptr) ptr = std::make_shared<HostMutexObj>();
     return ptr;
 }
+
+// Verrouillage interruptible : essaie, sinon attend sur wcv en se declarant "en attente HLE"
+// (ScopedWaitGuard) et livre les signaux en attente (suspension par le GC Boehm d'IL2CPP).
+// deadline par defaut = sans limite. Renvoie false a l'expiration.
+static bool mutex_lock_intr(const std::shared_ptr<HostMutexObj>& o,
+                            std::chrono::steady_clock::time_point deadline = {}) {
+    if (o->mtx.try_lock()) return true;
+    const bool timed = deadline != std::chrono::steady_clock::time_point{};
+    o->waiters.fetch_add(1, std::memory_order_acq_rel);
+    bool ok = false;
+    std::unique_lock<std::mutex> lk(o->wmtx);
+    for (;;) {
+        if (o->mtx.try_lock()) { ok = true; break; }
+        if (has_pending_exception()) {
+            lk.unlock();
+            deliver_pending_exception_on_current_thread();
+            lk.lock();
+            continue;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (timed && now >= deadline) break;
+        auto until = now + std::chrono::milliseconds(2);
+        if (timed && deadline < until) until = deadline;
+        ScopedWaitGuard wg([o]() { o->wcv.notify_all(); });
+        o->wcv.wait_until(lk, until);
+    }
+    lk.unlock();
+    o->waiters.fetch_sub(1, std::memory_order_acq_rel);
+    return ok;
+}
+
+static void mutex_unlock_wake(const std::shared_ptr<HostMutexObj>& o) {
+    o->mtx.unlock();
+    if (o->waiters.load(std::memory_order_acquire) > 0) {
+        std::lock_guard<std::mutex> g(o->wmtx);
+        o->wcv.notify_one();
+    }
+}
+
+// Verrou pour condition_variable_any : la reprise du mutex au reveil d'une attente sur
+// variable de condition est elle aussi interruptible.
+struct IntrLock {
+    std::shared_ptr<HostMutexObj> o;
+    void lock() { mutex_lock_intr(o); }
+    void unlock() { mutex_unlock_wake(o); }
+};
 
 static int SYSV_ABI hle_pthread_mutexattr_init(void* attr) { (void)attr; return 0; }
 static int SYSV_ABI hle_pthread_mutexattr_settype(void* attr, int type) { (void)attr; (void)type; return 0; }
@@ -53,7 +104,7 @@ static int SYSV_ABI hle_pthread_mutex_lock(void* mutex) {
     TRACE_WAIT("pthread_mutex_lock", mutex);
     if (!mutex) return 22;
     auto obj = get_mutex_obj(mutex);
-    obj->mtx.lock();
+    mutex_lock_intr(obj);
     restore_current_tcb_fs();
     return 0;
 }
@@ -81,11 +132,7 @@ static int SYSV_ABI hle_scePthreadMutexTimedlock(void* mutex, uint32_t usec) {
     if (!mutex) return -0x7FFDFFEA;
     auto obj = get_mutex_obj(mutex);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(usec);
-    bool acquired = false;
-    while (!(acquired = obj->mtx.try_lock())) {
-        if (std::chrono::steady_clock::now() >= deadline) break;
-        std::this_thread::yield();
-    }
+    const bool acquired = mutex_lock_intr(obj, deadline);
     restore_current_tcb_fs();
     return acquired ? 0 : static_cast<int>(0x8002003C);
 }
@@ -93,7 +140,7 @@ static int SYSV_ABI hle_scePthreadMutexTimedlock(void* mutex, uint32_t usec) {
 static int SYSV_ABI hle_pthread_mutex_unlock(void* mutex) {
     if (!mutex) return 22;
     auto obj = get_mutex_obj(mutex);
-    obj->mtx.unlock();
+    mutex_unlock_wake(obj);
     return 0;
 }
 
@@ -153,21 +200,22 @@ static int SYSV_ABI hle_pthread_cond_wait(void* cond, void* mutex) {
     auto m = get_mutex_obj(mutex);
     for (;;) {
         if (has_pending_exception()) {
-            m->mtx.unlock();
+            mutex_unlock_wake(m);
             deliver_pending_exception_on_current_thread();
-            m->mtx.lock();
+            mutex_lock_intr(m);
         }
         uint64_t seq = c->seq.load(std::memory_order_acquire);
         {
             ScopedWaitGuard wg([c]() { c->cv.notify_all(); });
             if (!has_pending_exception()) {
-                c->cv.wait(m->mtx);
+                IntrLock il{m};
+                c->cv.wait(il);
             }
         }
         if (has_pending_exception()) {
-            m->mtx.unlock();
+            mutex_unlock_wake(m);
             deliver_pending_exception_on_current_thread();
-            m->mtx.lock();
+            mutex_lock_intr(m);
             if (c->seq.load(std::memory_order_acquire) != seq) break;
             continue;
         }
@@ -195,22 +243,23 @@ static int SYSV_ABI hle_pthread_cond_timedwait(void* cond, void* mutex, const vo
             std::chrono::seconds(ts->tv_sec) + std::chrono::nanoseconds(ts->tv_nsec)));
     for (;;) {
         if (has_pending_exception()) {
-            m->mtx.unlock();
+            mutex_unlock_wake(m);
             deliver_pending_exception_on_current_thread();
-            m->mtx.lock();
+            mutex_lock_intr(m);
         }
         uint64_t seq = c->seq.load(std::memory_order_acquire);
         std::cv_status st = std::cv_status::no_timeout;
         {
             ScopedWaitGuard wg([c]() { c->cv.notify_all(); });
             if (!has_pending_exception()) {
-                st = c->cv.wait_until(m->mtx, tp);
+                IntrLock il{m};
+                st = c->cv.wait_until(il, tp);
             }
         }
         if (has_pending_exception()) {
-            m->mtx.unlock();
+            mutex_unlock_wake(m);
             deliver_pending_exception_on_current_thread();
-            m->mtx.lock();
+            mutex_lock_intr(m);
             if (c->seq.load(std::memory_order_acquire) != seq) {
                 restore_current_tcb_fs();
                 return 0;
@@ -238,22 +287,23 @@ static int SYSV_ABI hle_scePthreadCondTimedwait(void* cond, void* mutex, uint32_
     auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(usec);
     for (;;) {
         if (has_pending_exception()) {
-            m->mtx.unlock();
+            mutex_unlock_wake(m);
             deliver_pending_exception_on_current_thread();
-            m->mtx.lock();
+            mutex_lock_intr(m);
         }
         uint64_t seq = c->seq.load(std::memory_order_acquire);
         std::cv_status st = std::cv_status::no_timeout;
         {
             ScopedWaitGuard wg([c]() { c->cv.notify_all(); });
             if (!has_pending_exception()) {
-                st = c->cv.wait_until(m->mtx, deadline);
+                IntrLock il{m};
+                st = c->cv.wait_until(il, deadline);
             }
         }
         if (has_pending_exception()) {
-            m->mtx.unlock();
+            mutex_unlock_wake(m);
             deliver_pending_exception_on_current_thread();
-            m->mtx.lock();
+            mutex_lock_intr(m);
             if (c->seq.load(std::memory_order_acquire) != seq) {
                 restore_current_tcb_fs();
                 return 0;
@@ -327,9 +377,22 @@ static int SYSV_ABI hle_scePthreadRwlockInit(void* rw, const void* attr, const c
     return hle_pthread_rwlock_init(rw, attr);
 }
 
+// Attente interruptible sur rwlock (cf. mutex_lock_intr) : sondage court, signaux livres.
+template <typename TryFn>
+static void rwlock_wait_intr(TryFn try_fn) {
+    if (try_fn()) return;
+    for (;;) {
+        if (has_pending_exception()) deliver_pending_exception_on_current_thread();
+        if (try_fn()) return;
+        ScopedWaitGuard wg([]() {});
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+}
+
 static int SYSV_ABI hle_pthread_rwlock_rdlock(void* rw) {
     if (!rw) return 22;
-    get_rwlock_obj(rw)->mtx.lock_shared();
+    auto obj = get_rwlock_obj(rw);
+    rwlock_wait_intr([&]() { return obj->mtx.try_lock_shared(); });
     restore_current_tcb_fs();
     return 0;
 }
@@ -344,7 +407,7 @@ static int SYSV_ABI hle_pthread_rwlock_tryrdlock(void* rw) {
 static int SYSV_ABI hle_pthread_rwlock_wrlock(void* rw) {
     if (!rw) return 22;
     auto obj = get_rwlock_obj(rw);
-    obj->mtx.lock();
+    rwlock_wait_intr([&]() { return obj->mtx.try_lock(); });
     obj->write_locked = true;
     restore_current_tcb_fs();
     return 0;
