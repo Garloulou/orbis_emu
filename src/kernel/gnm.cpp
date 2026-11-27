@@ -1007,11 +1007,12 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
             const uint32_t surf_h = static_cast<uint32_t>((slice_tiles * 64ULL) / surf_w);
             if (surf_w >= 8 && surf_w <= 4096 && surf_h >= 8 && surf_h <= 4096 &&
                 surf_w >= rt_w && surf_h + 8 >= rt_h) {
-                // Hauteur logique : retirer le padding de tuile (ex: 1088 -> 1080) si le viewport l'indique
+                // Taille logique : retirer le padding d'alignement tuile PS4 (64/128 px) si le viewport
+                // couvre >= 75% de la surface, tout en preservant les vrais sous-viewports (<= 50%).
                 uint32_t h = surf_h;
-                if (rt_h <= surf_h && surf_h - rt_h < 16U) h = rt_h;
+                if (rt_h <= surf_h && (surf_h - rt_h <= 128U) && (rt_h * 4U >= surf_h * 3U)) h = rt_h;
                 uint32_t w = surf_w;
-                if (rt_w <= surf_w && surf_w - rt_w < 16U) w = rt_w;
+                if (rt_w <= surf_w && (surf_w - rt_w <= 128U) && (rt_w * 4U >= surf_w * 3U)) w = rt_w;
                 rt_w = w;
                 rt_h = h;
             }

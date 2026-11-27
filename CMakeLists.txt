@@ -77,6 +77,7 @@ add_executable(orbis_emu
     src/kernel/videodec.cpp
     src/kernel/syscalls.cpp
     src/kernel/profiler.cpp
+    src/kernel/discord_rpc.cpp
     ${ORBIS_HLE_SOURCES}
     src/loader/loader.cpp
 )
@@ -84,7 +85,7 @@ add_executable(orbis_emu
 target_include_directories(orbis_emu PRIVATE src)
 
 target_link_libraries(orbis_emu PRIVATE
-    user32 gdi32 winmm d3d11 dxgi d3dcompiler opengl32 mfplat mfuuid ole32)
+    user32 gdi32 winmm winhttp d3d11 dxgi d3dcompiler opengl32 mfplat mfuuid ole32)
 
 if(MINGW AND ORBIS_STATIC_RUNTIME)
     target_link_options(orbis_emu PRIVATE -static -static-libgcc -static-libstdc++)

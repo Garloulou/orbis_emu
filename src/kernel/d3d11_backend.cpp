@@ -183,6 +183,8 @@ struct D3D11Backend::Impl {
         ID3D11RenderTargetView*   rtv = nullptr;
         ID3D11ShaderResourceView* srv = nullptr;
         ID3D11DepthStencilView*   dsv = nullptr;
+        ID3D11Texture2D*          snap_tex = nullptr;
+        ID3D11ShaderResourceView* snap_srv = nullptr;
         uint32_t w = 0, h = 0;
     };
     std::unordered_map<uint64_t, OffscreenRT> offscreen_rts;
@@ -479,6 +481,8 @@ void D3D11Backend::shutdown_locked() {
     for (auto& kv : m_impl->blend_cache) if (kv.second) kv.second->Release();
     m_impl->blend_cache.clear();
     for (auto& kv : m_impl->offscreen_rts) {
+        if (kv.second.snap_srv) kv.second.snap_srv->Release();
+        if (kv.second.snap_tex) kv.second.snap_tex->Release();
         if (kv.second.dsv) kv.second.dsv->Release();
         if (kv.second.srv) kv.second.srv->Release();
         if (kv.second.rtv) kv.second.rtv->Release();
@@ -530,6 +534,8 @@ void D3D11Backend::set_render_target(uint64_t cb_base, uint32_t width, uint32_t 
 
     auto& rt = m_impl->offscreen_rts[cb_base];
     if (!rt.rtv || rt.w != width || rt.h != height) {
+        if (rt.snap_srv) { rt.snap_srv->Release(); rt.snap_srv = nullptr; }
+        if (rt.snap_tex) { rt.snap_tex->Release(); rt.snap_tex = nullptr; }
         if (rt.dsv) { rt.dsv->Release(); rt.dsv = nullptr; }
         if (rt.srv) { rt.srv->Release(); rt.srv = nullptr; }
         if (rt.rtv) { rt.rtv->Release(); rt.rtv = nullptr; }
@@ -666,7 +672,29 @@ ID3D11ShaderResourceView* D3D11Backend::resolve_tsharp_srv(const uint32_t* ts, c
 
     auto rtit = m_impl->offscreen_rts.find(key);
     if (rtit != m_impl->offscreen_rts.end()) {
-        if (key == m_impl->active_rt_base) return nullptr;
+        if (key == m_impl->active_rt_base) {
+            auto& rt = rtit->second;
+            if (!rt.tex) return nullptr;
+            if (!rt.snap_tex && rt.w > 0 && rt.h > 0) {
+                D3D11_TEXTURE2D_DESC sd{};
+                sd.Width = rt.w; sd.Height = rt.h; sd.MipLevels = 1; sd.ArraySize = 1;
+                sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                sd.SampleDesc.Count = 1;
+                sd.Usage = D3D11_USAGE_DEFAULT;
+                sd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                if (SUCCEEDED(m_impl->device->CreateTexture2D(&sd, nullptr, &rt.snap_tex)) && rt.snap_tex) {
+                    m_impl->device->CreateShaderResourceView(rt.snap_tex, nullptr, &rt.snap_srv);
+                }
+            }
+            if (rt.snap_tex && rt.snap_srv) {
+                ID3D11ShaderResourceView* null_srvs[8] = {};
+                m_impl->ctx->PSSetShaderResources(0, 8, null_srvs);
+                m_impl->ctx->CopyResource(rt.snap_tex, rt.tex);
+                if (out_is_rt) *out_is_rt = true;
+                return rt.snap_srv;
+            }
+            return nullptr;
+        }
         if (rtit->second.srv) {
             if (out_is_rt) *out_is_rt = true;
             return rtit->second.srv;
@@ -703,7 +731,10 @@ ID3D11ShaderResourceView* D3D11Backend::resolve_tsharp_srv(const uint32_t* ts, c
         if (approx >= 8 && approx <= (256ULL * 1024ULL * 1024ULL) && gcn_is_valid_ptr(key, approx)) {
             const uint8_t* p = reinterpret_cast<const uint8_t*>(key);
             uint64_t h = 14695981039346656037ULL;
-            const size_t step = std::max<size_t>(8U, (approx / 512U) & ~size_t(7));
+            size_t step = std::max<size_t>(8U, (approx / 512U) & ~size_t(7));
+            if ((dfmt_t == 1 || (dfmt_t == 10 && tile_t == 8)) && approx <= (16ULL * 1024ULL * 1024ULL)) {
+                step = 64U;
+            }
             for (size_t off = 0; off + 8 <= approx; off += step) {
                 uint64_t v = 0;
                 std::memcpy(&v, p + off, 8);

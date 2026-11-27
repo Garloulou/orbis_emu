@@ -275,6 +275,9 @@ static std::string vop2_expr(uint32_t op, const std::string& a, const std::strin
         case 0x25: return "(" + a + " + " + b + ")";
         case 0x26: return "(" + a + " - " + b + ")";
         case 0x27: return "(" + b + " - " + a + ")";
+        case 0x28: return "(" + a + " + " + b + " + ((" + mask + " != 0u) ? 1u : 0u))";
+        case 0x29: return "(" + a + " - " + b + " - ((" + mask + " != 0u) ? 1u : 0u))";
+        case 0x2A: return "(" + b + " - " + a + " - ((" + mask + " != 0u) ? 1u : 0u))";
         case 0x2B: return U("ldexp(" + fa + ", asint(" + b + "))");
         case 0x2F: return "(f32tof16(" + fa + ") | (f32tof16(" + fb + ") << 16))"; // CVT_PKRTZ_F16_F32
         case 0x2E: return "((uint(saturate(" + fa + ") * 65535.0f + 0.5f)) | (uint(saturate(" + fb + ") * 65535.0f + 0.5f) << 16))";
@@ -697,7 +700,7 @@ static bool walk(uint64_t pc, Walker& w) {
                                          (o2 >= 0x22 && o2 <= 0x2A) || o2 >= 0x2D);
                     is_float = !int_op;
                     e = vop2_expr(o2, int_op ? ia : a, int_op ? ib : b, w.vreg(vdst), "0u", w.mask_src(s2));
-                    if (o2 == 0x25 || o2 == 0x26 || o2 == 0x27) is_float = false;
+                    if (o2 >= 0x25 && o2 <= 0x2A) is_float = false;
                 } else if (op >= 384) {                             // VOP1 en VOP3
                     const uint32_t o1 = op - 384;
                     e = vop1_expr(o1, (o1 >= 0x20 && o1 <= 0x36) ? a : ia);

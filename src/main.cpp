@@ -1,6 +1,7 @@
 #include "kernel/memory.h"
 #include "kernel/syscalls.h"
 #include "kernel/profiler.h"
+#include "kernel/discord_rpc.h"
 #include "loader/loader.h"
 #include <iostream>
 #include <fstream>
@@ -595,6 +596,7 @@ int main(int argc, char** argv) {
     }
     LOG_INFO("VFS", "Racine du jeu (/app0) resolue vers : " + game_root);
     syscalls.set_game_root(game_root);
+    Kernel::DiscordRichPresence::start(game_root, elf_path);
 
     LOG_INFO("Loader", "Chargement du binaire : " + elf_path);
     Loader::ElfLoader loader(vm);
@@ -746,6 +748,7 @@ int main(int argc, char** argv) {
     LOG_INFO("Cleanup", "Liberation de la pile principale...");
     vm.free(stack_base, STACK_SIZE);
 
+    Kernel::DiscordRichPresence::stop();
     LOG_INFO("Cleanup", "Arret propre de l'emulateur.");
 
     std::cout.rdbuf(orig_cout);

@@ -79,7 +79,8 @@ public:
     int allocate_direct_memory(uint64_t search_start, uint64_t search_end, size_t length, size_t alignment, int32_t type, uint64_t* out_addr);
     int release_direct_memory(uint64_t start, size_t length);
     int query_direct_memory(uint64_t offset, int flags, SceKernelDirectMemoryQueryInfo* out_info);
-    size_t get_available_direct_memory(uint64_t search_start, uint64_t search_end, size_t alignment);
+    size_t get_available_direct_memory(uint64_t search_start, uint64_t search_end, size_t alignment,
+                                       uint64_t* out_phys_start = nullptr);
 
     static constexpr bool is_power_of_two(uintptr_t value) {
         return value != 0 && (value & (value - 1)) == 0;
