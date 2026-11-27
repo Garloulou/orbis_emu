@@ -1796,7 +1796,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 gp.z_test_en = z_test_en;
                 gp.z_write_en = z_write_en;
                 gp.z_func = z_func;
-                gp.color_write_mask = color_write_mask;
+                gp.color_write_mask = prog->exports_color ? color_write_mask : 0u;
                 gp.scissor_rect = sc_ptr;
                 gp.blend0_reg = blend0;
                 gp.cull_mode = m_state.context_regs[CTX_PA_SU_SC_MODE_CNTL] & 0x7U;

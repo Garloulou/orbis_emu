@@ -62,7 +62,7 @@ private:
     void shutdown_locked();
     // Resout le T# en SRV D3D11 (RT hors ecran, cache, BCn, YUV...). Appele avec m_mtx tenu.
     ::ID3D11ShaderResourceView* resolve_tsharp_srv(const uint32_t* ts, const uint32_t* tsharp_uv,
-                                                        bool* out_is_rt, bool* out_is_bc4);
+                                                        bool* out_is_rt, bool* out_is_bc4, bool gcn_raw = false);
 
     std::mutex        m_mtx;
     std::atomic<bool> m_initialized{false};

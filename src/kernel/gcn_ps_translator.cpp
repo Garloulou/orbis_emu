@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <set>
@@ -35,6 +36,8 @@ struct Walker {
     std::vector<GcnPsTexBinding> tex;
     uint32_t num_attrs = 0;
     bool has_mrt0 = false;
+    bool has_mrtz = false;     // profondeur exportee par le shader (SV_Depth)
+    bool has_any_exp = false;  // au moins un export (couleur, profondeur ou nul)
     std::string fail;
     GcnPsConfig cfg;
 
@@ -64,12 +67,18 @@ struct Walker {
         if (s == 193) return "true";
         return "";
     }
+    // Les variables eN sont declarees en tete de fonction (visibles avant/dans/apres les boucles)
     void set_exec(const std::string& e) {
-        if (e.empty() || e == "true") { exec_expr.clear(); return; }
+        if ((e.empty() || e == "true") && loops.empty()) { exec_expr.clear(); return; }
         const std::string n = "e" + std::to_string(evar++);
-        line("bool " + n + " = " + e + ";");
+        line(n + " = " + (e.empty() ? std::string("true") : e) + ";");
         exec_expr = n;
     }
+    // Boucles structurees (branche arriere S_BRANCH / S_CBRANCH_EXECNZ vers un en-tete)
+    struct LoopCtx { uint64_t header, back, exit; std::string var; int id; };
+    std::vector<LoopCtx> loops;
+    std::map<uint64_t, uint64_t> loop_back;  // en-tete -> pc de la branche arriere
+    int loop_count = 0;
     std::string ex_and(const std::string& c) const {
         return exec_expr.empty() ? c : "(" + exec_expr + " && (" + c + "))";
     }
@@ -317,8 +326,63 @@ static std::string vop1_expr(uint32_t op, const std::string& a) {
 // -------------------------------------------------------------------------
 // Parcours du code
 // -------------------------------------------------------------------------
+// Longueur (en dwords) de l'instruction GCN a pc
+static uint32_t gcn_inst_len(uint64_t pc) {
+    const uint32_t inst = *reinterpret_cast<const uint32_t*>(pc);
+    if ((inst & 0x80000000U) == 0) {
+        const uint32_t top7 = (inst >> 25) & 0x7FU;
+        const uint32_t s0 = inst & 0x1FFU;
+        if (top7 == 0x3FU || top7 == 0x3EU) return (s0 == 255) ? 2 : 1;          // VOP1 / VOPC
+        const uint32_t op = (inst >> 25) & 0x3FU;
+        return (s0 == 255 || op == 0x20 || op == 0x21) ? 2 : 1;                   // VOP2
+    }
+    const uint32_t top9 = (inst >> 23) & 0x1FFU;
+    const uint32_t enc6 = (inst >> 26) & 0x3FU;
+    if (top9 == 0x17FU) return 1;                                                 // SOPP
+    if (top9 == 0x17DU) return ((inst & 0xFFU) == 255) ? 2 : 1;                   // SOP1
+    if (top9 == 0x17EU) return ((inst & 0xFFU) == 255 || ((inst >> 8) & 0xFFU) == 255) ? 2 : 1; // SOPC
+    if (((inst >> 28) & 0xFU) == 0xBU) return 1;                                  // SOPK
+    if (((inst >> 30) & 0x3U) == 2U) return ((inst & 0xFFU) == 255 || ((inst >> 8) & 0xFFU) == 255) ? 2 : 1; // SOP2
+    if (((inst >> 27) & 0x1FU) == 0x18U) return 1;                               // SMRD
+    if (enc6 == 0x32U) return 1;                                                  // VINTRP
+    return 2;                                                                     // VOP3 / MIMG / EXP / MUBUF / MTBUF / DS
+}
+
 static bool walk(uint64_t pc, Walker& w) {
+    // Pre-analyse : branches arrieres = boucles
+    {
+        uint64_t p = pc;
+        for (int i = 0; i < 4096 && gcn_is_valid_ptr(p, 8); ++i) {
+            const uint32_t inst = *reinterpret_cast<const uint32_t*>(p);
+            if (((inst >> 23) & 0x1FFU) == 0x17FU) {
+                const uint32_t op = (inst >> 16) & 0x7FU;
+                if (op == 1) break;
+                const int16_t simm = static_cast<int16_t>(inst & 0xFFFFU);
+                if ((op == 2 || op == 9) && simm < 0) {
+                    const uint64_t t = p + 4 + static_cast<int64_t>(simm) * 4;
+                    auto it = w.loop_back.find(t);
+                    if (it == w.loop_back.end() || it->second < p) w.loop_back[t] = p;
+                }
+            }
+            p += static_cast<uint64_t>(gcn_inst_len(p)) * 4ULL;
+        }
+    }
     for (int step = 0; step < 4096; ++step) {
+        // Entree dans une boucle
+        if (!w.loop_back.empty()) {
+            auto lb = w.loop_back.find(pc);
+            if (lb != w.loop_back.end() && (w.loops.empty() || w.loops.back().header != pc)) {
+                if (w.loops.size() >= 4) { w.fail = "boucles trop imbriquees"; return false; }
+                const int id = w.loop_count++;
+                // EXEC doit etre une variable modifiable : copie dans une nouvelle eN
+                const std::string cur = w.exec_expr.empty() ? std::string("true") : w.exec_expr;
+                const std::string var = "e" + std::to_string(w.evar++);
+                w.line(var + " = " + cur + ";");
+                w.exec_expr = var;
+                w.line("[loop] for (uint li" + std::to_string(id) + " = 0u; li" + std::to_string(id) + " < 128u; ++li" + std::to_string(id) + ") {");
+                w.loops.push_back({pc, lb->second, lb->second + 4, var, id});
+            }
+        }
         if (!gcn_is_valid_ptr(pc, 8)) { w.fail = "code illisible"; return false; }
         const uint32_t inst = *reinterpret_cast<const uint32_t*>(pc);
         const uint32_t inst1 = *reinterpret_cast<const uint32_t*>(pc + 4);
@@ -367,7 +431,32 @@ static bool walk(uint64_t pc, Walker& w) {
                 const uint32_t op = (inst >> 16) & 0x7FU;
                 if (op == 1) break;                                  // S_ENDPGM
                 const uint64_t target = pc + 4 + static_cast<int64_t>(static_cast<int16_t>(inst & 0xFFFFU)) * 4;
-                if (op == 2) { pc = target; continue; }              // S_BRANCH
+                if (!w.loops.empty() && target == w.loops.back().header && pc == w.loops.back().back && (op == 2 || op == 9)) {
+                    // Fin d'iteration : EXEC courant -> variable de boucle ; sortie si plus aucun pixel actif
+                    const auto L = w.loops.back();
+                    const std::string cur = w.exec_expr.empty() ? std::string("true") : w.exec_expr;
+                    if (cur != L.var) w.line(L.var + " = " + cur + ";");
+                    w.line("if (!" + L.var + ") break;");
+                    w.line("}");
+                    w.exec_expr = L.var;
+                    w.loops.pop_back();
+                    pc = L.exit;
+                    continue;
+                }
+                if (op == 8 && !w.loops.empty() && target >= w.loops.back().exit) {
+                    // S_CBRANCH_EXECZ vers la sortie : break quand le pixel n'est plus actif
+                    const auto& L = w.loops.back();
+                    const std::string cur = w.exec_expr.empty() ? std::string("true") : w.exec_expr;
+                    if (cur != L.var) w.line(L.var + " = " + cur + ";");
+                    w.line("if (!" + L.var + ") break;");
+                    w.exec_expr = L.var;
+                }
+                if (op == 2) {                                       // S_BRANCH
+                    if (target <= pc && !w.loops.empty()) { w.fail = "branche arriere non structuree"; return false; }
+                    if (target <= pc) { w.fail = "boucle non reconnue"; return false; }
+                    pc = target; continue;
+                }
+                if ((op >= 4 && op <= 7) && !w.loops.empty()) { w.fail = "branche scalaire dans une boucle"; return false; }
                 if (op == 4 || op == 5 || op == 6 || op == 7) {      // SCC0 / SCC1 / VCCZ / VCCNZ
                     bool ev = false;
                     if (op == 4 || op == 5) ev = (op == 4) ? (w.scc == 0) : (w.scc != 0);
@@ -653,18 +742,22 @@ static bool walk(uint64_t pc, Walker& w) {
                 const uint32_t vaddr = inst1 & 0xFFU, vdata = (inst1 >> 8) & 0xFFU;
                 const uint32_t srsrc = ((inst1 >> 16) & 0x1FU) << 2, ssamp = ((inst1 >> 21) & 0x1FU) << 2;
                 const bool is_load = (op == 0x00 || op == 0x01); // IMAGE_LOAD / IMAGE_LOAD_MIP
-                if (!(is_load || op == 0x20 || op == 0x24 || op == 0x25 || op == 0x27)) { w.fail = "MIMG op " + std::to_string(op); return false; }
+                const bool is_resinfo = (op == 0x0E);             // IMAGE_GET_RESINFO
+                const bool is_sample = (op >= 0x20 && op <= 0x3F);
+                const bool is_gather = (op >= 0x40 && op <= 0x5F);
+                if (!(is_load || is_resinfo || is_sample || is_gather)) { w.fail = "MIMG op " + std::to_string(op); return false; }
                 if (da) { w.fail = "texture tableau"; return false; }
                 if (srsrc + 8 > 104) { w.fail = "srsrc invalide"; return false; }
                 GcnPsTexBinding b{};
                 for (int d = 0; d < 8; ++d) b.ts_slot[d] = w.cur[srsrc + d];
-                for (int d = 0; d < 4; ++d) b.ss_slot[d] = is_load ? -1 : w.cur[ssamp + d];
-                b.is_load = is_load;
+                const bool no_sampler = is_load || is_resinfo;
+                for (int d = 0; d < 4; ++d) b.ss_slot[d] = no_sampler ? -1 : w.cur[ssamp + d];
+                b.is_load = no_sampler;
                 if (b.ts_slot[0] < 0 || b.ts_slot[1] < 0 || b.ts_slot[2] < 0) { w.fail = "T# non defini"; return false; }
                 int ti = -1;
                 for (size_t k = 0; k < w.tex.size(); ++k) {
                     if (std::memcmp(w.tex[k].ts_slot, b.ts_slot, sizeof(b.ts_slot)) == 0 &&
-                        std::memcmp(w.tex[k].ss_slot, b.ss_slot, sizeof(b.ss_slot)) == 0 && w.tex[k].is_load == is_load) { ti = static_cast<int>(k); break; }
+                        std::memcmp(w.tex[k].ss_slot, b.ss_slot, sizeof(b.ss_slot)) == 0 && w.tex[k].is_load == no_sampler) { ti = static_cast<int>(k); break; }
                 }
                 if (ti < 0) {
                     if (w.tex.size() >= GCN_PS_MAX_TEX) { w.fail = "plus de 8 textures"; return false; }
@@ -674,25 +767,95 @@ static bool walk(uint64_t pc, Walker& w) {
                 if (w.emit) {
                     const std::string T = "T" + std::to_string(ti), SS = "SS" + std::to_string(ti);
                     auto fr = [&](uint32_t i) { return "asfloat(" + w.vreg(vaddr + i) + ")"; };
-                    std::string sample;
-                    if (is_load)        sample = T + ".Load(int3(asint(" + w.vreg(vaddr) + "), asint(" + w.vreg(vaddr + 1) + "), " +
-                                                 (op == 0x01 ? "asint(" + w.vreg(vaddr + 2) + ")" : std::string("0")) + "))";
-                    else if (op == 0x20) sample = T + ".Sample(" + SS + ", float2(" + fr(0) + ", " + fr(1) + "))";
-                    else if (op == 0x24) sample = T + ".SampleLevel(" + SS + ", float2(" + fr(0) + ", " + fr(1) + "), " + fr(2) + ")";
-                    else if (op == 0x27) sample = T + ".SampleLevel(" + SS + ", float2(" + fr(0) + ", " + fr(1) + "), 0.0f)";
-                    else                 sample = T + ".SampleBias(" + SS + ", float2(" + fr(1) + ", " + fr(2) + "), " + fr(0) + ")";
                     const std::string tv = "t" + std::to_string(step);
-                    w.line("float4 " + tv + " = gcn_swz(" + sample + ", SWZ[" + std::to_string(ti >> 2) + "][" + std::to_string(ti & 3) + "]);");
+                    const std::string swz = "SWZ[" + std::to_string(ti >> 2) + "][" + std::to_string(ti & 3) + "]";
                     static const char* ch = "xyzw";
-                    uint32_t o = 0;
-                    for (int c = 0; c < 4; ++c) {
-                        if (dmask & (1u << c)) { w.vset(vdata + o, "asuint(" + tv + "." + ch[c] + ")"); ++o; }
+                    if (is_resinfo) {
+                        // IMAGE_GET_RESINFO : largeur, hauteur, profondeur, nombre de mips
+                        w.line("uint " + tv + "w, " + tv + "h, " + tv + "m; " + T + ".GetDimensions(asuint(" + w.vreg(vaddr) + "), " + tv + "w, " + tv + "h, " + tv + "m);");
+                        const std::string vals[4] = {tv + "w", tv + "h", "1u", tv + "m"};
+                        uint32_t o = 0;
+                        for (int c = 0; c < 4; ++c) if (dmask & (1u << c)) { w.vset(vdata + o, vals[c]); ++o; }
+                    } else if (is_load) {
+                        const std::string sample = T + ".Load(int3(asint(" + w.vreg(vaddr) + "), asint(" + w.vreg(vaddr + 1) + "), " +
+                                                   (op == 0x01 ? "asint(" + w.vreg(vaddr + 2) + ")" : std::string("0")) + "))";
+                        w.line("float4 " + tv + " = gcn_swz(" + sample + ", " + swz + ");");
+                        uint32_t o = 0;
+                        for (int c = 0; c < 4; ++c) if (dmask & (1u << c)) { w.vset(vdata + o, "asuint(" + tv + "." + ch[c] + ")"); ++o; }
+                    } else {
+                        // Echantillonnage generique. Ordre des VGPR d'adresse (ISA SI) :
+                        // [offset] [biais] [z de comparaison] [derivees] s t [lod | clamp]
+                        const uint32_t grp = op & 0x1F;             // variante dans le groupe SAMPLE / GATHER4
+                        const bool has_o = (grp & 0x10) != 0;       // _O
+                        const bool has_c = (grp & 0x08) != 0;       // _C
+                        const uint32_t kind = grp & 0x7;            // 0 -,1 CL,2 D,3 D_CL,4 L,5 B,6 B_CL,7 LZ
+                        uint32_t a = vaddr;
+                        std::string off_expr, bias_expr, ref_expr, ddx, ddy, lod_expr;
+                        if (has_o) off_expr = w.vreg(a++);
+                        if (kind == 5 || kind == 6) bias_expr = fr(a++ - vaddr);
+                        if (has_c) ref_expr = fr(a++ - vaddr);
+                        if (kind == 2 || kind == 3) {
+                            const std::string d0 = fr(a - vaddr), d1 = fr(a + 1 - vaddr), d2 = fr(a + 2 - vaddr), d3 = fr(a + 3 - vaddr);
+                            ddx = "float2(" + d0 + ", " + d1 + ")"; ddy = "float2(" + d2 + ", " + d3 + ")";
+                            a += 4;
+                        }
+                        std::string uv = "float2(" + fr(a - vaddr) + ", " + fr(a + 1 - vaddr) + ")";
+                        a += 2;
+                        if (kind == 4) lod_expr = fr(a - vaddr);
+                        if (has_o) {
+                            // Offset texel signe (6 bits par axe) : converti en UV (les offsets HLSL doivent etre constants)
+                            w.line("uint " + tv + "w, " + tv + "h; " + T + ".GetDimensions(" + tv + "w, " + tv + "h);");
+                            w.line("float2 " + tv + "o = float2(float(asint(" + off_expr + " << 26) >> 26), float(asint(" + off_expr + " << 18) >> 26)) / float2(max(" + tv + "w, 1u), max(" + tv + "h, 1u));");
+                            uv = "(" + uv + " + " + tv + "o)";
+                        }
+                        std::string sample;
+                        if (is_gather) {
+                            int comp = 0;
+                            for (int c = 0; c < 4; ++c) if (dmask & (1u << c)) { comp = c; break; }
+                            static const char* gname[4] = {"GatherRed", "GatherGreen", "GatherBlue", "GatherAlpha"};
+                            sample = T + "." + gname[comp] + "(" + SS + ", " + uv + ")";
+                        } else if (kind == 2 || kind == 3) sample = T + ".SampleGrad(" + SS + ", " + uv + ", " + ddx + ", " + ddy + ")";
+                        else if (kind == 4) sample = T + ".SampleLevel(" + SS + ", " + uv + ", " + lod_expr + ")";
+                        else if (kind == 7) sample = T + ".SampleLevel(" + SS + ", " + uv + ", 0.0f)";
+                        else if (kind == 5 || kind == 6) sample = T + ".SampleBias(" + SS + ", " + uv + ", clamp(" + bias_expr + ", -15.99f, 15.99f))";
+                        else sample = T + ".Sample(" + SS + ", " + uv + ")";
+                        if (is_gather) {
+                            w.line("float4 " + tv + " = " + sample + ";");
+                            if (has_c) {
+                                const int ss0 = b.ss_slot[0];
+                                const std::string fn = (ss0 >= 0) ? "((" + w.slot_expr(ss0) + " >> 12) & 7u)" : std::string("3u");
+                                w.line(tv + " = float4(gcn_cmp(" + ref_expr + ", " + tv + ".x, " + fn + "), gcn_cmp(" + ref_expr + ", " + tv + ".y, " + fn + "), gcn_cmp(" + ref_expr + ", " + tv + ".z, " + fn + "), gcn_cmp(" + ref_expr + ", " + tv + ".w, " + fn + "));");
+                            }
+                            for (int c = 0; c < 4; ++c) w.vset(vdata + c, "asuint(" + tv + "." + ch[c] + ")");
+                        } else {
+                            w.line("float4 " + tv + " = gcn_swz(" + sample + ", " + swz + ");");
+                            if (has_c) {
+                                // Comparaison de profondeur (S#.DEPTH_COMPARE_FUNC) : resultat 0/1 dans .x
+                                const int ss0 = b.ss_slot[0];
+                                const std::string fn = (ss0 >= 0) ? "((" + w.slot_expr(ss0) + " >> 12) & 7u)" : std::string("3u");
+                                w.line(tv + " = gcn_cmp(" + ref_expr + ", " + tv + ".x, " + fn + ").xxxx;");
+                            }
+                            uint32_t o = 0;
+                            for (int c = 0; c < 4; ++c) if (dmask & (1u << c)) { w.vset(vdata + o, "asuint(" + tv + "." + ch[c] + ")"); ++o; }
+                        }
                     }
                 }
             } else if (enc6 == 0x3EU) {                            // ---- EXP
                 len = 2;
                 const uint32_t en = inst & 0xFU, target = (inst >> 4) & 0x3FU, compr = (inst >> 10) & 1U;
+                if (w.emit && (target == 8 || target == 9)) {
+                    // MRTZ (profondeur ecrite par le shader) / export nul (shader de "kill" seul)
+                    if (target == 8 && (en & 1u)) {
+                        const std::string zv = "asfloat(" + w.vreg(inst1 & 0xFFU) + ")";
+                        w.line("oz = " + (w.exec_expr.empty() ? zv : (w.exec_expr + " ? " + zv + " : oz")) + ";");
+                        w.has_mrtz = true;
+                    }
+                    if (!w.exec_expr.empty()) { w.exp_masked = true; w.line("xp = xp || " + w.exec_expr + ";"); }
+                    else w.line("xp = true;");
+                    w.has_any_exp = true;
+                }
                 if (w.emit && target == 0) {
+                    w.has_any_exp = true;
                     w.line("float4 mprev" + std::to_string(step) + " = mrt0;");
                     const uint32_t v0 = inst1 & 0xFFU, v1 = (inst1 >> 8) & 0xFFU, v2 = (inst1 >> 16) & 0xFFU, v3 = (inst1 >> 24) & 0xFFU;
                     if (compr) {
@@ -730,6 +893,7 @@ static bool walk(uint64_t pc, Walker& w) {
         }
         pc += static_cast<uint64_t>(len) * 4ULL;
     }
+    if (!w.loops.empty()) { w.fail = "boucle non fermee"; return false; }
     return true;
 }
 
@@ -779,9 +943,9 @@ const GcnPsProgram* gcn_get_ps_program(uint64_t pc, const GcnPsConfig& cfg, cons
     if (!walk(pc, w)) {
         prog.ok = false;
         prog.fail_reason = w.fail;
-    } else if (!w.has_mrt0) {
+    } else if (!w.has_mrt0 && !w.has_any_exp) {
         prog.ok = false;
-        prog.fail_reason = "pas d'export MRT0";
+        prog.fail_reason = "aucun export";
     } else {
         std::ostringstream s;
         s << "// PS GCN traduit @0x" << std::hex << pc << " hash=0x" << h << std::dec << "\n";
@@ -798,16 +962,19 @@ const GcnPsProgram* gcn_get_ps_program(uint64_t pc, const GcnPsConfig& cfg, cons
         // Swizzle dst_sel du T# (3 bits par canal : 0=0, 1=1, 4..7 = R,G,B,A)
         s << "float gcn_ch(float4 t, uint s) { return s == 0u ? 0.0f : (s == 1u ? 1.0f : (s == 4u ? t.x : (s == 5u ? t.y : (s == 6u ? t.z : (s == 7u ? t.w : 1.0f))))); }\n";
         s << "float4 gcn_swz(float4 t, uint d) { if (d == 0u) return t; return float4(gcn_ch(t, d & 7u), gcn_ch(t, (d >> 3) & 7u), gcn_ch(t, (d >> 6) & 7u), gcn_ch(t, (d >> 9) & 7u)); }\n";
+        s << "float gcn_cmp(float r, float v, uint f) { bool b = (f == 1u) ? (r < v) : (f == 2u) ? (r == v) : (f == 3u) ? (r <= v) : (f == 4u) ? (r > v) : (f == 5u) ? (r != v) : (f == 6u) ? (r >= v) : (f == 7u); return b ? 1.0f : 0.0f; }\n";
         s << "bool gcn_class(uint v, uint m) { float f = asfloat(v); bool r = false;\n"
              "  if (f != f) r = r || ((m & 3u) != 0u);\n"
              "  else if (isinf(f)) r = r || ((m & (f < 0 ? 4u : 512u)) != 0u);\n"
              "  else if (f == 0.0f) r = r || ((m & ((v >> 31) != 0u ? 32u : 64u)) != 0u);\n"
              "  else r = r || ((m & (f < 0 ? 8u : 256u)) != 0u);\n"
              "  return r; }\n";
-        s << "float4 PSMain(PSIn IN) : SV_Target {\n";
+        if (w.has_mrtz) s << "struct PSOut { float4 c : SV_Target0; float z : SV_Depth; };\nPSOut PSMain(PSIn IN) {\n";
+        else s << "float4 PSMain(PSIn IN) : SV_Target {\n";
         for (uint32_t v : w.used_vgpr) s << "    uint r" << v << " = 0u;\n";
         for (uint32_t m : w.used_mask) s << "    bool m" << m << " = false;\n";
-        s << "    float4 mrt0 = float4(0.0f, 0.0f, 0.0f, 1.0f);\n    bool xp = false;\n";
+        for (int e = 0; e < w.evar; ++e) s << "    bool e" << e << " = true;\n";
+        s << "    float4 mrt0 = float4(0.0f, 0.0f, 0.0f, 1.0f);\n    bool xp = false;\n    float oz = IN.pos.z;\n";
         // VGPR d'entree (SPI_PS_INPUT_ADDR) : barycentriques (inutiles : on lit les attributs
         // interpoles par le materiel) puis position ecran
         {
@@ -826,7 +993,9 @@ const GcnPsProgram* gcn_get_ps_program(uint64_t pc, const GcnPsConfig& cfg, cons
         }
         s << w.body.str();
         if (w.exp_masked) s << "    if (!xp) discard;\n";
-        s << "    return mrt0;\n}\n";
+        if (w.has_mrtz) s << "    PSOut o; o.c = mrt0; o.z = saturate(oz); return o;\n}\n";
+        else s << "    return mrt0;\n}\n";
+        prog.exports_color = w.has_mrt0;
         prog.ok = true;
         prog.hlsl = s.str();
         prog.num_slots = w.nslots;
@@ -841,6 +1010,10 @@ const GcnPsProgram* gcn_get_ps_program(uint64_t pc, const GcnPsConfig& cfg, cons
             if (wd == 0xBF810000U) break;
         }
         std::cout << std::dec << "\n";
+    }
+    if (prog.ok && std::getenv("ORBIS_GCN_DEBUG")) {
+        std::ofstream hf("gcn_ps_all.hlsl", std::ios::app);
+        hf << "//==== key=0x" << std::hex << key << std::dec << "\n" << prog.hlsl << "\n";
     }
     static int s_logged = 0;
     if (s_logged < 64) {

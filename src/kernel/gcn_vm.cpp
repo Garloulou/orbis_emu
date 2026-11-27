@@ -292,6 +292,8 @@ static uint64_t ps4_tiled_byte_offset(uint32_t x, uint32_t y,
            (high_off << (8U + num_pipe_bits + num_bank_bits));
 }
 
+static thread_local bool t_tex_range_ok = false;
+
 const uint32_t* GcnVm::get_decoded_texture(const uint32_t tsharp[8], uint32_t& out_w, uint32_t& out_h) {
     out_w = 0; out_h = 0;
     if (!tsharp) return nullptr;
@@ -310,6 +312,16 @@ const uint32_t* GcnVm::get_decoded_texture(const uint32_t tsharp[8], uint32_t& o
     // FIX #1 : clé incluant swizzle + tile_mode (evite les collisions entre T# differents)
     const uint32_t dst_sel = tsharp[3] & 0xFFFU;
     const bool is_linear = (tile_mode == 8 || tile_mode == 31);
+    // Validation de la plage memoire UNE fois (avant : gcn_is_valid_ptr par texel, tres lent)
+    {
+        uint32_t bpp_x2 = 8;
+        switch (dfmt) { case 1: bpp_x2 = 2; break; case 3: case 16: case 17: case 18: case 19: bpp_x2 = 4; break;
+                        case 35: case 38: bpp_x2 = 1; break; case 36: case 37: case 39: case 40: case 41: bpp_x2 = 2; break;
+                        case 11: case 12: bpp_x2 = 16; break; case 13: bpp_x2 = 24; break; case 14: bpp_x2 = 32; break; default: break; }
+        const uint64_t ap = (static_cast<uint64_t>(pitch) + 127ULL) & ~127ULL, ah = (static_cast<uint64_t>(height) + 127ULL) & ~127ULL;
+        const uint64_t foot = ap * ah * bpp_x2 / 2;
+        t_tex_range_ok = foot > 0 && foot < (1ULL << 31) && gcn_is_valid_ptr(base_addr, static_cast<size_t>(foot));
+    }
 
     // Textures lineaires = dynamiques (frames video, RT) -> pas de cache
     if (is_linear) {
@@ -329,7 +341,7 @@ const uint32_t* GcnVm::get_decoded_texture(const uint32_t tsharp[8], uint32_t& o
             for (uint32_t by = 0; by < bh; ++by) {
                 for (uint32_t bx = 0; bx < bw; ++bx) {
                     uint64_t ptr = base_addr + ps4_tiled_byte_offset(bx, by, bpitch, bh, bpp * 8U, tile_mode);
-                    if (!gcn_is_valid_ptr(ptr, bpp)) continue;
+                    if (!t_tex_range_ok && !gcn_is_valid_ptr(ptr, bpp)) continue;
                     const uint8_t* blk = reinterpret_cast<const uint8_t*>(ptr);
                     uint32_t base_y = by << 2;
                     uint32_t base_x = bx << 2;
@@ -363,7 +375,7 @@ const uint32_t* GcnVm::get_decoded_texture(const uint32_t tsharp[8], uint32_t& o
             for (uint32_t ty = 0; ty < height; ++ty) {
                 for (uint32_t tx = 0; tx < width; ++tx) {
                     uint64_t ptr = base_addr + ps4_tiled_byte_offset(tx, ty, pitch, height, 32U, tile_mode);
-                    if (!gcn_is_valid_ptr(ptr, 4)) continue;
+                    if (!t_tex_range_ok && !gcn_is_valid_ptr(ptr, 4)) continue;
                     const uint8_t* p = reinterpret_cast<const uint8_t*>(ptr);
                     if (default_swizzle) {
                         dt.pixels[static_cast<size_t>(ty) * width + tx] =
@@ -388,7 +400,7 @@ const uint32_t* GcnVm::get_decoded_texture(const uint32_t tsharp[8], uint32_t& o
             for (uint32_t ty = 0; ty < height; ++ty) {
                 for (uint32_t tx = 0; tx < width; ++tx) {
                     uint64_t ptr = base_addr + ps4_tiled_byte_offset(tx, ty, pitch, height, 8U, tile_mode);
-                    if (!gcn_is_valid_ptr(ptr, 1)) continue;
+                    if (!t_tex_range_ok && !gcn_is_valid_ptr(ptr, 1)) continue;
                     uint8_t v8 = *reinterpret_cast<const uint8_t*>(ptr);
                     uint32_t r = map_r8(sel_x, v8), g = map_r8(sel_y, v8);
                     uint32_t b = map_r8(sel_z, v8), a = (sel_w == 0) ? 0U : ((sel_w == 4) ? v8 : 255U);
@@ -412,7 +424,7 @@ const uint32_t* GcnVm::get_decoded_texture(const uint32_t tsharp[8], uint32_t& o
             for (uint32_t ty = 0; ty < height; ++ty) {
                 for (uint32_t tx = 0; tx < width; ++tx) {
                     uint64_t ptr = base_addr + ps4_tiled_byte_offset(tx, ty, pitch, height, 16U, tile_mode);
-                    if (!gcn_is_valid_ptr(ptr, 2)) continue;
+                    if (!t_tex_range_ok && !gcn_is_valid_ptr(ptr, 2)) continue;
                     const uint8_t* p = reinterpret_cast<const uint8_t*>(ptr);
                     if (has_swizzle) {
                         dt.pixels[static_cast<size_t>(ty) * width + tx] =
@@ -432,7 +444,7 @@ const uint32_t* GcnVm::get_decoded_texture(const uint32_t tsharp[8], uint32_t& o
             for (uint32_t ty = 0; ty < height; ++ty) {
                 for (uint32_t tx = 0; tx < width; ++tx) {
                     uint64_t ptr = base_addr + ps4_tiled_byte_offset(tx, ty, pitch, height, 16U, tile_mode);
-                    if (!gcn_is_valid_ptr(ptr, 2)) continue;
+                    if (!t_tex_range_ok && !gcn_is_valid_ptr(ptr, 2)) continue;
                     uint16_t v = *reinterpret_cast<const uint16_t*>(ptr);
                     uint32_t c0 = ((v & 0x1FU) * 255U + 15U) / 31U;
                     uint32_t c1 = (((v >> 5) & 0x3FU) * 255U + 31U) / 63U;
@@ -454,7 +466,7 @@ const uint32_t* GcnVm::get_decoded_texture(const uint32_t tsharp[8], uint32_t& o
             for (uint32_t ty = 0; ty < height; ++ty) {
                 for (uint32_t tx = 0; tx < width; ++tx) {
                     uint64_t ptr = base_addr + ps4_tiled_byte_offset(tx, ty, pitch, height, 32U, tile_mode);
-                    if (!gcn_is_valid_ptr(ptr, 4)) continue;
+                    if (!t_tex_range_ok && !gcn_is_valid_ptr(ptr, 4)) continue;
                     uint32_t v = *reinterpret_cast<const uint32_t*>(ptr);
                     uint32_t r = ((v & 0x3FFU) * 255U) / 1023U;
                     uint32_t g = (((v >> 10) & 0x3FFU) * 255U) / 1023U;
@@ -468,7 +480,7 @@ const uint32_t* GcnVm::get_decoded_texture(const uint32_t tsharp[8], uint32_t& o
             for (uint32_t ty = 0; ty < height; ++ty) {
                 for (uint32_t tx = 0; tx < width; ++tx) {
                     uint64_t ptr = base_addr + ps4_tiled_byte_offset(tx, ty, pitch, height, 64U, tile_mode);
-                    if (!gcn_is_valid_ptr(ptr, 8)) continue;
+                    if (!t_tex_range_ok && !gcn_is_valid_ptr(ptr, 8)) continue;
                     const uint16_t* p = reinterpret_cast<const uint16_t*>(ptr);
                     float tmp[4] = { f16_to_f32(p[0]), f16_to_f32(p[1]), f16_to_f32(p[2]), f16_to_f32(p[3]) };
                     dt.pixels[static_cast<size_t>(ty) * width + tx] = pack_rgba_f(tmp);
@@ -510,7 +522,7 @@ const uint32_t* GcnVm::get_decoded_texture(const uint32_t tsharp[8], uint32_t& o
             for (uint32_t by = 0; by < bh; ++by) {
                 for (uint32_t bx = 0; bx < bw; ++bx) {
                     uint64_t ptr = base_addr + ps4_tiled_byte_offset(bx, by, bpitch, bh, bpp * 8U, tile_mode);
-                    if (!gcn_is_valid_ptr(ptr, bpp)) continue;
+                    if (!t_tex_range_ok && !gcn_is_valid_ptr(ptr, bpp)) continue;
                     const uint8_t* blk = reinterpret_cast<const uint8_t*>(ptr);
                     uint32_t base_y = by << 2;
                     uint32_t base_x = bx << 2;
@@ -544,7 +556,7 @@ const uint32_t* GcnVm::get_decoded_texture(const uint32_t tsharp[8], uint32_t& o
             for (uint32_t ty = 0; ty < height; ++ty) {
                 for (uint32_t tx = 0; tx < width; ++tx) {
                     uint64_t ptr = base_addr + ps4_tiled_byte_offset(tx, ty, pitch, height, 32U, tile_mode);
-                    if (!gcn_is_valid_ptr(ptr, 4)) continue;
+                    if (!t_tex_range_ok && !gcn_is_valid_ptr(ptr, 4)) continue;
                     const uint8_t* p = reinterpret_cast<const uint8_t*>(ptr);
                     if (default_swizzle) {
                         dt.pixels[static_cast<size_t>(ty) * width + tx] =
@@ -569,7 +581,7 @@ const uint32_t* GcnVm::get_decoded_texture(const uint32_t tsharp[8], uint32_t& o
             for (uint32_t ty = 0; ty < height; ++ty) {
                 for (uint32_t tx = 0; tx < width; ++tx) {
                     uint64_t ptr = base_addr + ps4_tiled_byte_offset(tx, ty, pitch, height, 8U, tile_mode);
-                    if (!gcn_is_valid_ptr(ptr, 1)) continue;
+                    if (!t_tex_range_ok && !gcn_is_valid_ptr(ptr, 1)) continue;
                     uint8_t v8 = *reinterpret_cast<const uint8_t*>(ptr);
                     uint32_t r = map_r8(sel_x, v8), g = map_r8(sel_y, v8);
                     uint32_t b = map_r8(sel_z, v8), a = (sel_w == 0) ? 0U : ((sel_w == 4) ? v8 : 255U);
@@ -593,7 +605,7 @@ const uint32_t* GcnVm::get_decoded_texture(const uint32_t tsharp[8], uint32_t& o
             for (uint32_t ty = 0; ty < height; ++ty) {
                 for (uint32_t tx = 0; tx < width; ++tx) {
                     uint64_t ptr = base_addr + ps4_tiled_byte_offset(tx, ty, pitch, height, 16U, tile_mode);
-                    if (!gcn_is_valid_ptr(ptr, 2)) continue;
+                    if (!t_tex_range_ok && !gcn_is_valid_ptr(ptr, 2)) continue;
                     const uint8_t* p = reinterpret_cast<const uint8_t*>(ptr);
                     if (has_swizzle) {
                         dt.pixels[static_cast<size_t>(ty) * width + tx] =
@@ -613,7 +625,7 @@ const uint32_t* GcnVm::get_decoded_texture(const uint32_t tsharp[8], uint32_t& o
             for (uint32_t ty = 0; ty < height; ++ty) {
                 for (uint32_t tx = 0; tx < width; ++tx) {
                     uint64_t ptr = base_addr + ps4_tiled_byte_offset(tx, ty, pitch, height, 16U, tile_mode);
-                    if (!gcn_is_valid_ptr(ptr, 2)) continue;
+                    if (!t_tex_range_ok && !gcn_is_valid_ptr(ptr, 2)) continue;
                     uint16_t v = *reinterpret_cast<const uint16_t*>(ptr);
                     uint32_t c0 = ((v & 0x1FU) * 255U + 15U) / 31U;
                     uint32_t c1 = (((v >> 5) & 0x3FU) * 255U + 31U) / 63U;
@@ -635,7 +647,7 @@ const uint32_t* GcnVm::get_decoded_texture(const uint32_t tsharp[8], uint32_t& o
             for (uint32_t ty = 0; ty < height; ++ty) {
                 for (uint32_t tx = 0; tx < width; ++tx) {
                     uint64_t ptr = base_addr + ps4_tiled_byte_offset(tx, ty, pitch, height, 32U, tile_mode);
-                    if (!gcn_is_valid_ptr(ptr, 4)) continue;
+                    if (!t_tex_range_ok && !gcn_is_valid_ptr(ptr, 4)) continue;
                     uint32_t v = *reinterpret_cast<const uint32_t*>(ptr);
                     uint32_t r = ((v & 0x3FFU) * 255U) / 1023U;
                     uint32_t g = (((v >> 10) & 0x3FFU) * 255U) / 1023U;
@@ -649,7 +661,7 @@ const uint32_t* GcnVm::get_decoded_texture(const uint32_t tsharp[8], uint32_t& o
             for (uint32_t ty = 0; ty < height; ++ty) {
                 for (uint32_t tx = 0; tx < width; ++tx) {
                     uint64_t ptr = base_addr + ps4_tiled_byte_offset(tx, ty, pitch, height, 64U, tile_mode);
-                    if (!gcn_is_valid_ptr(ptr, 8)) continue;
+                    if (!t_tex_range_ok && !gcn_is_valid_ptr(ptr, 8)) continue;
                     const uint16_t* p = reinterpret_cast<const uint16_t*>(ptr);
                     float tmp[4] = { f16_to_f32(p[0]), f16_to_f32(p[1]), f16_to_f32(p[2]), f16_to_f32(p[3]) };
                     dt.pixels[static_cast<size_t>(ty) * width + tx] = pack_rgba_f(tmp);
@@ -720,7 +732,7 @@ bool GcnVm::untile_bc_texture(const uint32_t tsharp[8],
     for (uint32_t by = 0; by < bh; ++by) {
         for (uint32_t bx = 0; bx < bw; ++bx) {
             uint64_t ptr = base_addr + ps4_tiled_byte_offset(bx, by, bpitch, bh, bpp * 8U, tile_mode);
-            if (!gcn_is_valid_ptr(ptr, bpp)) continue;
+            if (!t_tex_range_ok && !gcn_is_valid_ptr(ptr, bpp)) continue;
             std::memcpy(&out_data[(static_cast<size_t>(by) * bw + bx) * bpp],
                         reinterpret_cast<const void*>(ptr), bpp);
         }

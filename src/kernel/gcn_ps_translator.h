@@ -40,7 +40,8 @@ struct GcnPsProgram {
     uint32_t    num_slots = 0;
     uint32_t    num_attrs = 0;          // attributs interpoles lus (ATTR0..N-1)
     std::vector<GcnPsTexBinding> tex;   // textures echantillonnees (max 8)
-    std::vector<uint8_t> branch_dec;    // decisions des branches scalaires rejouees
+    std::vector<uint8_t> branch_dec;
+    bool        exports_color = true;    // false : aucun export MRT0 -> ecritures couleur desactivees    // decisions des branches scalaires rejouees
 };
 
 static constexpr uint32_t GCN_PS_MAX_SLOTS = 512;
