@@ -15,7 +15,7 @@ void install_guest_debug_hooks() {}
 
 static int SYSV_ABI hle_sceKernelLoadStartModule(const char* name, size_t argc, const void* argv, uint32_t flags, void* pOpt, int* pRes) {
     (void)flags; (void)pOpt;
-    std::cout << "[HLE - sceKernelLoadStartModule] Chargement du module : " << (name ? name : "inconnu") << "\n";
+    std::cout << "[HLE - sceKernelLoadStartModule] Chargement du module : " << (name ? name : "inconnu") << " (args=" << argc << ", argp=" << argv << ")\n";
     if (pRes) *pRes = 0;
 
     int handle = 0x2001;
@@ -42,6 +42,9 @@ static int SYSV_ABI hle_sceKernelDlsym(int handle, const char* symbol, void** ad
         uintptr_t addr = SyscallManager::instance()->get_module_loader()->dlsym(handle, symbol);
         if (addr != 0) {
             *addrp = reinterpret_cast<void*>(addr);
+            if (std::getenv("ORBIS_LOG_INIT")) {
+                std::cout << "[HLE - sceKernelDlsym] " << handle << " : " << symbol << " -> 0x" << std::hex << addr << std::dec << "\n";
+            }
             return 0;
         }
     }
@@ -295,10 +298,58 @@ static int SYSV_ABI hle_sceKernelUuidCreate(void* uuid_out) {
     return 0;
 }
 
+// Informations de deroulement de pile (exceptions C++) du module contenant addr.
+// struct { u64 size; char name[256]; u64 eh_frame_hdr; u64 eh_frame; u64 eh_frame_size;
+//          u64 seg0_addr; u64 seg0_size; } (0x130 octets). La libc s'en sert pour lever les
+// exceptions C++ ; IL2CPP (Unity) implemente les exceptions .NET avec : avant, ENOENT ->
+// impossible de lever une exception (Soul Hackers 2 plantait dans la libc).
+static int fill_unwind_info(uintptr_t addr, void* out) {
+    if (!out) return -0x7FFDFFEA;
+    auto* sm = SyscallManager::instance();
+    auto* ld = sm ? sm->get_module_loader() : nullptr;
+    const Loader::LoadedModule* m = ld ? ld->find_module_by_addr(addr) : nullptr;
+    if (!m) return static_cast<int>(0x80020002); // ENOENT
+    uint8_t* p = static_cast<uint8_t*>(out);
+    std::memset(p, 0, 0x130);
+    const uint64_t sz = 0x130;
+    std::memcpy(p, &sz, 8);
+    std::strncpy(reinterpret_cast<char*>(p + 8), m->name.c_str(), 255);
+    uint64_t hdr = 0, frame = 0, frame_size = 0, seg0 = m->base_address, seg0_size = m->total_size;
+    for (const auto& ph : m->phdrs) {
+        if (ph.p_type == 0x6474E550u /* PT_GNU_EH_FRAME */) hdr = m->load_bias + ph.p_vaddr;
+    }
+    for (const auto& ph : m->phdrs) {
+        if (ph.p_type == 1 /* PT_LOAD */ && (ph.p_flags & 1 /* X */)) { seg0 = m->load_bias + ph.p_vaddr; seg0_size = ph.p_memsz; break; }
+    }
+    if (hdr && gcn_is_valid_ptr(hdr, 8)) {
+        const uint8_t* h = reinterpret_cast<const uint8_t*>(hdr);
+        if (h[0] == 1 && h[1] == 0x1B) { // version 1, eh_frame_ptr en pcrel|sdata4
+            int32_t rel = 0; std::memcpy(&rel, h + 4, 4);
+            frame = hdr + 4 + static_cast<int64_t>(rel);
+            if (frame < hdr) frame_size = hdr - frame;
+            else {
+                for (const auto& ph : m->phdrs) {
+                    const uint64_t s = m->load_bias + ph.p_vaddr, e = s + ph.p_memsz;
+                    if (ph.p_type == 1 && frame >= s && frame < e) frame_size = e - frame;
+                }
+            }
+        }
+    }
+    std::memcpy(p + 0x108, &hdr, 8);
+    std::memcpy(p + 0x110, &frame, 8);
+    std::memcpy(p + 0x118, &frame_size, 8);
+    std::memcpy(p + 0x120, &seg0, 8);
+    std::memcpy(p + 0x128, &seg0_size, 8);
+    return 0;
+}
+
 static int SYSV_ABI hle_sceKernelGetModuleInfoForUnwind(uintptr_t addr, int flags, void* info) {
-    (void)addr; (void)flags;
-    if (info) std::memset(info, 0, 0x130);
-    return static_cast<int>(0x80020002); // ENOENT (pas de table unwind externe)
+    (void)flags;
+    return fill_unwind_info(addr, info);
+}
+static int SYSV_ABI hle_sceSysmoduleGetModuleInfoForUnwind(uintptr_t addr, int flags, void* info) {
+    (void)flags;
+    return fill_unwind_info(addr, info);
 }
 
 static int64_t SYSV_ABI hle_sceKernelGetSanitizerReplaceExternal(uint64_t* info) {
@@ -306,7 +357,10 @@ static int64_t SYSV_ABI hle_sceKernelGetSanitizerReplaceExternal(uint64_t* info)
     // il faut des zones isolees et non des qwords colles a d'autres globales.
     alignas(4096) static uint8_t s_dummy_slot0[4096] = {};
     alignas(4096) static uint8_t s_dummy_slot1[4096] = {};
-    if (info && info[0] >= 0x20) {
+    // La libc du firmware (libc.sprx, ex : Soul Hackers 2) passe parfois un pointeur qui n'est PAS
+    // une structure prefixee par sa taille (ici : du code du jeu) : n'ecrire que si la taille est
+    // plausible, sinon on ecrasait le code (plantage au demarrage).
+    if (info && info[0] >= 0x20 && info[0] <= 0x400) {
         uint32_t* flags = reinterpret_cast<uint32_t*>(&info[1]);
         flags[1] = 0; // Sanitizer désactivé
         info[2] = reinterpret_cast<uint64_t>(&s_dummy_slot0);
@@ -336,7 +390,14 @@ static int SYSV_ABI hle_kernel_app_info_sized(void* info, uint64_t size) {
     std::memset(info, 0, static_cast<size_t>(size));
     return 0;
 }
+// Callbacks de fin de thread enregistres par la libc du firmware (libc.sprx) : acceptes mais
+// inutiles ici (destructeurs TLS / atexit des threads non rejoues).
+static int SYSV_ABI hle_kernel_set_thread_callback(void* fn) { (void)fn; return 0; }
+
 void register_kernel_process(SyscallManager& mgr) {
+    REG_HLE("_sceKernelSetThreadDtors", hle_kernel_set_thread_callback);
+    REG_HLE("_sceKernelSetThreadAtexitCount", hle_kernel_set_thread_callback);
+    REG_HLE("_sceKernelSetThreadAtexitReport", hle_kernel_set_thread_callback);
     REG_HLE("sceKernelGetAppInfo", hle_sceKernelGetAppInfo);
     mgr.register_symbol("nid_1yca4VvfcNA", Loader::decode_ps4_b64_nid("1yca4VvfcNA"), reinterpret_cast<uintptr_t>(&hle_kernel_app_info_sized));
     // Objets globaux de donnees (STT_OBJECT)
@@ -391,6 +452,7 @@ void register_kernel_process(SyscallManager& mgr) {
     REG_HLE("printf", hle_printf);
     REG_HLE("puts", hle_puts);
     REG_HLE("sceKernelGetModuleInfoForUnwind", hle_sceKernelGetModuleInfoForUnwind);
+    REG_HLE("sceSysmoduleGetModuleInfoForUnwind", hle_sceSysmoduleGetModuleInfoForUnwind);
     REG_HLE("sceKernelPrintBacktraceWithModuleInfo", hle_sceCommonStubZero);
     REG_HLE("sceKernelGetCompiledSdkVersion", hle_sceKernelGetCompiledSdkVersion);
     REG_HLE("sceKernelGetSystemSwVersion", hle_sceKernelGetSystemSwVersion);

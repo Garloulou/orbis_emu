@@ -3,6 +3,9 @@
 // =========================================================================
 
 #include "kernel/hle/hle_internal.h"
+#ifdef _WIN32
+#include <io.h>
+#endif
 
 namespace Kernel {
 
@@ -74,9 +77,15 @@ static int SYSV_ABI hle_sceKernelReserveVirtualRange(void** addr, size_t len, in
     uintptr_t req = reinterpret_cast<uintptr_t>(*addr);
     bool fixed = (flags & 0x10) != 0;
     size_t align = std::max<size_t>(alignment, VirtualMemoryManager::PAGE_SIZE);
+    // Une reservation ne consomme pas de memoire flexible sur PS4 : la compter dans le budget de
+    // 512 Mo epuisait celui-ci (Unity reserve des dizaines de blocs de 16 Mo -> "cannot allocate
+    // system memory!" dans Soul Hackers 2).
     void* ptr = vm.allocate_aligned(req, len, align, MemoryProtection::ReadWriteExecute,
-                                    fixed, 0, 0, false, true, "ReserveVirtualRange");
-    if (!ptr) return -0x7FFDFFF4;
+                                    fixed, 0, 0, false, false, "ReserveVirtualRange");
+    if (!ptr) {
+        std::cout << "[HLE - sceKernelReserveVirtualRange] ECHEC len=0x" << std::hex << len << " req=0x" << req << " flags=0x" << flags << " align=0x" << alignment << std::dec << "\n";
+        return -0x7FFDFFF4;
+    }
     *addr = ptr;
     return 0;
 }
@@ -157,15 +166,51 @@ static uint64_t SYSV_ABI hle_sceKernelGetDirectMemorySize() {
     return VirtualMemoryManager::TOTAL_DIRECT_MEMORY;
 }
 
+// Projection d'un fichier : copie de son contenu (lecture positionnelle, curseur preserve).
+// Avant, mmap ignorait fd -> memoire vide. IL2CPP (Unity, ex : Soul Hackers 2) projette ainsi
+// global-metadata.dat : metadonnees vides -> "mscorlib.dll" introuvable -> plantage.
+static void mmap_fill_from_file(void* dst, size_t length, int fd, int64_t offset) {
+#ifdef _WIN32
+    HANDLE h = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+    if (h == INVALID_HANDLE_VALUE || !h) return;
+    LARGE_INTEGER zero{}, old{};
+    if (!SetFilePointerEx(h, zero, &old, FILE_CURRENT)) return;
+    LARGE_INTEGER pos{}; pos.QuadPart = offset;
+    if (SetFilePointerEx(h, pos, nullptr, FILE_BEGIN)) {
+        uint8_t* p = static_cast<uint8_t*>(dst);
+        size_t done = 0;
+        while (done < length) {
+            DWORD got = 0;
+            const DWORD chunk = static_cast<DWORD>(std::min<size_t>(length - done, 64u << 20));
+            if (!ReadFile(h, p + done, chunk, &got, nullptr) || got == 0) break; // fin de fichier : le reste reste a zero
+            done += got;
+        }
+    }
+    SetFilePointerEx(h, old, nullptr, FILE_BEGIN);
+#else
+    (void)dst; (void)length; (void)fd; (void)offset;
+#endif
+}
+
 static void* SYSV_ABI hle_mmap(void* addr, size_t length, int prot, int flags, int fd, int64_t offset) {
-    (void)prot; (void)fd; (void)offset;
+    (void)prot;
     if (length == 0 || !SyscallManager::instance()) return reinterpret_cast<void*>(-1);
     bool fixed = (flags & 0x10) != 0; // MAP_FIXED
     void* ptr = SyscallManager::instance()->vm().allocate_aligned(
         reinterpret_cast<uintptr_t>(addr), length, VirtualMemoryManager::PAGE_SIZE,
         MemoryProtection::ReadWriteExecute, fixed, 0, 0, false, false, "mmap");
+    const bool anon = (flags & 0x1000) != 0; // MAP_ANON (FreeBSD)
+    if (ptr && !anon && fd >= 0) mmap_fill_from_file(ptr, length, fd, offset);
+    if (!ptr) std::cout << "[HLE - mmap] ECHEC len=0x" << std::hex << length << " addr=" << addr << " flags=0x" << flags << std::dec << "\n";
     restore_current_tcb_fs();
     return ptr ? ptr : reinterpret_cast<void*>(-1);
+}
+
+static int SYSV_ABI hle_sceKernelMmap(void* addr, size_t length, int prot, int flags, int fd, int64_t offset, void** res) {
+    void* p = hle_mmap(addr, length, prot, flags, fd, offset);
+    if (p == reinterpret_cast<void*>(-1)) return -0x7FFDFFF4; // ENOMEM
+    if (res) *res = p;
+    return 0;
 }
 
 static int SYSV_ABI hle_munmap(void* addr, size_t length) {
@@ -191,6 +236,7 @@ static int SYSV_ABI hle_madvise(void* addr, size_t len, int advice) { (void)addr
 void register_kernel_memory(SyscallManager& mgr) {
     // Memoire virtuelle & Direct Memory
     REG_HLE("mmap", hle_mmap);
+    REG_HLE("sceKernelMmap", hle_sceKernelMmap);
     REG_HLE("munmap", hle_munmap);
     REG_HLE("sceKernelMunmap", hle_sceKernelMunmap);
     REG_HLE("mprotect", hle_mprotect);

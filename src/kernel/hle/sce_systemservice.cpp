@@ -52,7 +52,15 @@ static int SYSV_ABI hle_sceSystemServiceParamGetString(int paramId, char* buf, s
     return 0;
 }
 
+// sceSystemServiceGetHdrToneMapLuminance(SceSystemServiceHdrToneMapLuminance*) : {max, maxFullFrame, min}
+static int SYSV_ABI hle_sceSystemServiceGetHdrToneMapLuminance(float* out) {
+    if (!out) return -0x7F5EFFFE;
+    out[0] = 1000.0f; out[1] = 1000.0f; out[2] = 0.01f;
+    return 0;
+}
+
 void register_sce_systemservice(SyscallManager& mgr) {
+    REG_HLE("sceSystemServiceGetHdrToneMapLuminance", hle_sceSystemServiceGetHdrToneMapLuminance);
     REG_HLE("sceSystemServiceParamGetString", hle_sceSystemServiceParamGetString);
     REG_HLE("sceSystemServiceHideSplashScreen", hle_sceSystemServiceHideSplashScreen);
     REG_HLE("sceSystemServiceGetStatus", hle_sceSystemServiceGetStatus);

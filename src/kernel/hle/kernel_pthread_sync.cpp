@@ -75,6 +75,21 @@ static int SYSV_ABI hle_scePthreadMutexTrylock(void* mutex) {
     return (hle_pthread_mutex_trylock(mutex) == 0) ? 0 : -0x7FFDFFF0; // SCE_KERNEL_ERROR_EBUSY
 }
 
+// scePthreadMutexTimedlock(mutex, usec) : SCE_KERNEL_ERROR_ETIMEDOUT (0x8002003C) a l'expiration
+static int SYSV_ABI hle_scePthreadMutexTimedlock(void* mutex, uint32_t usec) {
+    TRACE_WAIT("scePthreadMutexTimedlock", mutex);
+    if (!mutex) return -0x7FFDFFEA;
+    auto obj = get_mutex_obj(mutex);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(usec);
+    bool acquired = false;
+    while (!(acquired = obj->mtx.try_lock())) {
+        if (std::chrono::steady_clock::now() >= deadline) break;
+        std::this_thread::yield();
+    }
+    restore_current_tcb_fs();
+    return acquired ? 0 : static_cast<int>(0x8002003C);
+}
+
 static int SYSV_ABI hle_pthread_mutex_unlock(void* mutex) {
     if (!mutex) return 22;
     auto obj = get_mutex_obj(mutex);
@@ -378,6 +393,7 @@ void register_kernel_pthread_sync(SyscallManager& mgr) {
     REG_HLE("scePthreadMutexLock", hle_scePthreadMutexLock);
     REG_HLE("pthread_mutex_trylock", hle_pthread_mutex_trylock);
     REG_HLE("scePthreadMutexTrylock", hle_scePthreadMutexTrylock);
+    REG_HLE("scePthreadMutexTimedlock", hle_scePthreadMutexTimedlock);
     REG_HLE("pthread_mutex_unlock", hle_pthread_mutex_unlock);
     REG_HLE("scePthreadMutexUnlock", hle_scePthreadMutexUnlock);
     REG_HLE("pthread_mutex_destroy", hle_pthread_mutex_destroy);

@@ -241,6 +241,8 @@ static int SYSV_ABI hle_scePthreadAttrGet(uintptr_t thread, void* attr) {
     return 0;
 }
 static int SYSV_ABI hle_pthread_attr_stub() { return 0; }
+// Annulation de threads : non emulee ; on renvoie l'etat precedent "active" (0) / "differee" (0)
+static int SYSV_ABI hle_pthread_setcancel(int state, int* old) { (void)state; if (old) *old = 0; return 0; }
 
 // ---- Affinite CPU : memorisee (avant : stubs, GetCurrentCpu renvoyait toujours 0 et les
 // ordonnanceurs de taches par coeur des moteurs ne trouvaient jamais leurs files) ----
@@ -563,6 +565,8 @@ void register_kernel_pthread(SyscallManager& mgr) {
     REG_HLE("pthread_getschedparam", hle_pthread_attr_stub);
     REG_HLE("pthread_setschedparam", hle_pthread_attr_stub);
     REG_HLE("scePthreadGetthreadid", hle_scePthreadGetthreadid);
+    REG_HLE("pthread_setcancelstate", hle_pthread_setcancel);
+    REG_HLE("pthread_setcanceltype", hle_pthread_setcancel);
     REG_HLE("scePthreadYield", hle_scePthreadYield);
     REG_HLE("pthread_cleanup_push", hle_pthread_cleanup_push);
     REG_HLE("pthread_cleanup_pop", hle_pthread_cleanup_pop);

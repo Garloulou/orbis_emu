@@ -182,7 +182,9 @@ static int SYSV_ABI hle_open(const char* path, int flags, int mode) {
         }
     }
 
-    if (real_path.find("2048_save") != std::string::npos ||
+    static const bool s_log_open = std::getenv("ORBIS_LOG_OPEN") != nullptr;
+    if (s_log_open ||
+        real_path.find("2048_save") != std::string::npos ||
         real_path.find(".prx") != std::string::npos ||
         real_path.find(".wav") != std::string::npos ||
         real_path.find("debug.log") != std::string::npos) {
@@ -508,6 +510,7 @@ static int fill_ps4_stat_from_path(const std::string& real_path, ps4_stat_t* psb
 }
 
 static int SYSV_ABI hle_stat(const char* path, void* sb) {
+    if (path && std::getenv("ORBIS_LOG_OPEN")) std::cout << "[HLE - stat] " << path << "\n";
     if (!path || !sb) { t_errno = 14; return -1; }
     std::string real_path = translate_ps4_path(path);
     int res = fill_ps4_stat_from_path(real_path, reinterpret_cast<ps4_stat_t*>(sb));

@@ -201,7 +201,15 @@ static int SYSV_ABI hle_sceVideoOutSetWindowModeMargins(int32_t handle, int32_t 
     return 0;
 }
 
+// sceVideoOutGetEventData(const SceKernelEvent*, int64_t* data) : champ data (+0x10) de l'evenement
+static int SYSV_ABI hle_sceVideoOutGetEventData(const uint8_t* ev, int64_t* data) {
+    if (!ev || !data) return static_cast<int>(0x80290002); // INVALID_ADDRESS
+    std::memcpy(data, ev + 0x10, sizeof(int64_t));
+    return 0;
+}
+
 void register_sce_videoout(SyscallManager& mgr) {
+    REG_HLE("sceVideoOutGetEventData", hle_sceVideoOutGetEventData);
     REG_HLE("sceVideoOutWaitVblank", hle_sceVideoOutWaitVblank);
     REG_HLE("sceVideoOutSetWindowModeMargins", hle_sceVideoOutSetWindowModeMargins);
     REG_HLE("sceVideoOutOpen", hle_sceVideoOutOpen);

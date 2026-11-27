@@ -65,7 +65,7 @@ static const SysModuleIndex& sysmodule_index() {
             "libscesystemservice", "libscesysmodule", "libsceajm", "libscevideodec", "libscevideodec2",
             "libsceavplayer", "libscenet", "libscenetctl", "libscehttp", "libscessl", "libscenpmanager",
             "libscenpcommon", "libscenpwebapi", "libscesavedata", "libscesavedatadialog", "libscecommondialog",
-            "libscemsgdialog", "libsceerrordialog", "libsceplaygo", "libscelibcinternal", "libc",
+            "libscemsgdialog", "libsceerrordialog", "libsceplaygo", "libscelibcinternal",
             "libscevrtracker", "libscecamera", "libscemove", "libsceaudioin"};
         for (const char* d : kDeny) s.deny.insert(d);
         // Mode par defaut "recommended" : uniquement des librairies autonomes (calcul pur), qui ne
@@ -76,7 +76,10 @@ static const SysModuleIndex& sysmodule_index() {
             "libscengs2", "libsceult", "libscejson", "libscejson2", "libscecescs", "libscefont",
             "libscefontft", "libscefreetypeot", "libscefreetype", "libscefreetypeol", "libscefreetypeoptbm",
             "libscejpegdec", "libscejpegenc", "libscepngdec", "libscepngenc", "libscesha1", "libscemd5",
-            "libscexml", "libscezlib"};
+            "libscexml", "libscezlib",
+            // Fournis par le jeu dans sce_module en general ; sinon (ex : Soul Hackers 2, Unity/IL2CPP)
+            // le jeu compte sur ceux du firmware. La version du jeu reste prioritaire (cherchee avant).
+            "libc", "libscefios2"};
         for (const char* a : kRecommended) s.allow.insert(a);
         for (const auto& d : cfg.get_list("sysmodules_deny")) { s.deny.insert(canonical_mod_key(d)); s.allow.erase(canonical_mod_key(d)); }
         for (const auto& a : cfg.get_list("sysmodules_allow")) { s.deny.erase(canonical_mod_key(a)); s.allow.insert(canonical_mod_key(a)); }
@@ -525,7 +528,9 @@ bool ElfLoader::parse_dynamic_section(LoadedModule& mod) {
             case DT_STRSZ:
             case DT_SCE_STRSZ:       mod.strtab_size = dyn.d_un.d_val; break;
 
-            case DT_INIT:            if (dyn.d_un.d_ptr) mod.init_addr = mod.load_bias + dyn.d_un.d_ptr; break;
+            // DT_INIT = 0 est valide sur PS4 : la fonction est au debut du module (ex : Il2CppUserAssemblies.prx
+            // de Soul Hackers 2). Avant, un DT_INIT nul etait ignore -> IL2CPP jamais initialise.
+            case DT_INIT:            mod.init_addr = mod.load_bias + dyn.d_un.d_ptr; break;
             case DT_FINI:            if (dyn.d_un.d_ptr) mod.fini_addr = mod.load_bias + dyn.d_un.d_ptr; break;
             case DT_INIT_ARRAY:      if (dyn.d_un.d_ptr) mod.init_array_addr = mod.load_bias + dyn.d_un.d_ptr; break;
             case DT_INIT_ARRAYSZ:    mod.init_array_sz = dyn.d_un.d_val; break;
@@ -789,6 +794,9 @@ void ElfLoader::run_module_initializers(LoadedModule& mod, int argc, char** argv
 
     using InitFn = void (SYSV_ABI *)(int, char**, char**);
     using ModStartFn = int (SYSV_ABI *)(size_t, const void*);
+    if (std::getenv("ORBIS_LOG_INIT")) {
+        std::cout << "[ELF Loader] init " << mod.name << " base=0x" << std::hex << mod.base_address << " init=+0x" << (mod.init_addr ? mod.init_addr - mod.base_address : 0) << " start=+0x" << (mod.module_start_addr ? mod.module_start_addr - mod.base_address : 0) << " entry=+0x" << (mod.entry_point ? mod.entry_point - mod.base_address : 0) << " initarr=" << (mod.init_array_sz / 8) << std::dec << "\n";
+    }
 
     if (mod.preinit_array_addr && mod.preinit_array_sz >= sizeof(uintptr_t)) {
         size_t cnt = mod.preinit_array_sz / sizeof(uintptr_t);
@@ -802,7 +810,29 @@ void ElfLoader::run_module_initializers(LoadedModule& mod, int argc, char** argv
     }
 
     if (mod.init_addr) {
-        reinterpret_cast<InitFn>(mod.init_addr)(argc, argv, envp);
+        // Convention PS4 des PRX : init(size_t args, const void* argp, int (*func)(size_t, const void*)) ;
+        // elle execute les constructeurs puis appelle func(args, argp) si func != NULL. Lui passer envp
+        // (convention ELF classique) la faisait sauter sur la pile.
+        // Avec func == NULL, l'init saute elle-meme sur le module_start interne du module avec
+        // (args, argp) : il faut donc lui transmettre les vrais arguments de sceKernelLoadStartModule
+        // (les plugins Unity, ex. UnityNpToolkit2, lisent *argp). Si module_start est exporte,
+        // on le passe en func et on ne le rappelle pas ensuite.
+        if (mod.is_prx && mod.init_addr == mod.base_address) {
+            using PrxInitFn = int (SYSV_ABI *)(size_t, const void*, void*);
+            const uintptr_t start = mod.module_start_addr;
+            mod.module_start_addr = 0;
+            // Le noyau PS4 copie argp sur la pile du module et passe toujours un pointeur valide,
+            // meme pour args == 0 : certains module_start (UnityNpToolkit de Realm Rollers) lisent
+            // *argp sans verifier la taille.
+            alignas(16) static const uint8_t s_empty_args[256] = {};
+            const void* argp = mod_argv ? mod_argv : s_empty_args;
+            int rc = reinterpret_cast<PrxInitFn>(mod.init_addr)(mod_argc, argp, reinterpret_cast<void*>(start));
+            if (rc != 0 && rc != 1) {
+                std::cout << "[ELF Loader] " << mod.name << " init/module_start -> 0x" << std::hex << rc << std::dec << "\n";
+            }
+        } else {
+            reinterpret_cast<InitFn>(mod.init_addr)(argc, argv, envp);
+        }
         Kernel::restore_current_tcb_fs();
     }
 
