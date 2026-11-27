@@ -60,6 +60,21 @@ namespace Kernel {
 
 namespace fs = std::filesystem;
 
+// ---- Trace des attentes bloquantes (ORBIS_TRACE_WAIT=1) ----
+// Un thread de surveillance liste toutes les 5 s les attentes en cours depuis > 2 s.
+void wait_trace_begin(const char* what, uint64_t obj, uint64_t ret);
+void wait_trace_end();
+void wait_trace_tick(const char* what, uint64_t ret, const uint64_t* guest_stack); // sommeils / yields repetes
+#define TRACE_TICK(what) wait_trace_tick(what, reinterpret_cast<uint64_t>(__builtin_return_address(0)), \
+    reinterpret_cast<const uint64_t*>(static_cast<char*>(__builtin_frame_address(0)) + 16))
+struct WaitTraceScope {
+    bool on;
+    WaitTraceScope(const char* what, uint64_t obj, uint64_t ret);
+    ~WaitTraceScope() { if (on) wait_trace_end(); }
+};
+#define TRACE_WAIT(what, obj) WaitTraceScope _wts(what, (uint64_t)(uintptr_t)(obj), \
+    reinterpret_cast<uint64_t>(__builtin_return_address(0)))
+
 // --- Types communs -------------------------------------------------------
 #pragma pack(push, 1)
 struct ps4_timespec_t {

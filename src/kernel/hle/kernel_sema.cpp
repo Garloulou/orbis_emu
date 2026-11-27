@@ -43,6 +43,7 @@ static std::shared_ptr<HostSemaObj> get_posix_sema(void* sem) {
 }
 
 static int SYSV_ABI hle_sem_wait(void* sem) {
+    TRACE_WAIT("sem_wait", sem);
     if (!sem) return -1;
     auto s = get_posix_sema(sem);
     std::unique_lock<std::mutex> lk(s->mtx);
@@ -117,6 +118,7 @@ static int SYSV_ABI hle_sceKernelCreateSema(uintptr_t* outSema, const char* name
 }
 
 static int SYSV_ABI hle_sceKernelWaitSema(uintptr_t sem, int needCount, uint32_t* pTimeout) {
+    TRACE_WAIT("sceKernelWaitSema", sem);
     RenderSyncScope rss;
     std::shared_ptr<HostSemaObj> s;
     {
@@ -182,6 +184,7 @@ static int SYSV_ABI hle_sceKernelPollSema(uintptr_t sem, int needCount) {
 }
 
 static int SYSV_ABI hle_sceKernelSignalSema(uintptr_t sem, int signalCount) {
+    TRACE_TICK("SignalSema");
     std::shared_ptr<HostSemaObj> s;
     {
         std::lock_guard<std::mutex> lock(g_sync_map_mutex);

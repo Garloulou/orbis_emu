@@ -50,6 +50,7 @@ static int SYSV_ABI hle_scePthreadMutexInit(void* mutex, const void* attr, const
 }
 
 static int SYSV_ABI hle_pthread_mutex_lock(void* mutex) {
+    TRACE_WAIT("pthread_mutex_lock", mutex);
     if (!mutex) return 22;
     auto obj = get_mutex_obj(mutex);
     obj->mtx.lock();
@@ -58,6 +59,7 @@ static int SYSV_ABI hle_pthread_mutex_lock(void* mutex) {
 }
 
 static int SYSV_ABI hle_scePthreadMutexLock(void* mutex) {
+    TRACE_WAIT("scePthreadMutexLock", mutex);
     return hle_pthread_mutex_lock(mutex) == 0 ? 0 : -0x7FFDFFEA;
 }
 
@@ -126,6 +128,7 @@ static int SYSV_ABI hle_scePthreadCondInit(void* cond, const void* attr, const c
 }
 
 static int SYSV_ABI hle_pthread_cond_wait(void* cond, void* mutex) {
+    TRACE_WAIT("pthread_cond_wait", cond);
     RenderSyncScope rss;
     if (!cond || !mutex) return 22;
     auto c = get_cond_obj(cond);
@@ -157,10 +160,12 @@ static int SYSV_ABI hle_pthread_cond_wait(void* cond, void* mutex) {
 }
 
 static int SYSV_ABI hle_scePthreadCondWait(void* cond, void* mutex) {
+    TRACE_WAIT("scePthreadCondWait", cond);
     return hle_pthread_cond_wait(cond, mutex) == 0 ? 0 : -0x7FFDFFEA;
 }
 
 static int SYSV_ABI hle_pthread_cond_timedwait(void* cond, void* mutex, const void* abstime) {
+    TRACE_WAIT("pthread_cond_timedwait", cond);
     RenderSyncScope rss;
     if (!cond || !mutex) return 22;
     if (!abstime) return hle_pthread_cond_wait(cond, mutex);

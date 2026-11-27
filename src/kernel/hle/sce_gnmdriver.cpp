@@ -35,6 +35,7 @@ static uint32_t SYSV_ABI hle_sceGnmAreSubmitsAllowed() {
 
 static int32_t SYSV_ABI hle_sceGnmSubmitCommandBuffers(uint32_t count, void** dcbGpuAddrs, uint32_t* dcbSizesInBytes,
                                                        void** ccbGpuAddrs, uint32_t* ccbSizesInBytes) {
+    TRACE_TICK("SubmitCommandBuffers");
     static std::atomic<uint64_t> s_submits{0};
     uint64_t n = ++s_submits;
     if (n <= 3 || (n % 600 == 0)) {
@@ -52,6 +53,7 @@ static int32_t SYSV_ABI hle_sceGnmSubmitAndFlipCommandBuffers(uint32_t count, vo
                                                               void** ccbGpuAddrs, uint32_t* ccbSizesInBytes,
                                                               int32_t videoOutHandle, uint32_t displayBufferIndex,
                                                               uint32_t flipMode, int64_t flipArg) {
+    TRACE_TICK("SubmitAndFlip");
     (void)videoOutHandle; (void)flipMode;
     static std::atomic<uint64_t> s_flips{0};
     extern std::thread::id g_render_thread_id;
@@ -122,6 +124,7 @@ static int32_t SYSV_ABI hle_sceGnmEndWorkload(uint64_t workloadId) {
 }
 
 static int32_t SYSV_ABI hle_sceGnmSubmitDone() {
+    TRACE_TICK("SubmitDone");
     notify_gnm_eop_events();
     return 0;
 }

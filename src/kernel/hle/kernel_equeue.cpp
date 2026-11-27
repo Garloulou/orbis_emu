@@ -60,6 +60,7 @@ static int SYSV_ABI hle_sceKernelDeleteEqueue(int eq) {
 }
 
 static int SYSV_ABI hle_sceKernelWaitEqueue(int eq, SceKernelEvent* ev, int num, int* out, const uint32_t* timeoutUs) {
+    TRACE_WAIT("sceKernelWaitEqueue", eq);
     RenderSyncScope rss;
     std::shared_ptr<HostEqueueObj> obj;
     {

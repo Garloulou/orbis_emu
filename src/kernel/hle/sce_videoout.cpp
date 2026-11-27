@@ -69,6 +69,7 @@ static int SYSV_ABI hle_sceVideoOutUnregisterBuffers(int32_t handle, int32_t att
 }
 
 static int SYSV_ABI hle_sceVideoOutSubmitFlip(int32_t handle, int32_t bufferIndex, uint32_t flipMode, int64_t flipArg) {
+    TRACE_TICK("VideoOutSubmitFlip");
     (void)handle; (void)flipMode;
     g_last_flip_arg = static_cast<uint64_t>(flipArg);
     DisplayManager::instance().submit_flip(bufferIndex);
@@ -78,6 +79,7 @@ static int SYSV_ABI hle_sceVideoOutSubmitFlip(int32_t handle, int32_t bufferInde
 }
 
 static int SYSV_ABI hle_sceVideoOutGetFlipStatus(int32_t handle, SceVideoOutFlipStatus* status) {
+    TRACE_TICK("GetFlipStatus");
     (void)handle;
     if (status) {
         uint64_t fc = DisplayManager::instance().get_frame_count();

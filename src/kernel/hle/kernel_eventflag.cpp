@@ -32,6 +32,7 @@ static int SYSV_ABI hle_sceKernelCreateEventFlag(uintptr_t* ef, const char* name
 }
 
 static int SYSV_ABI hle_sceKernelSetEventFlag(uintptr_t ef, uint64_t bitPattern) {
+    TRACE_TICK("SetEventFlag");
     std::shared_ptr<HostEventFlagObj> obj;
     {
         std::lock_guard<std::mutex> lock(g_sync_map_mutex);
@@ -61,6 +62,7 @@ static int SYSV_ABI hle_sceKernelClearEventFlag(uintptr_t ef, uint64_t bitPatter
 }
 
 static int SYSV_ABI hle_sceKernelWaitEventFlag(uintptr_t ef, uint64_t bitPattern, uint32_t waitMode, uint64_t* resultPat, uint32_t* pTimeout) {
+    TRACE_WAIT("sceKernelWaitEventFlag", ef);
     RenderSyncScope rss;
     std::shared_ptr<HostEventFlagObj> obj;
     {
@@ -107,6 +109,7 @@ static int SYSV_ABI hle_sceKernelWaitEventFlag(uintptr_t ef, uint64_t bitPattern
         }
         if (!ok && pTimeout && std::chrono::steady_clock::now() >= deadline) {
             if (resultPat) *resultPat = obj->bitPattern;
+            if (std::getenv("ORBIS_TRACE_WAIT")) std::cout << "[WAIT_TRACE] TIMEOUT WaitEventFlag ef=0x" << std::hex << ef << " pat=0x" << bitPattern << " mode=0x" << waitMode << " cur=0x" << obj->bitPattern << std::dec << " t=" << *pTimeout << "us\n";
             *pTimeout = 0;
             restore_current_tcb_fs();
             return -0x7FFDFFC4;
