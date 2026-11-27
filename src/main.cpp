@@ -2,6 +2,7 @@
 #include "kernel/syscalls.h"
 #include "kernel/profiler.h"
 #include "kernel/discord_rpc.h"
+#include "kernel/emu_config.h"
 #include "loader/loader.h"
 #include <iostream>
 #include <fstream>
@@ -393,8 +394,10 @@ static std::string resolve_pkg_to_eboot(const std::string& input_path, const cha
     if (exe_dir.empty()) exe_dir = fs::current_path(ec);
 
     fs::path cache_root;
-    if (const char* env_cache = std::getenv("ORBIS_PKG_CACHE")) {
-        if (*env_cache) cache_root = env_cache;
+    // pkg_cache : orbis_emu.ini, ORBIS_PKG_CACHE ou dossier de stockage choisi dans le launcher
+    {
+        const std::string cfg_cache = Kernel::EmuConfig::instance().get("pkg_cache");
+        if (!cfg_cache.empty()) cache_root = cfg_cache;
     }
     if (cache_root.empty()) {
         cache_root = exe_dir / "pkg_cache";

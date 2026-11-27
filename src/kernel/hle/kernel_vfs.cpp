@@ -3,6 +3,9 @@
 // =========================================================================
 
 #include "kernel/hle/hle_internal.h"
+#include "kernel/emu_config.h"
+#include <fstream>
+#include <iterator>
 
 namespace Kernel {
 
@@ -12,9 +15,45 @@ namespace Kernel {
 
 static std::string g_game_root;
 
+// Donnees utilisateur (sauvegardes, /data, /temp0...) : par defaut <jeu>/_emu_vfs, ou
+// <user_dir>/<TITLE_ID>/ si "user_dir" est configure (orbis_emu.ini / ORBIS_USER_DIR / launcher).
+static std::string g_user_base;
+
+static std::string read_sfo_title_id(const std::string& game_root) {
+    std::ifstream f(fs::path(game_root) / "sce_sys" / "param.sfo", std::ios::binary);
+    if (!f) return "";
+    std::vector<uint8_t> b((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (b.size() < 20 || b[1] != 'P' || b[2] != 'S' || b[3] != 'F') return "";
+    auto u32 = [&](size_t o) { uint32_t v = 0; std::memcpy(&v, &b[o], 4); return v; };
+    auto u16 = [&](size_t o) { uint16_t v = 0; std::memcpy(&v, &b[o], 2); return v; };
+    const uint32_t kt = u32(8), dt = u32(12), n = u32(16);
+    for (uint32_t i = 0; i < n && 20 + i * 16 + 16 <= b.size(); ++i) {
+        const size_t e = 20 + i * 16;
+        const size_t kp = kt + u16(e), vp = dt + u32(e + 12);
+        if (kp >= b.size() || vp >= b.size()) continue;
+        if (std::strcmp(reinterpret_cast<const char*>(&b[kp]), "TITLE_ID") == 0) {
+            std::string v(reinterpret_cast<const char*>(&b[vp]), std::min<size_t>(u32(e + 4), b.size() - vp));
+            while (!v.empty() && v.back() == '\0') v.pop_back();
+            return v;
+        }
+    }
+    return "";
+}
+
 void SyscallManager::set_game_root(const std::string& path) {
     g_game_root = path;
     std::cout << "[VFS] Racine de l'application PS4 configuree : " << g_game_root << "\n";
+    g_user_base.clear();
+    const std::string user_dir = EmuConfig::instance().get("user_dir");
+    if (!user_dir.empty()) {
+        std::string id = read_sfo_title_id(path);
+        if (id.empty()) id = fs::path(path).filename().string();
+        for (char& ch : id) if (ch == '/' || ch == '\\' || ch == ':') ch = '_';
+        g_user_base = (fs::path(user_dir) / id).string();
+        std::error_code ec;
+        fs::create_directories(g_user_base, ec);
+        std::cout << "[VFS] Donnees utilisateur : " << g_user_base << "\n";
+    }
 }
 
 const std::string& SyscallManager::get_game_root() const {
@@ -29,7 +68,8 @@ static std::string translate_ps4_path(const char* path) {
     auto map_sub = [&](const std::string& prefix, const std::string& vfs_sub) -> std::string {
         std::string rest = (p.size() > prefix.size()) ? p.substr(prefix.size()) : "";
         while (!rest.empty() && (rest[0] == '/' || rest[0] == '\\')) rest.erase(rest.begin());
-        fs::path base = vfs_sub.empty() ? fs::path(root) : (fs::path(root) / "_emu_vfs" / vfs_sub);
+        fs::path base = vfs_sub.empty() ? fs::path(root)
+                      : (g_user_base.empty() ? (fs::path(root) / "_emu_vfs" / vfs_sub) : (fs::path(g_user_base) / vfs_sub));
         return rest.empty() ? base.string() : (base / rest).string();
     };
 
