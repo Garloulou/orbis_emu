@@ -64,12 +64,66 @@ static int SYSV_ABI hle_socket_stub_error() {
     return -1;
 }
 
+static int SYSV_ABI hle_sceNetSocket(const char* name, int domain, int type, int protocol) {
+    (void)name; (void)domain; (void)type; (void)protocol;
+    static std::atomic<int> s_sock{1000};
+    return s_sock.fetch_add(1, std::memory_order_relaxed);
+}
+
+static int SYSV_ABI hle_sceNetRecvStub(int s, void* buf, size_t len, int flags) {
+    (void)s; (void)buf; (void)len; (void)flags;
+    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    *hle_sceNetErrnoLoc() = 35; // SCE_NET_EAGAIN
+    return -0x7FBEFEDD; // SCE_NET_ERROR_EWOULDBLOCK (0x80410123)
+}
+
+static int SYSV_ABI hle_sceNetRecvfromStub(int s, void* buf, size_t len, int flags, void* addr, uint32_t* addrlen) {
+    (void)addr; (void)addrlen;
+    return hle_sceNetRecvStub(s, buf, len, flags);
+}
+
+static int SYSV_ABI hle_sceVoiceQoSInit(void* mem, uint32_t mem_size, uint32_t flags) {
+    (void)mem; (void)mem_size; (void)flags;
+    return 0;
+}
+
+static int SYSV_ABI hle_sceVoiceQoSCreateLocalEndpoint(int32_t* out_id, uint32_t max_bytes, uint32_t flags) {
+    (void)max_bytes; (void)flags;
+    static int32_t next_ep = 1;
+    if (out_id) *out_id = next_ep++;
+    return 0;
+}
+
+static int SYSV_ABI hle_sceVoiceQoSCreateRemoteEndpoint(int32_t* out_id, uint32_t max_bytes, uint32_t flags) {
+    (void)max_bytes; (void)flags;
+    static int32_t next_rem = 100;
+    if (out_id) *out_id = next_rem++;
+    return 0;
+}
+
+static int SYSV_ABI hle_sceVoiceQoSReadPacket(int32_t ep_id, void* buf, uint32_t* size) {
+    (void)ep_id; (void)buf;
+    if (size) *size = 0;
+    return 0;
+}
+
 // -------------------------------------------------------------------------
 // Enregistrement des symboles HLE de ce module
 // -------------------------------------------------------------------------
 void register_sce_net(SyscallManager& mgr) {
     REG_HLE("socket", hle_socket_stub_error);
-    REG_HLE("sceNetSocket", hle_socket_stub_error);
+    REG_HLE("sceNetSocket", hle_sceNetSocket);
+    REG_HLE("sceNetSocketClose", hle_sceCommonStubZero);
+    REG_HLE("sceNetBind", hle_sceCommonStubZero);
+    REG_HLE("sceNetConnect", hle_socket_stub_error);
+    REG_HLE("sceNetListen", hle_socket_stub_error);
+    REG_HLE("sceNetAccept", hle_socket_stub_error);
+    REG_HLE("sceNetSetsockopt", hle_sceCommonStubZero);
+    REG_HLE("sceNetGetsockopt", hle_sceCommonStubZero);
+    REG_HLE("sceNetSend", hle_socket_stub_error);
+    REG_HLE("sceNetSendto", hle_socket_stub_error);
+    REG_HLE("sceNetRecv", hle_sceNetRecvStub);
+    REG_HLE("sceNetRecvfrom", hle_sceNetRecvfromStub);
     REG_HLE("sceNetEpollCreate", hle_socket_stub_error);
     REG_HLE("sceNetInit", hle_sceCommonStubZero);
     REG_HLE("sceNetTerm", hle_sceCommonStubZero);
@@ -79,6 +133,14 @@ void register_sce_net(SyscallManager& mgr) {
     REG_HLE("sceNetResolverDestroy", hle_sceCommonStubZero);
     REG_HLE("sceNetErrnoLoc", hle_sceNetErrnoLoc);
     REG_HLE("sceNetHtonl", hle_sceNetHtonl);
+    REG_HLE("sceVoiceQoSInit", hle_sceVoiceQoSInit);
+    REG_HLE("sceVoiceQoSCreateLocalEndpoint", hle_sceVoiceQoSCreateLocalEndpoint);
+    REG_HLE("sceVoiceQoSCreateRemoteEndpoint", hle_sceVoiceQoSCreateRemoteEndpoint);
+    REG_HLE("sceVoiceQoSDeleteRemoteEndpoint", hle_sceCommonStubZero);
+    REG_HLE("sceVoiceQoSConnect", hle_sceCommonStubZero);
+    REG_HLE("sceVoiceQoSDisconnect", hle_sceCommonStubZero);
+    REG_HLE("sceVoiceQoSReadPacket", hle_sceVoiceQoSReadPacket);
+    REG_HLE("sceVoiceQoSWritePacket", hle_sceCommonStubZero);
     REG_HLE("sceNetHtons", hle_sceNetHtons);
     REG_HLE("sceNetNtohs", hle_sceNetHtons);
     REG_HLE("sceNetCtlInit", hle_sceCommonStubZero);

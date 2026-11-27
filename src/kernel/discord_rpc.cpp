@@ -15,6 +15,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <winhttp.h>
 #endif
 
 namespace Kernel {
@@ -66,6 +67,27 @@ static std::string json_escape(const std::string& s) {
     return out;
 }
 
+static const char* lookup_known_ps4_title(const std::string& title_id) {
+    struct Entry { const char* id; const char* name; };
+    static constexpr Entry kKnown[] = {
+        {"CUSA04909", "JoJo's Bizarre Adventure: Eyes of Heaven"},
+        {"CUSA04897", "JoJo's Bizarre Adventure: Eyes of Heaven"},
+        {"CUSA20472", "Morbid: The Seven Acolytes"},
+        {"CUSA07023", "Sonic Mania"},
+        {"CUSA12811", "Persona 4: Dancing All Night"},
+        {"CUSA12813", "Persona 5: Dancing in Starlight"},
+        {"CUSA05262", "Odin Sphere Leifthrasir"},
+        {"CUSA19620", "13 Sentinels: Aegis Rim"},
+        {"CUSA15036", "Catherine: Full Body"},
+        {"CUSA10828", "SEGA Genesis Classics"},
+        {"CUSA01127", "P.T."},
+    };
+    for (const auto& e : kKnown) {
+        if (title_id == e.id) return e.name;
+    }
+    return nullptr;
+}
+
 static GameMeta parse_param_sfo(const std::string& game_root, const std::string& elf_path) {
     GameMeta meta;
     std::string sfo_path = game_root + "/sce_sys/param.sfo";
@@ -76,7 +98,6 @@ static GameMeta parse_param_sfo(const std::string& game_root, const std::string&
             f.seekg(0, std::ios::beg);
             std::vector<uint8_t> buf(static_cast<size_t>(sz));
             if (f.read(reinterpret_cast<char*>(buf.data()), sz)) {
-                // Magic "\0PSF"
                 if (buf[0] == 0x00 && buf[1] == 'P' && buf[2] == 'S' && buf[3] == 'F') {
                     uint32_t key_table_off = read_u32(&buf[8]);
                     uint32_t data_table_off = read_u32(&buf[12]);
@@ -92,7 +113,7 @@ static GameMeta parse_param_sfo(const std::string& game_root, const std::string&
                         size_t vpos = static_cast<size_t>(data_table_off) + val_off;
                         if (kpos >= buf.size() || vpos >= buf.size()) continue;
                         const char* key = reinterpret_cast<const char*>(&buf[kpos]);
-                        if ((fmt & 0x0F04) == 0x0204 || fmt == 0x0204 || fmt == 0x0004) {
+                        if (fmt == 0x0204 || fmt == 0x0004 || fmt == 0x0404) {
                             size_t max_len = std::min<size_t>(len, buf.size() - vpos);
                             std::string val(reinterpret_cast<const char*>(&buf[vpos]), max_len);
                             while (!val.empty() && val.back() == '\0') val.pop_back();
@@ -111,6 +132,11 @@ static GameMeta parse_param_sfo(const std::string& game_root, const std::string&
             meta.title_id = elf_path.substr(pos, 9);
         }
     }
+    if (meta.title.empty() && !meta.title_id.empty()) {
+        if (const char* known = lookup_known_ps4_title(meta.title_id)) {
+            meta.title = known;
+        }
+    }
     if (meta.title.empty()) {
         meta.title = !meta.title_id.empty() ? ("PS4 Game (" + meta.title_id + ")") : "PS4 Homebrew / ELF";
     }
@@ -118,6 +144,75 @@ static GameMeta parse_param_sfo(const std::string& game_root, const std::string&
 }
 
 #ifdef _WIN32
+static std::string url_encode(const std::string& s) {
+    static constexpr char HEX[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(s.size() * 2);
+    for (unsigned char c : s) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back(static_cast<char>(c));
+        } else if (c == ' ') {
+            out += "%20";
+        } else {
+            out.push_back('%');
+            out.push_back(HEX[(c >> 4) & 0xF]);
+            out.push_back(HEX[c & 0xF]);
+        }
+    }
+    return out;
+}
+
+// Cherche la jaquette du jeu via l'API publique Steam Store (retourne une URL HTTPS valide pour Discord)
+static std::string fetch_cover_url(const std::string& title) {
+    if (title.empty() || title.rfind("PS4 ", 0) == 0) return "";
+    HINTERNET hSession = WinHttpOpen(L"OrbisEmu/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSession) return "";
+    WinHttpSetTimeouts(hSession, 1500, 1500, 1500, 1500);
+
+    HINTERNET hConnect = WinHttpConnect(hSession, L"store.steampowered.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    if (!hConnect) { WinHttpCloseHandle(hSession); return ""; }
+
+    std::string path = "/api/storesearch/?term=" + url_encode(title) + "&l=english&cc=US";
+    std::wstring wpath(path.begin(), path.end());
+    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", wpath.c_str(), nullptr,
+                                            WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    std::string cover_url;
+    if (hRequest) {
+        if (WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, nullptr, 0, 0, 0) &&
+            WinHttpReceiveResponse(hRequest, nullptr)) {
+            std::string body;
+            DWORD avail = 0;
+            while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0 && body.size() < 32768) {
+                std::string chunk(avail, '\0');
+                DWORD rd = 0;
+                if (WinHttpReadData(hRequest, chunk.data(), avail, &rd) && rd > 0) {
+                    body.append(chunk.data(), rd);
+                } else {
+                    break;
+                }
+            }
+            size_t id_pos = body.find("\"id\":");
+            if (id_pos != std::string::npos) {
+                id_pos += 5;
+                while (id_pos < body.size() && body[id_pos] == ' ') ++id_pos;
+                size_t id_end = id_pos;
+                while (id_end < body.size() && body[id_end] >= '0' && body[id_end] <= '9') ++id_end;
+                if (id_end > id_pos) {
+                    std::string app_id = body.substr(id_pos, id_end - id_pos);
+                    cover_url = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/" +
+                                app_id + "/header.jpg";
+                }
+            }
+        }
+        WinHttpCloseHandle(hRequest);
+    }
+    WinHttpCloseHandle(hConnect);
+    WinHttpCloseHandle(hSession);
+    return cover_url;
+}
+
 static bool write_ipc_frame(HANDLE pipe, uint32_t opcode, const std::string& json) {
     uint32_t hdr[2] = { opcode, static_cast<uint32_t>(json.size()) };
     DWORD written = 0;
@@ -142,7 +237,7 @@ static bool read_ipc_frame(HANDLE pipe) {
                 std::vector<char> tmp(hdr[1]);
                 ReadFile(pipe, tmp.data(), hdr[1], &rd, nullptr);
             }
-            return true;
+            return (hdr[0] != 2); // opcode 2 = CLOSE / erreur (ex: Invalid Client ID)
         }
         Sleep(50);
     }
@@ -151,6 +246,7 @@ static bool read_ipc_frame(HANDLE pipe) {
 
 static void rpc_worker(GameMeta meta, std::string client_id, int64_t start_ts) {
     DWORD pid = GetCurrentProcessId();
+    std::string cover_url = fetch_cover_url(meta.title);
     HANDLE pipe = INVALID_HANDLE_VALUE;
 
     while (g_running.load()) {
@@ -161,7 +257,6 @@ static void rpc_worker(GameMeta meta, std::string client_id, int64_t start_ts) {
                 if (pipe != INVALID_HANDLE_VALUE) break;
             }
             if (pipe == INVALID_HANDLE_VALUE) {
-                // Discord pas ouvert : reessaye doucement toutes les 5s sans bloquer l'emulateur
                 for (int k = 0; k < 50 && g_running.load(); ++k) Sleep(100);
                 continue;
             }
@@ -170,18 +265,21 @@ static void rpc_worker(GameMeta meta, std::string client_id, int64_t start_ts) {
             if (!write_ipc_frame(pipe, 0, handshake) || !read_ipc_frame(pipe)) {
                 CloseHandle(pipe);
                 pipe = INVALID_HANDLE_VALUE;
+                for (int k = 0; k < 50 && g_running.load(); ++k) Sleep(100);
                 continue;
             }
 
             std::string state = meta.title_id.empty()
                 ? "Orbis PS4 Emulator"
                 : (meta.title_id + " | Orbis PS4 Emulator");
+            std::string large_img = cover_url.empty() ? "orbis_logo" : cover_url;
             std::string activity =
                 "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":" + std::to_string(pid) +
                 ",\"activity\":{\"details\":\"" + json_escape(meta.title) +
                 "\",\"state\":\"" + json_escape(state) +
                 "\",\"timestamps\":{\"start\":" + std::to_string(start_ts) +
-                "},\"assets\":{\"large_image\":\"orbis_logo\",\"large_text\":\"Orbis PS4 Emulator\"}}},"
+                "},\"assets\":{\"large_image\":\"" + json_escape(large_img) +
+                "\",\"large_text\":\"" + json_escape(meta.title) + "\"}}},"
                 "\"nonce\":\"" + std::to_string(pid) + "-1\"}";
 
             if (!write_ipc_frame(pipe, 1, activity)) {
@@ -215,7 +313,7 @@ void DiscordRichPresence::start(const std::string& game_root, const std::string&
     if (g_running.exchange(true)) return;
 
     GameMeta meta = parse_param_sfo(game_root, elf_path);
-    std::string client_id = "1357322668104253560";
+    std::string client_id = "1139939140494971051";
     if (const char* env_id = std::getenv("ORBIS_DISCORD_APP_ID")) {
         if (env_id[0] != '\0') client_id = env_id;
     }
