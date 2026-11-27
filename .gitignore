@@ -31,3 +31,6 @@ Launcher/launcher_config.json
 .DS_Store
 Thumbs.db
 pkg_cache/
+build-clang/
+build-clangcl/
+build*/

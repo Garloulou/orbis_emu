@@ -148,19 +148,34 @@ static int SYSV_ABI hle_vsnprintf(char* out, size_t n, const char* fmt, SysvVaLi
 static int SYSV_ABI hle_vsprintf(char* out, const char* fmt, SysvVaList* ap) {
     return ap ? sysv_format(out, 1 << 20, fmt, ap) : 0;
 }
-static int SYSV_ABI hle_snprintf(char* out, size_t n, const char* fmt, ...) {
-    __builtin_sysv_va_list ap;
-    __builtin_sysv_va_start(ap, fmt);
-    int r = sysv_format(out, n, fmt, reinterpret_cast<SysvVaList*>(ap));
-    __builtin_sysv_va_end(ap);
-    return r;
+// snprintf / sprintf variadiques, SANS les builtins varargs System V propres a GCC
+// (__builtin_sysv_va_start n'existe pas sous Clang) : la fonction est declaree avec
+// tous les registres d'arguments System V (6 entiers + xmm0-7), et la va_list est
+// reconstruite a la main. Les arguments suivants sont sur la pile de l'appelant,
+// juste apres l'adresse de retour (frame + 16).
+struct SysvRegSave { uint64_t gp[6]; double fp[16]; }; // fp : 8 slots de 16 octets
+
+__attribute__((noinline)) static int SYSV_ABI
+hle_snprintf(char* out, size_t n, const char* fmt, uint64_t a3, uint64_t a4, uint64_t a5,
+             double f0, double f1, double f2, double f3, double f4, double f5, double f6, double f7) {
+    SysvRegSave rs{};
+    rs.gp[0] = reinterpret_cast<uint64_t>(out); rs.gp[1] = n; rs.gp[2] = reinterpret_cast<uint64_t>(fmt);
+    rs.gp[3] = a3; rs.gp[4] = a4; rs.gp[5] = a5;
+    const double fv[8] = {f0, f1, f2, f3, f4, f5, f6, f7};
+    for (int i = 0; i < 8; ++i) rs.fp[i * 2] = fv[i];
+    SysvVaList ap{3 * 8, 48, static_cast<uint8_t*>(__builtin_frame_address(0)) + 16, reinterpret_cast<uint8_t*>(&rs)};
+    return sysv_format(out, n, fmt, &ap);
 }
-static int SYSV_ABI hle_sprintf(char* out, const char* fmt, ...) {
-    __builtin_sysv_va_list ap;
-    __builtin_sysv_va_start(ap, fmt);
-    int r = sysv_format(out, 1 << 20, fmt, reinterpret_cast<SysvVaList*>(ap));
-    __builtin_sysv_va_end(ap);
-    return r;
+__attribute__((noinline)) static int SYSV_ABI
+hle_sprintf(char* out, const char* fmt, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5,
+            double f0, double f1, double f2, double f3, double f4, double f5, double f6, double f7) {
+    SysvRegSave rs{};
+    rs.gp[0] = reinterpret_cast<uint64_t>(out); rs.gp[1] = reinterpret_cast<uint64_t>(fmt);
+    rs.gp[2] = a2; rs.gp[3] = a3; rs.gp[4] = a4; rs.gp[5] = a5;
+    const double fv[8] = {f0, f1, f2, f3, f4, f5, f6, f7};
+    for (int i = 0; i < 8; ++i) rs.fp[i * 2] = fv[i];
+    SysvVaList ap{2 * 8, 48, static_cast<uint8_t*>(__builtin_frame_address(0)) + 16, reinterpret_cast<uint8_t*>(&rs)};
+    return sysv_format(out, 1 << 20, fmt, &ap);
 }
 
 void register_kernel_libc(SyscallManager& mgr) {
