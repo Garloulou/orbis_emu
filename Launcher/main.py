@@ -94,6 +94,9 @@ class EmuLauncherApp:
         self.entries: list[dict[str, str]] = []
 
         self.emu_path_var = tk.StringVar()
+        self.sysmodules_var = tk.BooleanVar(value=False)
+        self.sysmodules_dir_var = tk.StringVar()
+        self.discord_var = tk.BooleanVar(value=True)
         self.roms_dir_var = tk.StringVar()
         self.search_var = tk.StringVar()
         self.status_var = tk.StringVar(value="Prêt.")
@@ -224,6 +227,14 @@ class EmuLauncherApp:
         ttk.Button(cfg_card, text="Parcourir...", command=self._browse_roms).grid(row=1, column=2, padx=(0, 6), pady=(8, 0))
         ttk.Button(cfg_card, text="↻ Scanner", style="Accent.TButton", command=self.scan_roms).grid(row=1, column=3, pady=(8, 0))
 
+        # Modules systeme PS4 (optionnel) + Discord
+        ttk.Checkbutton(cfg_card, text="Modules système PS4", variable=self.sysmodules_var,
+                        command=self._save_config).grid(row=2, column=0, sticky="w", padx=(0, 10), pady=(8, 0))
+        ttk.Entry(cfg_card, textvariable=self.sysmodules_dir_var).grid(row=2, column=1, sticky="ew", padx=(0, 8), pady=(8, 0))
+        ttk.Button(cfg_card, text="Parcourir...", command=self._browse_sysmodules).grid(row=2, column=2, padx=(0, 6), pady=(8, 0))
+        ttk.Checkbutton(cfg_card, text="Discord", variable=self.discord_var,
+                        command=self._save_config).grid(row=2, column=3, sticky="w", pady=(8, 0))
+
         # --- Barre d'actions ---
         bar_frame = ttk.Frame(self.root, padding=(16, 0, 16, 10))
         bar_frame.pack(fill=tk.X)
@@ -330,6 +341,9 @@ class EmuLauncherApp:
                     roms = str(cand)
                     break
         self.roms_dir_var.set(roms)
+        self.sysmodules_var.set(bool(cfg.get("sysmodules", False)))
+        self.sysmodules_dir_var.set(str(cfg.get("sysmodules_dir", "")).strip())
+        self.discord_var.set(bool(cfg.get("discord", True)))
 
         if roms and Path(roms).is_dir():
             self.scan_roms()
@@ -338,11 +352,31 @@ class EmuLauncherApp:
         cfg = {
             "emu_path": self.emu_path_var.get().strip(),
             "roms_dir": self.roms_dir_var.get().strip(),
+            "sysmodules": bool(self.sysmodules_var.get()),
+            "sysmodules_dir": self.sysmodules_dir_var.get().strip(),
+            "discord": bool(self.discord_var.get()),
         }
         try:
             CONFIG_FILE.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
         except Exception:
             pass
+
+    def _browse_sysmodules(self) -> None:
+        path = filedialog.askdirectory(title="Dossier des modules système PS4 (.sprx déchiffrés)")
+        if path:
+            self.sysmodules_dir_var.set(path)
+            self.sysmodules_var.set(True)
+            self._save_config()
+
+    def _emu_env(self) -> dict[str, str]:
+        """Variables d'environnement passees a l'emulateur (prioritaires sur orbis_emu.ini)."""
+        env = dict(os.environ)
+        env["ORBIS_SYSMODULES"] = "1" if self.sysmodules_var.get() else "0"
+        sm_dir = self.sysmodules_dir_var.get().strip()
+        if sm_dir:
+            env["ORBIS_SYSMODULES_DIR"] = sm_dir
+        env["ORBIS_DISCORD"] = "1" if self.discord_var.get() else "0"
+        return env
 
     def _browse_emu(self) -> None:
         filetypes = [("Exécutable", "*.exe"), ("Tous les fichiers", "*.*")] if sys.platform == "win32" else [("Tous les fichiers", "*")]
@@ -494,6 +528,7 @@ class EmuLauncherApp:
             self.process = subprocess.Popen(
                 [str(emu_path), target_path],
                 cwd=str(emu_path.parent),
+                env=self._emu_env(),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,

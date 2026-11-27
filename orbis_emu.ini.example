@@ -1,0 +1,36 @@
+# =========================================================================
+# Configuration d'Orbis Emu. Copiez ce fichier a cote de orbis_emu.exe sous le
+# nom "orbis_emu.ini". Chaque cle peut aussi etre donnee par une variable
+# d'environnement ORBIS_<CLE> (prioritaire), ex: ORBIS_SYSMODULES=1.
+# =========================================================================
+
+# ---------------- Modules systeme PS4 (optionnel) ----------------
+# Charge les .sprx DECHIFFRES du firmware PS4 (ex: libSceNgs2.sprx) a la place
+# du HLE. Les librairies noyau / GPU / video / audio / reseau / services
+# restent toujours en HLE.
+sysmodules = 0
+# Dossier des modules (defaut : sys_modules a cote de l'exe)
+# sysmodules_dir = D:\PS4\sys_modules
+# Forcer le HLE pour certains modules / autoriser un module exclu par defaut :
+# sysmodules_deny  = libSceNgs2
+# sysmodules_allow = libSceLibcInternal
+
+# ---------------- Discord Rich Presence ----------------
+discord = 1
+# Application Discord : son NOM est affiche ("Joue a Orbis Emu").
+# Creez-la sur https://discord.com/developers/applications, puis dans
+# "Rich Presence > Art Assets" ajoutez une image nommee "orbis_logo"
+# (docs/discord/orbis_logo.png).
+# discord_app_id = 123456789012345678
+# Lignes affichees : variables {title}, {title_id}, {fps}
+# discord_details = {title}
+# discord_state   = {title_id} • {fps} FPS
+# Images : cle d'asset Discord ou URL https (defaut : jaquette du jeu / orbis_logo)
+# discord_large_image = orbis_logo
+# discord_small_image = orbis_logo
+# discord_small_text  = Orbis Emu - emulateur PS4
+# Chercher la jaquette du jeu sur le Steam Store (0 = jamais)
+# discord_cover = 1
+# Boutons (https uniquement, 32 caracteres max pour le libelle)
+# discord_button1_label = Orbis Emu sur GitHub
+# discord_button1_url   = https://github.com/Garloulou/orbis_emu
