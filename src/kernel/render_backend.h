@@ -54,6 +54,8 @@ public:
     virtual bool has_gpu_draws() const = 0;
 
     virtual void set_render_target(uint64_t cb_base, uint32_t width, uint32_t height) = 0;
+    // Format de la prochaine cible hors ecran (registre CB_COLOR0_INFO brut). Optionnel.
+    virtual void set_render_target_format(uint32_t cb_color_info) { (void)cb_color_info; }
     virtual void clear(float r, float g, float b, float a, float clear_z) = 0;
     virtual void clear_depth(float clear_z) = 0;
 

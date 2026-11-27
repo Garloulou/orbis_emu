@@ -22,6 +22,7 @@ public:
 
     // Sélectionne le Render Target actif (cb_base == 0 => backbuffer principal)
     void set_render_target(uint64_t cb_base, uint32_t width, uint32_t height) override;
+    void set_render_target_format(uint32_t cb_color_info) override { m_pending_cb_info.store(cb_color_info, std::memory_order_relaxed); }
 
     // Efface le Render Target et le Depth Buffer (Standard-Z ou Reversed-Z)
     void clear(float r, float g, float b, float a, float clear_z) override;
@@ -68,6 +69,7 @@ private:
     std::atomic<bool> m_initialized{false};
     std::atomic<bool> m_has_gpu_draws{false};
     std::atomic<uint64_t> m_frame_count{0};
+    std::atomic<uint32_t> m_pending_cb_info{0};
     int               m_width = 1280;
     int               m_height = 720;
 
