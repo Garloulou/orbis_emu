@@ -592,6 +592,42 @@ void GnmProcessor::handle_type3(uint8_t opcode, uint32_t header, const uint32_t*
             break;
         }
 
+        case 0x48: { // EVENT_WRITE_EOS : label ecrit en fin de shader (compute / Gnm writeAtEndOfShader)
+            if (count >= 4) {
+                const uint64_t addr = static_cast<uint64_t>(payload[1] & ~3U) |
+                                      (static_cast<uint64_t>(payload[2] & 0xFFFFU) << 32);
+                const uint32_t cmd = (payload[2] >> 29) & 0x7U; // 2 = ecrire la donnee
+                if (cmd == 2 && addr && is_writable_gpu_ptr(addr, 4)) {
+                    std::memcpy(reinterpret_cast<void*>(addr), &payload[3], 4);
+                }
+            }
+            break;
+        }
+
+        case 0x49: { // RELEASE_MEM (CI+) : comme EVENT_WRITE_EOP, autre disposition
+            if (count >= 6) {
+                const uint32_t data_sel = (payload[1] >> 29) & 0x7U;
+                const uint64_t addr = static_cast<uint64_t>(payload[2] & ~3U) |
+                                      (static_cast<uint64_t>(payload[3] & 0xFFFFU) << 32);
+                if (addr && data_sel == 1 && is_writable_gpu_ptr(addr, 4)) {
+                    std::memcpy(reinterpret_cast<void*>(addr), &payload[4], 4);
+                } else if (addr && data_sel == 2 && is_writable_gpu_ptr(addr, 8)) {
+                    const uint64_t v = static_cast<uint64_t>(payload[4]) | (static_cast<uint64_t>(payload[5]) << 32);
+                    std::memcpy(reinterpret_cast<void*>(addr), &v, 8);
+                } else if (addr && (data_sel == 3 || data_sel == 4) && is_writable_gpu_ptr(addr, 8)) {
+                    uint64_t ts = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+                    if (ts == 0) ts = 1;
+                    std::memcpy(reinterpret_cast<void*>(addr), &ts, 8);
+                }
+            }
+            break;
+        }
+
+        case 0x46:   // EVENT_WRITE (flush de caches, statistiques) : sans effet ici
+        case 0x58:   // ACQUIRE_MEM (synchronisation de caches) : sans effet ici
+        case 0x3C:   // WAIT_REG_MEM : l'execution est sequentielle, rien a attendre
+            break;
+
         case IT_DRAW_INDEX_2: {
             if (count >= 4) {
                 uint64_t idx_addr = static_cast<uint64_t>(payload[1]) |
@@ -1760,7 +1796,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 gp.z_test_en = z_test_en;
                 gp.z_write_en = z_write_en;
                 gp.z_func = z_func;
-                gp.color_write_mask = color_write_mask;
+                gp.color_write_mask = prog->exports_color ? color_write_mask : 0u;
                 gp.scissor_rect = sc_ptr;
                 gp.blend0_reg = blend0;
                 gp.cull_mode = m_state.context_regs[CTX_PA_SU_SC_MODE_CNTL] & 0x7U;

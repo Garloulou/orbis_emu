@@ -75,12 +75,24 @@ static void profiler_thread(double seconds) {
     const auto t_end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
     auto next_refresh = std::chrono::steady_clock::now();
     std::vector<std::pair<DWORD, uint64_t>> batch;
+    std::vector<uint64_t> batch_rsp;
+    // Pile par thread (ORBIS_PROFILE_STACKS=1) : RIP + adresses de code trouvees sur la pile
+    const bool stacks = std::getenv("ORBIS_PROFILE_STACKS") != nullptr;
+    std::unordered_map<DWORD, std::unordered_map<std::string, uint32_t>> tid_sigs;
+    const uint64_t exe_base = reinterpret_cast<uint64_t>(GetModuleHandleA(nullptr));
+    uint64_t exe_end = exe_base;
+    {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(exe_base);
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(exe_base + dos->e_lfanew);
+        exe_end = exe_base + nt->OptionalHeader.SizeOfImage;
+    }
     while (std::chrono::steady_clock::now() < t_end) {
         if (std::chrono::steady_clock::now() >= next_refresh) {
             refresh_threads();
             next_refresh = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
         }
         batch.clear();
+        batch_rsp.clear();
         for (auto it = threads.begin(); it != threads.end();) {
             // Aucune allocation pendant que le thread cible est suspendu (il peut tenir le verrou du tas)
             if (SuspendThread(it->second) == static_cast<DWORD>(-1)) {
@@ -92,8 +104,29 @@ static void profiler_thread(double seconds) {
             ctx.ContextFlags = CONTEXT_CONTROL;
             BOOL ok = GetThreadContext(it->second, &ctx);
             ResumeThread(it->second);
-            if (ok) batch.emplace_back(it->first, ctx.Rip);
+            if (ok) { batch.emplace_back(it->first, ctx.Rip); batch_rsp.push_back(ctx.Rsp); }
             ++it;
+        }
+        if (stacks) {
+            uint64_t buf[384];
+            for (size_t k = 0; k < batch.size(); ++k) {
+                SIZE_T got = 0;
+                if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(batch_rsp[k]), buf, sizeof(buf), &got)) {
+                    got = 0;
+                    ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(batch_rsp[k]), buf, 1024, &got);
+                }
+                char sig[256];
+                int len = std::snprintf(sig, sizeof(sig), "%llx", static_cast<unsigned long long>(batch[k].second));
+                int n = 0;
+                for (size_t i = 0; i < got / 8 && n < 7 && len < 230; ++i) {
+                    const uint64_t v = buf[i];
+                    if ((v >= 0x400000 && v < 0x4000000) || (v > exe_base && v < exe_end)) {
+                        len += std::snprintf(sig + len, sizeof(sig) - len, " %llx", static_cast<unsigned long long>(v));
+                        ++n;
+                    }
+                }
+                tid_sigs[batch[k].first][sig]++;
+            }
         }
         for (const auto& [tid, rip] : batch) {
             // Ignorer les threads endormis dans le noyau (NtWait*, Sleep) : on cherche le CPU actif
@@ -128,6 +161,19 @@ static void profiler_thread(double seconds) {
     std::cout << "--- Adresses les plus chaudes ---\n";
     for (size_t i = 0; i < rows.size() && i < 200; ++i) {
         std::cout << "  PROF " << rows[i].hits << " " << rows[i].mod << "+0x" << std::hex << rows[i].off << std::dec << "\n";
+    }
+    if (stacks) {
+        std::cout << "--- Piles par thread (exe base 0x" << std::hex << exe_base << std::dec << ") ---\n";
+        for (auto& [tid, sigs] : tid_sigs) {
+            std::vector<std::pair<std::string, uint32_t>> v(sigs.begin(), sigs.end());
+            std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+            uint64_t tot = 0; for (auto& p : v) tot += p.second;
+            for (size_t i = 0; i < v.size() && i < 2; ++i) {
+                uint64_t off = 0;
+                const std::string m = describe_address(std::strtoull(v[i].first.c_str(), nullptr, 16), off);
+                std::cout << "  PILE tid=" << tid << " " << (v[i].second * 100 / std::max<uint64_t>(tot, 1)) << "% [" << m << "+0x" << std::hex << off << std::dec << "] " << v[i].first << "\n";
+            }
+        }
     }
     std::cout << "==========================================================\n";
     std::cout.flush();

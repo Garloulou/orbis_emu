@@ -27,6 +27,19 @@ void interruptible_sleep_ns(std::chrono::nanoseconds dur) {
         std::cout << "[RENDER_SLEEP] ns=" << dur.count() << "\n";
     }
     auto self = t_this_thread;
+    // Sommeils courts (< 1 ms) : Windows ne sait pas dormir moins d'1 ms (souvent 15,6 ms).
+    // Les spinlocks des moteurs (ex: Fox Engine de P.T. : usleep(1) en boucle) devenaient
+    // des secondes d'attente -> on cede le CPU jusqu'a l'echeance au lieu de dormir.
+    if (dur < std::chrono::milliseconds(1)) {
+        const auto deadline = t0 + dur;
+        do {
+            if (self && self->pending_sig.load(std::memory_order_acquire) != 0) {
+                deliver_pending_exception_on_current_thread();
+            }
+            std::this_thread::yield();
+        } while (std::chrono::steady_clock::now() < deadline);
+        return;
+    }
     if (!self) {
         std::this_thread::sleep_for(dur);
         auto dt = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
@@ -64,6 +77,7 @@ void interruptible_sleep_ns(std::chrono::nanoseconds dur) {
 }
 
 static int SYSV_ABI hle_sceKernelUsleep(unsigned int usec) {
+    TRACE_TICK("sceKernelUsleep");
     interruptible_sleep_ns(std::chrono::microseconds(usec));
     restore_current_tcb_fs();
     return 0;
@@ -76,6 +90,7 @@ static unsigned int SYSV_ABI hle_sleep(unsigned int sec) {
 }
 
 static int SYSV_ABI hle_nanosleep(const void* req, void* rem) {
+    TRACE_TICK("nanosleep");
     (void)rem;
     if (req) {
         const auto* ts = reinterpret_cast<const int64_t*>(req);
@@ -87,7 +102,7 @@ static int SYSV_ABI hle_nanosleep(const void* req, void* rem) {
     return 0;
 }
 
-static int SYSV_ABI hle_sched_yield() { std::this_thread::yield(); return 0; }
+static int SYSV_ABI hle_sched_yield() { TRACE_TICK("sched_yield"); std::this_thread::yield(); return 0; }
 static int SYSV_ABI hle_sched_get_priority_max(int policy) { (void)policy; return 767; }
 static int SYSV_ABI hle_sched_get_priority_min(int policy) { (void)policy; return 256; }
 

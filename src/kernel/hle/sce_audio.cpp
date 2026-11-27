@@ -19,6 +19,7 @@ struct AudioPort {
     bool is_float = false;
     int32_t vol_l = 32768;
     int32_t vol_r = 32768;
+    bool std_order = false;    // *_8CH_STD : ordre FL FR FC LFE BL BR SL SR (sinon FL FR FC LFE SL SR BL BR)
 #ifdef _WIN32
     static constexpr int NUM_BUFS = 6;
     HWAVEOUT hwo = nullptr;
@@ -56,6 +57,7 @@ static int SYSV_ABI hle_sceAudioOutOpen(int32_t userId, int32_t type, int32_t in
     // 6 S16_8CH_STD, 7 FLOAT_8CH_STD (6 et 7 etaient traites comme du stereo S16 : audio corrompu)
     p.is_float = (fmt >= 3 && fmt <= 5) || fmt == 7;
     p.src_channels = (fmt == 0 || fmt == 3) ? 1U : ((fmt == 2 || fmt == 5 || fmt == 6 || fmt == 7) ? 8U : 2U);
+    p.std_order = (fmt == 6 || fmt == 7);
     p.freq = (freq == 0) ? 48000U : freq;
     p.grain = (len == 0) ? 256U : len;
     p.vol_l = 32768;
@@ -120,26 +122,29 @@ static int SYSV_ABI hle_sceAudioOutOutput(int32_t handle, const void* ptr) {
     const float gl = static_cast<float>(p.vol_l) / 32768.0f;
     const float gr = static_cast<float>(p.vol_r) / 32768.0f;
 
-    if (p.is_float) {
-        const float* src = static_cast<const float*>(ptr);
-        for (uint32_t i = 0; i < n; ++i) {
-            float l = src[i * ch + 0];
-            float r = (ch >= 2) ? src[i * ch + 1] : l;
-            int32_t il = static_cast<int32_t>(std::clamp(l * gl, -1.0f, 1.0f) * 32767.0f);
-            int32_t ir = static_cast<int32_t>(std::clamp(r * gr, -1.0f, 1.0f) * 32767.0f);
-            dst[i * 2 + 0] = static_cast<int16_t>(il);
-            dst[i * 2 + 1] = static_cast<int16_t>(ir);
+    // Lecture d'un echantillon (float ou s16) normalise en [-1, 1]
+    const float* srcf = static_cast<const float*>(ptr);
+    const int16_t* srcs = static_cast<const int16_t*>(ptr);
+    auto smp = [&](uint32_t i, uint32_t c) -> float {
+        return p.is_float ? srcf[i * ch + c] : static_cast<float>(srcs[i * ch + c]) * (1.0f / 32768.0f);
+    };
+    for (uint32_t i = 0; i < n; ++i) {
+        float l, r;
+        if (ch == 8) {
+            // Downmix 7.1 -> stereo (ITU) : avant, seuls FL/FR etaient gardes -> voix (centre)
+            // et ambiances (surround) perdues
+            const float fl = smp(i, 0), fr = smp(i, 1), fc = smp(i, 2);
+            const float sl = smp(i, p.std_order ? 6 : 4), sr = smp(i, p.std_order ? 7 : 5);
+            const float bl = smp(i, p.std_order ? 4 : 6), br = smp(i, p.std_order ? 5 : 7);
+            constexpr float k = 0.7071f, norm = 1.0f / (1.0f + 0.7071f * 3.0f);
+            l = (fl + k * fc + k * sl + k * bl) * norm * 1.6f;
+            r = (fr + k * fc + k * sr + k * br) * norm * 1.6f;
+        } else {
+            l = smp(i, 0);
+            r = (ch >= 2) ? smp(i, 1) : l;
         }
-    } else {
-        const int16_t* src = static_cast<const int16_t*>(ptr);
-        for (uint32_t i = 0; i < n; ++i) {
-            int32_t l = src[i * ch + 0];
-            int32_t r = (ch >= 2) ? src[i * ch + 1] : l;
-            l = std::clamp((l * p.vol_l) >> 15, -32768, 32767);
-            r = std::clamp((r * p.vol_r) >> 15, -32768, 32767);
-            dst[i * 2 + 0] = static_cast<int16_t>(l);
-            dst[i * 2 + 1] = static_cast<int16_t>(r);
-        }
+        dst[i * 2 + 0] = static_cast<int16_t>(std::clamp(l * gl, -1.0f, 1.0f) * 32767.0f);
+        dst[i * 2 + 1] = static_cast<int16_t>(std::clamp(r * gr, -1.0f, 1.0f) * 32767.0f);
     }
 
     hdr = WAVEHDR{};
@@ -234,6 +239,81 @@ static int SYSV_ABI hle_sceAjmInstanceCreate(uint32_t ctx, uint32_t codec, uint6
 }
 
 // -------------------------------------------------------------------------
+// Ajm (decodeur audio materiel : ATRAC9 / MP3 / AAC).
+// Pas de decodeur ici : chaque job produit du silence et un "sideband" coherent
+// (resultat OK, tout l'entree consommee, toute la sortie produite) au lieu de laisser
+// le jeu lire une memoire non initialisee.
+// -------------------------------------------------------------------------
+struct AjmBuffer { void* addr; uint64_t size; };
+struct AjmBatchInfo { void* buffer; uint64_t offset; uint64_t size; void* job_ptr; uint64_t reserved[4]; };
+
+static void* ajm_dummy() { static thread_local uint64_t s_dummy[16]; std::memset(s_dummy, 0, sizeof(s_dummy)); return s_dummy; }
+
+static void ajm_fill_job(const AjmBuffer* outs, uint64_t num_out, uint64_t in_size,
+                         void* sideband, uint64_t sideband_size, uint64_t out_total) {
+    for (uint64_t i = 0; i < num_out && outs; ++i) {
+        if (outs[i].addr && outs[i].size && outs[i].size < (64ULL << 20)) std::memset(outs[i].addr, 0, outs[i].size);
+    }
+    if (!sideband || sideband_size < 8 || sideband_size > 4096) return;
+    std::memset(sideband, 0, sideband_size);
+    // AjmSidebandResult { s32 result; s32 internal_result; } puis AjmSidebandStream
+    // { s32 input_consumed; s32 output_written; u64 total_decoded_samples; }
+    if (sideband_size >= 24) {
+        auto* st = reinterpret_cast<int32_t*>(static_cast<uint8_t*>(sideband) + 8);
+        st[0] = static_cast<int32_t>(in_size);
+        st[1] = static_cast<int32_t>(out_total);
+        uint64_t samples = out_total / 4;
+        std::memcpy(static_cast<uint8_t*>(sideband) + 16, &samples, 8);
+    }
+}
+
+static int SYSV_ABI hle_sceAjmBatchJobRunBufferRa(void* batch, uint32_t instance, uint64_t flags,
+                                                  void* in, uint64_t in_size, void* out, uint64_t out_size,
+                                                  void* sideband, uint64_t sideband_size, void** ret_addr) {
+    (void)batch; (void)instance; (void)flags; (void)in;
+    AjmBuffer ob{out, out_size};
+    ajm_fill_job(&ob, out ? 1 : 0, in_size, sideband, sideband_size, out_size);
+    if (ret_addr) *ret_addr = sideband ? sideband : ajm_dummy();
+    return 0;
+}
+
+[[maybe_unused]] static int SYSV_ABI hle_sceAjmBatchJobRunSplitBufferRa(void* batch, uint32_t instance, uint64_t flags,
+                                                       const AjmBuffer* ins, uint64_t num_in,
+                                                       const AjmBuffer* outs, uint64_t num_out,
+                                                       void* sideband, uint64_t sideband_size, void** ret_addr) {
+    (void)batch; (void)instance; (void)flags;
+    uint64_t in_total = 0, out_total = 0;
+    for (uint64_t i = 0; i < num_in && ins; ++i) in_total += ins[i].size;
+    for (uint64_t i = 0; i < num_out && outs; ++i) out_total += outs[i].size;
+    ajm_fill_job(outs, num_out, in_total, sideband, sideband_size, out_total);
+    if (ret_addr) *ret_addr = sideband ? sideband : ajm_dummy();
+    return 0;
+}
+
+[[maybe_unused]] static int SYSV_ABI hle_sceAjmBatchJobControlBufferRa(void* batch, uint32_t instance, uint64_t flags,
+                                                      void* in, uint64_t in_size, void* sideband,
+                                                      uint64_t sideband_size, void** ret_addr) {
+    (void)batch; (void)instance; (void)flags; (void)in; (void)in_size;
+    if (sideband && sideband_size >= 8 && sideband_size <= 4096) std::memset(sideband, 0, sideband_size);
+    if (ret_addr) *ret_addr = sideband ? sideband : ajm_dummy();
+    return 0;
+}
+
+static int SYSV_ABI hle_sceAjmBatchStart(uint32_t ctx, void* batch, uint32_t priority, void* err, uint32_t* batch_id) {
+    (void)ctx; (void)batch; (void)priority;
+    static std::atomic<uint32_t> s_batch{1};
+    if (err) std::memset(err, 0, 16);
+    if (batch_id) *batch_id = s_batch.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+}
+
+static int SYSV_ABI hle_sceAjmBatchWait(uint32_t ctx, uint32_t batch_id, uint32_t timeout, void* err) {
+    (void)ctx; (void)batch_id; (void)timeout;
+    if (err) std::memset(err, 0, 16);
+    return 0;
+}
+
+// -------------------------------------------------------------------------
 // Enregistrement des symboles HLE de ce module
 // -------------------------------------------------------------------------
 void register_sce_audio(SyscallManager& mgr) {
@@ -266,10 +346,12 @@ void register_sce_audio(SyscallManager& mgr) {
     REG_HLE("sceAjmInstanceCreate", hle_sceAjmInstanceCreate);
     REG_HLE("sceAjmInstanceDestroy", hle_sceCommonStubZero);
     REG_HLE("sceAjmBatchStartBuffer", hle_sceCommonStubZero);
-    REG_HLE("sceAjmBatchJobRunBufferRa", hle_sceCommonStubZero);
-    REG_HLE("sceAjmBatchWait", hle_sceCommonStubZero);
+    REG_HLE("sceAjmBatchStart", hle_sceAjmBatchStart);
+    REG_HLE("sceAjmBatchJobRunBufferRa", hle_sceAjmBatchJobRunBufferRa);
+    // REG_HLE("sceAjmBatchJobRunSplitBufferRa", ...) : a tester
+    REG_HLE("sceAjmBatchWait", hle_sceAjmBatchWait);
     REG_HLE("sceAjmBatchCancel", hle_sceCommonStubZero);
-    REG_HLE("sceAjmBatchJobControlBufferRa", hle_sceCommonStubZero);
+    REG_HLE("sceAjmBatchJobControlBufferRa", hle_sceCommonStubZero); // (zero-fill du sideband : plante P4D)
     REG_HLE("sceAvPlayerInit", hle_sceCommonStubZero);
     REG_HLE("sceAvPlayerClose", hle_sceCommonStubZero);
     REG_HLE("sceAvPlayerIsActive", hle_sceCommonStubZero);

@@ -175,7 +175,7 @@ struct D3D11Backend::Impl {
         bool     is_bc4_native = false;
     };
     std::unordered_map<uint64_t, CachedTex> tex_cache;
-    std::unordered_map<uint32_t, ID3D11BlendState*> blend_cache;
+    std::unordered_map<uint64_t, ID3D11BlendState*> blend_cache;
     std::vector<ID3D11ShaderResourceView*> frame_temp_srvs;
 
     struct OffscreenRT {
@@ -199,7 +199,7 @@ struct D3D11Backend::Impl {
     bool                gcn_init_failed = false;
     std::unordered_map<uint64_t, ID3D11PixelShader*> gcn_ps_cache;   // nullptr = echec de compilation
     std::unordered_map<uint32_t, ID3D11SamplerState*> gcn_samplers;
-    std::unordered_map<uint32_t, ID3D11BlendState*>   gcn_blend_cache;
+    std::unordered_map<uint64_t, ID3D11BlendState*>   gcn_blend_cache;
 
     ID3D11Texture2D*          fps_tex = nullptr;
     ID3D11ShaderResourceView* fps_srv = nullptr;
@@ -656,7 +656,7 @@ static D3D11_BLEND_OP map_si_blend_op(uint32_t v) {
 }
 
 ID3D11ShaderResourceView* D3D11Backend::resolve_tsharp_srv(const uint32_t* ts, const uint32_t* tsharp_uv,
-                                                          bool* out_is_rt, bool* out_is_bc4) {
+                                                          bool* out_is_rt, bool* out_is_bc4, bool gcn_raw) {
     auto* ctx = m_impl->ctx;
     (void)ctx;
     if (!ts) return nullptr;
@@ -679,20 +679,34 @@ ID3D11ShaderResourceView* D3D11Backend::resolve_tsharp_srv(const uint32_t* ts, c
     const uint32_t h_t     = ((ts[2] >> 14) & 0x3FFFU) + 1U;
     uint32_t       pitch_t = ((ts[4] >> 13) & 0x3FFFU) + 1U;
     if (pitch_t < w_t) pitch_t = w_t;
-    const bool is_dyn_yuv = (tsharp_uv != nullptr && (dfmt_t == 1 || dfmt_t == 3) && (tile_t == 8 || tile_t == 31));
+    // Plans video lineaires R8 / R8G8 : envoi direct (le PS GCN fait lui-meme la conversion YUV)
+    const bool is_dyn_yuv = ((tsharp_uv != nullptr || gcn_raw) && (dfmt_t == 1 || dfmt_t == 3) && (tile_t == 8 || tile_t == 31));
     const bool is_dyn_tex = is_dyn_yuv || (dfmt_t == 16 && (tile_t == 8 || tile_t == 31));
-    const bool check_hash = (!is_dyn_tex && (dfmt_t == 1 || dfmt_t == 3 || dfmt_t == 10 || dfmt_t == 16 || tile_t == 8 || tile_t == 31));
+    // Empreinte du contenu pour TOUS les formats (avant : BCn jamais reverifies -> textures
+    // perimees quand le jeu recharge une autre image au meme endroit, ex: visages de P4D).
+    const bool check_hash = !is_dyn_tex;
     uint64_t cur_hash = 0;
     if (check_hash) {
-        const uint32_t bpp_est = (dfmt_t == 1) ? 1U : ((dfmt_t == 3 || dfmt_t == 16) ? 2U : 4U);
-        const size_t approx = static_cast<size_t>(pitch_t) * h_t * bpp_est;
-        if (approx >= 4 && approx <= (64ULL * 1024ULL * 1024ULL) && gcn_is_valid_ptr(key, approx)) {
+        // Octets par pixel x2 (BC1/BC4 = 0,5 o/px ; BC2/3/5/6/7 = 1 o/px)
+        uint32_t bpp_x2 = 8;
+        switch (dfmt_t) {
+            case 1: bpp_x2 = 2; break;
+            case 3: case 16: case 17: case 18: case 19: bpp_x2 = 4; break;
+            case 35: case 38: bpp_x2 = 1; break;
+            case 36: case 37: case 39: case 40: case 41: bpp_x2 = 2; break;
+            case 11: case 12: bpp_x2 = 16; break;
+            case 13: bpp_x2 = 24; break;
+            case 14: bpp_x2 = 32; break;
+            default: bpp_x2 = 8; break;
+        }
+        const size_t approx = static_cast<size_t>(pitch_t) * h_t * bpp_x2 / 2;
+        if (approx >= 8 && approx <= (256ULL * 1024ULL * 1024ULL) && gcn_is_valid_ptr(key, approx)) {
             const uint8_t* p = reinterpret_cast<const uint8_t*>(key);
             uint64_t h = 14695981039346656037ULL;
-            size_t step = std::max<size_t>(4U, approx / 32U);
-            for (size_t off = 0; off + 4 <= approx; off += step) {
-                uint32_t v = 0;
-                std::memcpy(&v, p + off, 4);
+            const size_t step = std::max<size_t>(8U, (approx / 512U) & ~size_t(7));
+            for (size_t off = 0; off + 8 <= approx; off += step) {
+                uint64_t v = 0;
+                std::memcpy(&v, p + off, 8);
                 h ^= v;
                 h *= 1099511628211ULL;
             }
@@ -709,6 +723,8 @@ ID3D11ShaderResourceView* D3D11Backend::resolve_tsharp_srv(const uint32_t* ts, c
                 if (out_is_bc4) *out_is_bc4 = c.is_bc4_native;
                 return c.srv;
             }
+            static const bool s_log_redec = std::getenv("ORBIS_LOG_TEX") != nullptr;
+            if (s_log_redec) std::cout << "[TEX] redecode key=0x" << std::hex << key << std::dec << " " << w_t << "x" << h_t << " dfmt=" << dfmt_t << " tile=" << tile_t << "\n";
             if (c.srv) c.srv->Release();
             m_impl->tex_cache.erase(it);
         }
@@ -795,6 +811,8 @@ ID3D11ShaderResourceView* D3D11Backend::resolve_tsharp_srv(const uint32_t* ts, c
         GcnVm::invalidate_texture_range(key, 4);
     }
 
+    static const bool s_log_dec = std::getenv("ORBIS_LOG_TEX") != nullptr;
+    if (s_log_dec) std::cout << "[TEX] decode key=0x" << std::hex << key << std::dec << " " << w_t << "x" << h_t << " dfmt=" << dfmt_t << " tile=" << tile_t << " dyn=" << is_dyn_tex << "\n";
     const uint32_t* px = GcnVm::get_decoded_texture(ts, tw, th);
     if (px && tw > 0 && th > 0 && tw <= MAX_D3D11_TEX_DIM && th <= MAX_D3D11_TEX_DIM) {
         D3D11_TEXTURE2D_DESC td{};
@@ -1000,7 +1018,9 @@ void D3D11Backend::draw_triangles(const D3D11Vertex* verts,
                 blend_factor[0] = blend_factor[1] = blend_factor[2] = blend_factor[3] = 0.15f;
             }
             const uint32_t norm_reg = effective_blend ? ((blend0_reg == 0) ? 0x00010504U : (blend0_reg & 0x3FFF1FFFU)) : 0U;
-            const uint32_t cache_key = norm_reg | (cw_mask << 13) | (effective_blend ? 0x40000000U : 0U) | (is_pure_add ? 0x80000000U : 0U);
+            // Cle 64 bits : avant, cw_mask << 13 chevauchait le facteur source alpha (bits 16-20)
+            const uint64_t cache_key = static_cast<uint64_t>(norm_reg) | (static_cast<uint64_t>(cw_mask) << 32) |
+                                       (effective_blend ? (1ULL << 36) : 0ULL) | (is_pure_add ? (1ULL << 37) : 0ULL);
             auto bit = m_impl->blend_cache.find(cache_key);
             if (bit != m_impl->blend_cache.end()) {
                 bs = bit->second;
@@ -1171,16 +1191,28 @@ bool D3D11Backend::draw_gcn(const GcnVertex* verts, uint32_t vert_count, const G
     if (!ps) return false;
     static const bool s_gdbg = std::getenv("ORBIS_GCN_DEBUG") != nullptr;
     static int s_gdbg_n = 0;
-    if (s_gdbg && s_gdbg_n < 40) {
+    static const uint64_t s_gdbg_frame = [] { const char* e = std::getenv("ORBIS_LOG_FRAME"); return e ? std::strtoull(e, nullptr, 10) : 0ULL; }();
+    const bool dbg_frame = s_gdbg && s_gdbg_frame && m_frame_count.load(std::memory_order_relaxed) + 1 == s_gdbg_frame;
+    if (s_gdbg && (s_gdbg_n < 40 || dbg_frame)) {
         ++s_gdbg_n;
         std::cout << "[GCN_DBG] key=0x" << std::hex << p.prog->key << std::dec << " n=" << vert_count
-                  << " rt=0x" << std::hex << m_impl->active_rt_base << std::dec << " tex=" << p.num_tex
+                  << " rt=0x" << std::hex << m_impl->active_rt_base << std::dec << " tex=" << p.num_tex << " ts0=" << std::hex << (p.num_tex ? p.tsharp[0][0] : 0) << "," << (p.num_tex ? p.tsharp[0][1] : 0) << "," << (p.num_tex ? p.tsharp[0][2] : 0) << std::dec
                   << " blend=" << p.blend_en << " b0=0x" << std::hex << p.blend0_reg << std::dec << " cw=" << p.color_write_mask
-                  << " cull=" << p.cull_mode << " ts=" << std::hex << (p.num_tex ? p.tsharp[0][1] : 0) << "/" << (p.num_tex ? p.tsharp[0][3] : 0) << std::dec << " z=" << p.z_test_en << "/" << p.z_write_en;
+                  << " cull=" << p.cull_mode << " ts=" << std::hex << (p.num_tex ? p.tsharp[0][1] : 0) << "/" << (p.num_tex ? p.tsharp[0][3] : 0) << std::dec << " z=" << p.z_test_en << "/" << p.z_write_en << " zf=" << p.z_func << " vpz=" << (p.viewport_rect ? p.viewport_rect[2] : -1.0f);
         if (p.scissor_rect) std::cout << " sc=(" << p.scissor_rect[0] << "," << p.scissor_rect[1] << "," << p.scissor_rect[2] << "," << p.scissor_rect[3] << ")";
         for (uint32_t i = 0; i < 3; ++i)
             std::cout << " v" << i << "=(" << verts[i].pos[0] << "," << verts[i].pos[1] << "," << verts[i].pos[2] << "," << verts[i].pos[3]
                       << " a0=" << verts[i].attr[0][0] << "," << verts[i].attr[0][1] << "," << verts[i].attr[0][2] << "," << verts[i].attr[0][3] << " a1=" << verts[i].attr[1][0] << "," << verts[i].attr[1][1] << " a2=" << verts[i].attr[2][0] << "," << verts[i].attr[2][3] << ")";
+        if (dbg_frame && p.num_tex) {
+            uint32_t tw = 0, th = 0;
+            const uint32_t* px = GcnVm::get_decoded_texture(p.tsharp[0], tw, th);
+            if (px && tw && th) {
+                uint64_t s[4] = {0, 0, 0, 0}; const uint64_t n = static_cast<uint64_t>(tw) * th;
+                for (uint64_t i = 0; i < n; i += 7) for (int k = 0; k < 4; ++k) s[k] += (px[i] >> (8 * k)) & 0xFF;
+                const uint64_t m = (n + 6) / 7;
+                std::cout << " texavg=" << s[0] / m << "," << s[1] / m << "," << s[2] / m << "," << s[3] / m << " (" << tw << "x" << th << ")";
+            } else std::cout << " texavg=NUL";
+        }
         std::cout << "\n";
         if (s_gdbg_n <= 3) { std::ofstream hf("gcn_ps_debug.hlsl", std::ios::app); hf << p.prog->hlsl << "\n"; }
     }
@@ -1205,14 +1237,17 @@ bool D3D11Backend::draw_gcn(const GcnVertex* verts, uint32_t vert_count, const G
     uint32_t swz[8] = {};
     for (uint32_t t = 0; t < p.num_tex && t < GCN_PS_MAX_TEX; ++t) {
         bool is_rt = false, is_bc4 = false;
-        srvs[t] = resolve_tsharp_srv(p.tsharp[t], nullptr, &is_rt, &is_bc4);
+        srvs[t] = resolve_tsharp_srv(p.tsharp[t], nullptr, &is_rt, &is_bc4, true);
         // Les textures sont decodees en RGBA8 dans l'ordre natif : le dst_sel du T# est applique
         // par le shader, sauf pour les RT (deja dans l'ordre final).
         // Comme l'ancien chemin : dst_sel applique aussi aux RT (ex: Sonic Mania, R/B inverses sinon)
         // Les decodeurs CPU (8, 8_8, 8_8_8_8, 5_6_5) appliquent deja le dst_sel : ne pas le refaire.
         {
             const uint32_t df = (p.tsharp[t][1] >> 20) & 0x3Fu;
-            const bool cpu_swizzled = !is_rt && (df == 1 || df == 3 || df == 10 || df == 16);
+            static const bool s_swz_all = std::getenv("ORBIS_GCN_SWZ_ALL") != nullptr;
+            const uint32_t tl = (p.tsharp[t][3] >> 20) & 0x1Fu;
+            const bool raw_plane = (df == 1 || df == 3) && (tl == 8 || tl == 31); // envoye tel quel (non decode)
+            const bool cpu_swizzled = !s_swz_all && !is_rt && !raw_plane && (df == 1 || df == 3 || df == 10 || df == 16);
             swz[t] = cpu_swizzled ? 0u : (p.tsharp[t][3] & 0xFFFu);
         }
         if (swz[t] == ((4u) | (5u << 3) | (6u << 6) | (7u << 9))) swz[t] = 0u; // identite
@@ -1303,7 +1338,8 @@ bool D3D11Backend::draw_gcn(const GcnVertex* verts, uint32_t vert_count, const G
         bs = m_impl->bs_nowrite;
     } else {
         const uint32_t breg = p.blend_en ? (p.blend0_reg ? p.blend0_reg : 0x00010504u) : 0u;
-        const uint32_t key = (breg & 0x3FFF1FFFu) | (cw << 13) | (p.blend_en ? 0x40000000u : 0u);
+        const uint64_t key = static_cast<uint64_t>(breg & 0x3FFF1FFFu) | (static_cast<uint64_t>(cw) << 32) |
+                                 (p.blend_en ? (1ULL << 36) : 0ULL);
         auto bit = m_impl->gcn_blend_cache.find(key);
         if (bit != m_impl->gcn_blend_cache.end()) {
             bs = bit->second;

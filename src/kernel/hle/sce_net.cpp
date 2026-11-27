@@ -24,8 +24,37 @@ static uint16_t SYSV_ABI hle_sceNetHtons(uint16_t x) {
 }
 
 static int SYSV_ABI hle_sceNetCtlGetState(int32_t* state) {
-    if (state) *state = 0; // SCE_NET_CTL_STATE_DISCONNECTED
+    // Reseau local "connecte" (IP obtenue) : certains jeux (P.T.) attendent 10 s sinon.
+    if (state) *state = 3; // SCE_NET_CTL_STATE_IPOBTAINED
     return 0;
+}
+// SceNetCtlInfo : union ; adresses IP en chaine de 16 caracteres
+static int SYSV_ABI hle_sceNetCtlGetInfo(int code, void* info) {
+    if (!info) return -0x7FFE3FFF;
+    std::memset(info, 0, 64);
+    char* s = static_cast<char*>(info);
+    switch (code) {
+        case 1: *static_cast<uint32_t*>(info) = 0; break;          // DEVICE : filaire
+        case 2: { const uint8_t mac[6] = {0x00, 0x04, 0x1F, 0x12, 0x34, 0x56}; std::memcpy(info, mac, 6); break; }
+        case 3: *static_cast<uint32_t*>(info) = 1500; break;       // MTU
+        case 4: *static_cast<uint32_t*>(info) = 1; break;          // LINK : connecte
+        case 11: std::strcpy(s, "localhost"); break;               // DHCP_HOSTNAME / IP_CONFIG
+        case 14: std::strcpy(s, "127.0.0.1"); break;               // IP_ADDRESS
+        case 15: std::strcpy(s, "255.0.0.0"); break;               // NETMASK
+        case 16: std::strcpy(s, "127.0.0.1"); break;               // DEFAULT_ROUTE
+        case 17: case 18: std::strcpy(s, "127.0.0.1"); break;      // DNS
+        default: break;
+    }
+    return 0;
+}
+static int SYSV_ABI hle_sceNetInetPton(int af, const char* src, void* dst) {
+    if (!src || !dst) return 0;
+    if (af != 2) return -1;
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    if (std::sscanf(src, "%u.%u.%u.%u", &a, &b, &c, &d) != 4 || a > 255 || b > 255 || c > 255 || d > 255) return 0;
+    const uint8_t bytes[4] = {static_cast<uint8_t>(a), static_cast<uint8_t>(b), static_cast<uint8_t>(c), static_cast<uint8_t>(d)};
+    std::memcpy(dst, bytes, 4);
+    return 1;
 }
 static uint32_t SYSV_ABI hle_sceNetNtohl(uint32_t x) {
     return ((x & 0xFF) << 24) | ((x & 0xFF00) << 8) | ((x & 0xFF0000) >> 8) | ((x >> 24) & 0xFF);
@@ -55,7 +84,8 @@ void register_sce_net(SyscallManager& mgr) {
     REG_HLE("sceNetCtlInit", hle_sceCommonStubZero);
     REG_HLE("sceNetCtlGetState", hle_sceNetCtlGetState);
     REG_HLE("sceNetNtohl", hle_sceNetNtohl);
-    REG_HLE("sceNetCtlGetInfo", hle_sceCommonStubMinusOne);
+    REG_HLE("sceNetCtlGetInfo", hle_sceNetCtlGetInfo);
+    REG_HLE("sceNetInetPton", hle_sceNetInetPton);
     REG_HLE("sceHttpInit", hle_sceCommonStubZero);
     REG_HLE("sceHttpTerm", hle_sceCommonStubZero);
     REG_HLE("sceSslInit", hle_sceCommonStubZero);

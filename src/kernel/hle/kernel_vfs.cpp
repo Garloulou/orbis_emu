@@ -252,6 +252,7 @@ static int64_t SYSV_ABI hle_writev(int fd, const Ps4IoVec* iov, int iovcnt) {
 }
 
 static int64_t SYSV_ABI hle_read(int fd, void* buf, size_t count) {
+    TRACE_WAIT("read", fd);
     if (!buf || count == 0) return 0;
     std::lock_guard<std::mutex> lock(g_vfs_mutex);
     auto dev_it = g_dev_fds.find(fd);
@@ -292,6 +293,7 @@ static int64_t SYSV_ABI hle_sceKernelRead(int fd, void* buf, size_t count) {
 }
 
 static int64_t SYSV_ABI hle_pread(int fd, void* buf, size_t count, int64_t offset) {
+    TRACE_WAIT("pread", fd);
     if (!buf || count == 0) return 0;
     std::lock_guard<std::mutex> lock(g_vfs_mutex);
 #ifdef _WIN32

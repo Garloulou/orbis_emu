@@ -278,6 +278,7 @@ static int SYSV_ABI hle_pthread_detach(uintptr_t thread) {
 }
 
 static int SYSV_ABI hle_pthread_join(uintptr_t thread, void** retval) {
+    TRACE_WAIT("pthread_join", thread);
     std::shared_ptr<HostThreadObj> obj;
     {
         std::lock_guard<std::mutex> lock(g_thread_mutex);
@@ -436,7 +437,7 @@ static int SYSV_ABI hle_scePthreadGetthreadid() {
     if (t_tcb_addr) return *reinterpret_cast<int32_t*>(t_tcb_addr + 0x38);
     return 1;
 }
-static int SYSV_ABI hle_scePthreadYield() { std::this_thread::yield(); return 0; }
+static int SYSV_ABI hle_scePthreadYield() { TRACE_TICK("scePthreadYield"); std::this_thread::yield(); return 0; }
 static int SYSV_ABI hle_pthread_cleanup_push(void* routine, void* arg) { (void)routine; (void)arg; return 0; }
 static int SYSV_ABI hle_pthread_cleanup_pop(int execute) { (void)execute; return 0; }
 
