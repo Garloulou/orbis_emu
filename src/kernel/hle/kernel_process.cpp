@@ -135,15 +135,79 @@ static int SYSV_ABI hle_sceKernelGetModuleList(int* list, size_t numArray, size_
     return 0;
 }
 
-static int SYSV_ABI hle_sceKernelGetModuleInfo(int handle, void* info) {
-    (void)handle;
-    if (!info) return -0x7FFDFFEA;
+// SceKernelModuleInfo (0x160 octets) : size, name[256], segments[4] {addr, u32 size, s32 prot},
+// u32 segment_count, fingerprint[20]. Le GC Boehm (IL2CPP/Mono) s'en sert pour enregistrer les
+// segments de donnees (.data/.bss) de chaque module comme racines : l'ancien stub vide ne
+// remplissait rien -> aucune variable globale scannee -> objets vivants liberes (Soul Hackers 2 :
+// liste libre du GC corrompue, champs NULL aleatoires).
+static int fill_module_segments(const Loader::LoadedModule& m, uint8_t* segs, uint32_t* count) {
+    uint32_t n = 0;
+    for (const auto& ph : m.phdrs) {
+        if (n >= 4) break;
+        if (ph.p_type != 1 /* PT_LOAD */ && ph.p_type != 0x61000010u /* PT_SCE_RELRO */) continue;
+        if (ph.p_memsz == 0) continue;
+        const uint64_t addr = m.load_bias + ph.p_vaddr;
+        const uint32_t size = static_cast<uint32_t>(ph.p_memsz);
+        int32_t prot = 0;
+        if (ph.p_flags & 4) prot |= 1; // R
+        if (ph.p_flags & 2) prot |= 2; // W
+        if (ph.p_flags & 1) prot |= 4; // X
+        std::memcpy(segs + n * 16, &addr, 8);
+        std::memcpy(segs + n * 16 + 8, &size, 4);
+        std::memcpy(segs + n * 16 + 12, &prot, 4);
+        ++n;
+    }
+    *count = n;
     return 0;
 }
 
+static int SYSV_ABI hle_sceKernelGetModuleInfo(int handle, void* info) {
+    if (!info) return -0x7FFDFFEA;
+    auto* sm = SyscallManager::instance();
+    auto* ld = sm ? sm->get_module_loader() : nullptr;
+    const Loader::LoadedModule* m = ld ? ld->get_module(handle) : nullptr;
+    if (std::getenv("ORBIS_LOG_INIT")) std::cout << "[HLE - sceKernelGetModuleInfo] handle=" << handle << " -> " << (m ? m->name : std::string("?")) << "\n";
+    if (!m) return static_cast<int>(0x80020002); // ENOENT
+    uint8_t* p = static_cast<uint8_t*>(info);
+    uint64_t sz = 0;
+    std::memcpy(&sz, p, 8);
+    if (sz != 0 && sz < 0x14C) return -0x7FFDFFEA;
+    std::memset(p + 8, 0, 0x160 - 8);
+    std::strncpy(reinterpret_cast<char*>(p + 8), m->name.c_str(), 255);
+    uint32_t count = 0;
+    fill_module_segments(*m, p + 0x108, &count);
+    std::memcpy(p + 0x148, &count, 4);
+    return 0;
+}
+
+// SceKernelModuleInfoEx (0x1A8 octets) : size, name[256], id, tls_index, tls_init_addr,
+// tls_init_size, tls_size, tls_offset, tls_align, init_proc, fini_proc, reserved1, reserved2,
+// eh_frame_hdr_addr, eh_frame_addr, eh_frame_hdr_size, eh_frame_size, segments[4],
+// segment_count, ref_count.
 static int SYSV_ABI hle_sceKernelGetModuleInfoFromAddr(void* addr, int flags, void* info) {
-    (void)addr; (void)flags; (void)info;
-    return -0x7FFDFFF3;
+    (void)flags;
+    if (!info) return -0x7FFDFFEA;
+    auto* sm = SyscallManager::instance();
+    auto* ld = sm ? sm->get_module_loader() : nullptr;
+    const Loader::LoadedModule* m = ld ? ld->find_module_by_addr(reinterpret_cast<uintptr_t>(addr)) : nullptr;
+    if (std::getenv("ORBIS_LOG_INIT")) std::cout << "[HLE - sceKernelGetModuleInfoFromAddr] " << addr << " flags=" << flags << " -> " << (m ? m->name : std::string("?")) << "\n";
+    if (!m) return -0x7FFDFFF3; // EACCES
+    uint8_t* p = static_cast<uint8_t*>(info);
+    std::memset(p, 0, 0x1A8);
+    const uint64_t sz = 0x1A8;
+    std::memcpy(p, &sz, 8);
+    std::strncpy(reinterpret_cast<char*>(p + 8), m->name.c_str(), 255);
+    const int32_t id = m->id;
+    std::memcpy(p + 0x108, &id, 4);
+    const uint64_t init = m->init_addr, fini = m->fini_addr;
+    std::memcpy(p + 0x128, &init, 8);
+    std::memcpy(p + 0x130, &fini, 8);
+    uint32_t count = 0;
+    fill_module_segments(*m, p + 0x160, &count);
+    std::memcpy(p + 0x1A0, &count, 4);
+    const uint32_t refc = 1;
+    std::memcpy(p + 0x1A4, &refc, 4);
+    return 0;
 }
 
 static int SYSV_ABI hle___elf_phdr_match_addr(void* info, void* addr) {

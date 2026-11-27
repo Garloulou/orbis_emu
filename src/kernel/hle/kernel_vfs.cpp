@@ -376,7 +376,8 @@ static int64_t SYSV_ABI hle_pread(int fd, void* buf, size_t count, int64_t offse
     // "overlapped" par fd (ReOpenFile) permet des lectures en parallele. Avant, toutes les
     // lectures passaient par g_vfs_mutex + lseek/read/lseek : avec le streaming de P.T. (Fios,
     // plusieurs threads), une lecture de 2 Ko attendait jusqu'a 500 ms.
-    if (HANDLE ph = positional_handle(fd)) {
+    static const bool s_no_pos = std::getenv("ORBIS_NO_POSREAD") != nullptr;
+    if (HANDLE ph = s_no_pos ? nullptr : positional_handle(fd)) {
         OVERLAPPED ov{};
         ov.Offset = static_cast<DWORD>(static_cast<uint64_t>(offset) & 0xFFFFFFFFu);
         ov.OffsetHigh = static_cast<DWORD>(static_cast<uint64_t>(offset) >> 32);
