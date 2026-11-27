@@ -17,6 +17,10 @@
 # du HLE. Les librairies noyau / GPU / video / audio / reseau / services
 # restent toujours en HLE.
 sysmodules = 0
+# recommended (defaut) : seulement les librairies autonomes testees (Ngs2, Json,
+#   Font, PngDec, Xml, Ult...). all : tous les modules sauf noyau/materiel
+#   (deconseille : les services systeme du firmware font planter des jeux).
+# sysmodules_mode = recommended
 # Dossier des modules (defaut : sys_modules a cote de l'exe)
 # sysmodules_dir = D:\PS4\sys_modules
 # Forcer le HLE pour certains modules / autoriser un module exclu par defaut :

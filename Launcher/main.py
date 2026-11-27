@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import zipfile
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -35,21 +36,24 @@ STORAGE_LAYOUT = {
 
 # Modules systeme connus : (nom, description, recommande, toujours en HLE)
 KNOWN_SYSMODULES = [
-    ("libSceNgs2", "Moteur audio (mixage, effets) de nombreux jeux", True, False),
-    ("libSceFiber", "Fibres (multitâche coopératif)", True, False),
-    ("libSceUlt", "Threads utilisateur légers", True, False),
+    # Utilises automatiquement (liste blanche de l'emulateur, mode "recommended")
+    ("libSceNgs2", "Moteur audio : son de nombreux jeux (ex : Mega Man Legacy Collection)", True, False),
+    ("libScePngDec", "Décodage d'images PNG", True, False),
     ("libSceJson", "Analyse JSON", True, False),
     ("libSceJson2", "Analyse JSON (v2)", True, False),
-    ("libSceRtc", "Horloge / dates", False, False),
-    ("libSceFont", "Rendu de polices", False, False),
-    ("libSceFontFt", "Rendu de polices (FreeType)", False, False),
-    ("libSceFreeTypeOt", "FreeType (OpenType)", False, False),
-    ("libSceXml", "Analyse XML", False, False),
+    ("libSceFont", "Rendu de polices", True, False),
+    ("libSceFontFt", "Rendu de polices (FreeType)", True, False),
+    ("libSceXml", "Analyse XML", True, False),
+    ("libSceUlt", "Threads utilisateur légers", True, False),
     ("libSceCesCs", "Conversion d'encodages de caractères", False, False),
+    ("libSceFreeTypeOt", "FreeType (OpenType)", False, False),
+    ("libScePngEnc", "Encodage PNG", False, False),
+    ("libSceJpegDec", "Décodage JPEG", False, False),
     ("libSceZlib", "Compression zlib", False, False),
-    ("libSceImeBackend", "Clavier virtuel (backend)", False, False),
-    ("libSceRazorCpu", "Profilage CPU (stub)", False, False),
-    ("libSceLibcInternal", "libc interne (avancé, reste en HLE par défaut)", False, True),
+    # Toujours emules (HLE) : services systeme, materiel
+    ("libSceFiber", "Fibres : émulé (HLE)", False, True),
+    ("libSceRtc", "Horloge : émulée (HLE)", False, True),
+    ("libSceLibcInternal", "libc interne : émulée (HLE)", False, True),
     ("libkernel", "Noyau : toujours émulé (HLE)", False, True),
     ("libSceGnmDriver", "GPU : toujours émulé (HLE)", False, True),
     ("libSceVideoOut", "Sortie vidéo : toujours émulée (HLE)", False, True),
@@ -752,15 +756,16 @@ class OrbisApp:
         ttk.Label(page, text="Modules système PS4", style="H1.TLabel").pack(anchor="w")
         ttk.Label(page, style="DimBg.TLabel", wraplength=900, justify="left",
                   text="Certains jeux fonctionnent mieux avec les vraies librairies du firmware PS4 (ex : audio "
-                       "libSceNgs2). Elles doivent provenir de TA console et être DÉCHIFFRÉES. Sélectionne le "
-                       "dossier de ton dump (ex : system/common/lib) ou les fichiers .sprx : Orbis trie, vérifie "
-                       "et installe tout seul ce qui est utile.").pack(anchor="w", pady=(4, 12))
+                       "libSceNgs2 : sans lui, Mega Man Legacy Collection est muet). Elles doivent provenir de TA "
+                       "console et être DÉCHIFFRÉES. Sélectionne le dossier de ton dump, les fichiers .sprx ou "
+                       "l'archive .zip : Orbis vérifie et installe tout. Seuls les modules « recommandés » "
+                       "remplacent l'émulation ; les autres restent émulés (plus stable).").pack(anchor="w", pady=(4, 12))
 
         bar = ttk.Frame(page)
         bar.pack(fill=tk.X, pady=(0, 10))
         ttk.Button(bar, text="📁  Installer depuis un dossier…", style="Accent.TButton",
                    command=self.install_sysmodules_dir).pack(side=tk.LEFT)
-        ttk.Button(bar, text="📄  Installer des fichiers…", command=self.install_sysmodules_files).pack(side=tk.LEFT, padx=8)
+        ttk.Button(bar, text="📦  Installer des fichiers / un .zip…", command=self.install_sysmodules_files).pack(side=tk.LEFT, padx=8)
         ttk.Button(bar, text="Ouvrir le dossier", command=lambda: open_in_explorer(self.cfg.storage("sysmodules_dir"))
                    ).pack(side=tk.LEFT)
         self.sm_enabled = tk.BooleanVar(value=bool(self.cfg["sysmodules"]))
@@ -836,9 +841,49 @@ class OrbisApp:
             self._install_modules([p for p in Path(src).rglob("*") if p.suffix.lower() in (".sprx", ".prx")])
 
     def install_sysmodules_files(self) -> None:
-        paths = filedialog.askopenfilenames(title="Modules système PS4", filetypes=[("Modules PS4", "*.sprx *.prx")])
-        if paths:
-            self._install_modules([Path(p) for p in paths])
+        paths = filedialog.askopenfilenames(title="Modules système PS4 (.sprx, .prx ou archive .zip)",
+                                            filetypes=[("Modules PS4 / archive", "*.sprx *.prx *.zip"), ("Tous", "*.*")])
+        if not paths:
+            return
+        files = [Path(p) for p in paths if Path(p).suffix.lower() in (".sprx", ".prx")]
+        tmp_dirs = set()
+        for z in (Path(p) for p in paths if Path(p).suffix.lower() == ".zip"):
+            extracted = self._extract_zip_modules(z)
+            tmp_dirs.update(p.parent for p in extracted)
+            files += extracted
+        try:
+            self._install_modules(files)
+        finally:
+            for d in tmp_dirs:
+                shutil.rmtree(d, ignore_errors=True)
+
+    def _extract_zip_modules(self, zpath: Path) -> list[Path]:
+        """Extrait les .sprx/.prx d'une archive (ex : 11.00_sys_modules.zip) dans un dossier temporaire."""
+        import tempfile
+        tmp = Path(tempfile.mkdtemp(prefix="orbis_sysmod_"))
+        out: list[Path] = []
+        try:
+            with zipfile.ZipFile(zpath) as z:
+                members = [m for m in z.infolist() if m.filename.lower().endswith((".sprx", ".prx")) and not m.is_dir()]
+                win = tk.Toplevel(self.root, bg=self.BG, padx=20, pady=16)
+                win.title("Lecture de l'archive…")
+                win.transient(self.root)
+                ttk.Label(win, text=f"Extraction de {zpath.name}").pack(anchor="w")
+                bar = ttk.Progressbar(win, length=420, maximum=max(1, len(members)))
+                bar.pack(pady=(8, 0))
+                for i, m in enumerate(members):
+                    name = Path(m.filename).name  # a plat, sans chemins (pas de ../)
+                    dst = tmp / name
+                    with z.open(m) as src, open(dst, "wb") as f:
+                        shutil.copyfileobj(src, f)
+                    out.append(dst)
+                    if i % 8 == 0:
+                        bar["value"] = i + 1
+                        win.update()
+                win.destroy()
+        except (OSError, zipfile.BadZipFile) as exc:
+            messagebox.showerror(APP_NAME, f"Archive illisible :\n{exc}")
+        return out
 
     def _install_modules(self, files: list[Path]) -> None:
         if not files:

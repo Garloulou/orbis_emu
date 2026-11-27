@@ -147,6 +147,15 @@ static int SYSV_ABI hle_sceAudioOutOutput(int32_t handle, const void* ptr) {
         dst[i * 2 + 1] = static_cast<int16_t>(std::clamp(r * gr, -1.0f, 1.0f) * 32767.0f);
     }
 
+    // ORBIS_LOG_AUDIO : niveau crete par port toutes les ~2 s (diagnostic : son reel ou silence)
+    {
+        static const bool s_log_audio = std::getenv("ORBIS_LOG_AUDIO") != nullptr;
+        if (s_log_audio) {
+            static thread_local int s_peak = 0; static thread_local uint32_t s_n = 0;
+            for (uint32_t i = 0; i < n * 2; ++i) s_peak = std::max(s_peak, std::abs(static_cast<int>(dst[i])));
+            if (++s_n % 200 == 0) { std::cout << "[AUDIO] port " << slot << " crete=" << s_peak << "/32767\n"; s_peak = 0; }
+        }
+    }
     hdr = WAVEHDR{};
     hdr.lpData = reinterpret_cast<LPSTR>(dst);
     hdr.dwBufferLength = n * 4U;
