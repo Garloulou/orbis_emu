@@ -1,4 +1,5 @@
 #include "kernel/d3d11_backend.h"
+#include <unordered_set>
 #include <fstream>
 #include "kernel/gcn_vm.h"
 #include "kernel/gcn_ps_translator.h"
@@ -763,7 +764,12 @@ ID3D11ShaderResourceView* D3D11Backend::resolve_tsharp_srv(const uint32_t* ts, c
 
     ID3D11ShaderResourceView* out_srv = nullptr;
     const size_t yuv_bpp = (dfmt_t == 1) ? 1U : 2U;
-    const size_t yuv_bytes = static_cast<size_t>(pitch_t) * yuv_bpp * static_cast<size_t>(h_t);
+    // Plans video : le pas reel des lignes peut etre INFERIEUR a la largeur declaree (CRI Sofdec
+    // de Soul Hackers 2 : Y 2048x1080 au pas de 1920, le shader n'echantillonne que u <= 1920/2048).
+    // Forcer pas = largeur decalait chaque ligne de 128 octets -> image bleue striee.
+    const uint32_t yuv_pitch = ((ts[4] >> 13) & 0x3FFFU) + 1U;
+    const size_t yuv_bytes = static_cast<size_t>(yuv_pitch) * yuv_bpp * static_cast<size_t>(h_t - 1U) +
+                             static_cast<size_t>(w_t) * yuv_bpp;
 
     if (is_dyn_yuv &&
         w_t <= MAX_D3D11_TEX_DIM && h_t <= MAX_D3D11_TEX_DIM &&
@@ -776,7 +782,17 @@ ID3D11ShaderResourceView* D3D11Backend::resolve_tsharp_srv(const uint32_t* ts, c
         td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
         D3D11_SUBRESOURCE_DATA init{};
         init.pSysMem = reinterpret_cast<const void*>(key);
-        init.SysMemPitch = static_cast<UINT>(static_cast<size_t>(pitch_t) * yuv_bpp);
+        init.SysMemPitch = static_cast<UINT>(static_cast<size_t>(yuv_pitch) * yuv_bpp);
+        std::vector<uint8_t> repacked;
+        if (yuv_pitch < w_t) {
+            // Pas < largeur : D3D exige SysMemPitch >= taille d'une ligne -> recopie ligne a ligne
+            const size_t src_row = static_cast<size_t>(yuv_pitch) * yuv_bpp, dst_row = static_cast<size_t>(w_t) * yuv_bpp;
+            repacked.assign(dst_row * h_t, 0);
+            const uint8_t* src = reinterpret_cast<const uint8_t*>(key);
+            for (uint32_t y = 0; y < h_t; ++y) std::memcpy(repacked.data() + y * dst_row, src + y * src_row, src_row);
+            init.pSysMem = repacked.data();
+            init.SysMemPitch = static_cast<UINT>(dst_row);
+        }
         ID3D11Texture2D* tex = nullptr;
         if (SUCCEEDED(m_impl->device->CreateTexture2D(&td, &init, &tex)) && tex) {
             m_impl->device->CreateShaderResourceView(tex, nullptr, &out_srv);
@@ -1245,7 +1261,11 @@ bool D3D11Backend::draw_gcn(const GcnVertex* verts, uint32_t vert_count, const G
             } else std::cout << " texavg=NUL";
         }
         std::cout << "\n";
-        if (s_gdbg_n <= 3) { std::ofstream hf("gcn_ps_debug.hlsl", std::ios::app); hf << p.prog->hlsl << "\n"; }
+        static std::unordered_set<uint64_t> s_dumped;
+        if (s_gdbg_n <= 3 || (dbg_frame && s_dumped.insert(p.prog->key).second)) {
+            std::ofstream hf("gcn_ps_debug.hlsl", std::ios::app);
+            hf << "// ===== key=0x" << std::hex << p.prog->key << std::dec << "\n" << p.prog->hlsl << "\n";
+        }
     }
 
     // --- Cible de rendu ---
@@ -1269,6 +1289,14 @@ bool D3D11Backend::draw_gcn(const GcnVertex* verts, uint32_t vert_count, const G
     for (uint32_t t = 0; t < p.num_tex && t < GCN_PS_MAX_TEX; ++t) {
         bool is_rt = false, is_bc4 = false;
         srvs[t] = resolve_tsharp_srv(p.tsharp[t], nullptr, &is_rt, &is_bc4, true);
+        if (dbg_frame) {
+            const uint32_t* ts = p.tsharp[t];
+            std::cout << "    [T" << t << "] base=0x" << std::hex << ((static_cast<uint64_t>(ts[0]) << 8) | (static_cast<uint64_t>(ts[1] & 0x3F) << 40))
+                      << std::dec << " " << ((ts[2] & 0x3FFF) + 1) << "x" << (((ts[2] >> 14) & 0x3FFF) + 1)
+                      << " dfmt=" << ((ts[1] >> 20) & 0x3F) << " nfmt=" << ((ts[1] >> 26) & 0xF)
+                      << " tile=" << ((ts[3] >> 20) & 0x1F) << " pitch=" << (((ts[4] >> 13) & 0x3FFF) + 1)
+                      << " sel=0x" << std::hex << (ts[3] & 0xFFF) << std::dec << " rt=" << is_rt << " srv=" << (srvs[t] != nullptr) << "\n";
+        }
         // Les textures sont decodees en RGBA8 dans l'ordre natif : le dst_sel du T# est applique
         // par le shader, sauf pour les RT (deja dans l'ordre final).
         // Comme l'ancien chemin : dst_sel applique aussi aux RT (ex: Sonic Mania, R/B inverses sinon)
