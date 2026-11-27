@@ -62,6 +62,9 @@ namespace fs = std::filesystem;
 
 // ---- Trace des attentes bloquantes (ORBIS_TRACE_WAIT=1) ----
 // Un thread de surveillance liste toutes les 5 s les attentes en cours depuis > 2 s.
+uint64_t emu_tsc_now();          // meme base que sceKernelReadTsc (ns depuis le demarrage, 1 GHz)
+uint64_t emu_process_time_us();  // meme base que sceKernelGetProcessTime
+void adaptive_yield(); // yield qui finit par dormir 1 ms si le thread tourne a vide (kernel_time.cpp)
 void wait_trace_begin(const char* what, uint64_t obj, uint64_t ret);
 void wait_trace_end();
 void wait_trace_tick(const char* what, uint64_t ret, const uint64_t* guest_stack); // sommeils / yields repetes

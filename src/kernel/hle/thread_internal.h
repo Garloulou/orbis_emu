@@ -13,6 +13,7 @@ struct HostThreadAttr {
     void* stackaddr = nullptr;
     size_t stacksize = 2 * 1024 * 1024;
     std::string name;
+    uint64_t affinity = 0x7F; // coeurs autorises (PS4 : 7 coeurs pour les jeux)
 };
 
 struct HostThreadObj {
@@ -39,6 +40,7 @@ struct HostThreadObj {
     std::atomic<int> pending_sig{0};
     std::atomic<bool> in_hle_wait{false};
     std::atomic<bool> ready{false};
+    std::atomic<uint64_t> affinity{0x7F}; // scePthreadSetaffinity / attribut a la creation
 
     ~HostThreadObj() {
 #ifdef _WIN32
@@ -56,5 +58,7 @@ extern std::unordered_map<uintptr_t, std::shared_ptr<HostThreadObj>> g_threads;
 extern thread_local std::shared_ptr<HostThreadObj> t_this_thread;
 
 void get_current_thread_stack_bounds(void*& out_low, size_t& out_size);
+// Coeur "courant" du thread appelant, deduit de son masque d'affinite (sceKernelGetCurrentCpu)
+int current_thread_cpu();
 
 } // namespace Kernel

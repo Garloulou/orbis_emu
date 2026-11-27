@@ -242,6 +242,57 @@ static int SYSV_ABI hle_scePthreadAttrGet(uintptr_t thread, void* attr) {
 }
 static int SYSV_ABI hle_pthread_attr_stub() { return 0; }
 
+// ---- Affinite CPU : memorisee (avant : stubs, GetCurrentCpu renvoyait toujours 0 et les
+// ordonnanceurs de taches par coeur des moteurs ne trouvaient jamais leurs files) ----
+static int SYSV_ABI hle_scePthreadAttrSetaffinity(void* attr, uint64_t mask) {
+    if (!attr) return -0x7FFDFFEA;
+    static std::atomic<int> s_log{0};
+    if (std::getenv("ORBIS_TRACE_WAIT") && s_log.fetch_add(1) < 40) std::cout << "[HLE - scePthreadAttrSetaffinity] mask=0x" << std::hex << mask << std::dec << "\n";
+    std::lock_guard<std::mutex> lock(g_thread_mutex);
+    g_thread_attrs[attr].affinity = mask ? mask : 0x7F;
+    return 0;
+}
+static int SYSV_ABI hle_scePthreadAttrGetaffinity(const void* attr, uint64_t* mask) {
+    if (!attr || !mask) return -0x7FFDFFEA;
+    std::lock_guard<std::mutex> lock(g_thread_mutex);
+    auto it = g_thread_attrs.find(attr);
+    *mask = (it != g_thread_attrs.end()) ? it->second.affinity : 0x7F;
+    return 0;
+}
+static std::shared_ptr<HostThreadObj> find_thread_locked(uintptr_t thread_or_ptr);
+static std::shared_ptr<HostThreadObj> thread_for_affinity(uintptr_t thread) {
+    if (t_this_thread && (thread == 0 || thread == t_this_thread->id ||
+                          thread == reinterpret_cast<uintptr_t>(t_this_thread.get()))) return t_this_thread;
+    return find_thread_locked(thread);
+}
+static int SYSV_ABI hle_scePthreadSetaffinity(uintptr_t thread, uint64_t mask) {
+    static std::atomic<int> s_log{0};
+    if (std::getenv("ORBIS_TRACE_WAIT") && s_log.fetch_add(1) < 40) std::cout << "[HLE - scePthreadSetaffinity] thread=0x" << std::hex << thread << " mask=0x" << mask << std::dec << "\n";
+    std::lock_guard<std::mutex> lock(g_thread_mutex);
+    if (auto t = thread_for_affinity(thread)) t->affinity.store(mask ? mask : 0x7F);
+    return 0;
+}
+static int SYSV_ABI hle_scePthreadGetaffinity(uintptr_t thread, uint64_t* mask) {
+    if (!mask) return -0x7FFDFFEA;
+    std::lock_guard<std::mutex> lock(g_thread_mutex);
+    auto t = thread_for_affinity(thread);
+    *mask = t ? t->affinity.load() : 0x7F;
+    return 0;
+}
+
+int current_thread_cpu() {
+    const auto t = t_this_thread;
+    const uint64_t mask = t ? t->affinity.load() : 0x1;
+    if (!mask) return 0;
+    // Un coeur : celui-la. Plusieurs : un coeur stable choisi d'apres l'ID du thread.
+    const int bits = __builtin_popcountll(mask);
+    int pick = t ? static_cast<int>(t->id % static_cast<uintptr_t>(bits)) : 0;
+    for (int c = 0; c < 64; ++c) {
+        if (mask & (1ULL << c)) { if (pick-- == 0) return c; }
+    }
+    return 0;
+}
+
 static HostThreadObj g_main_thread_obj;
 
 static std::shared_ptr<HostThreadObj> find_thread_locked(uintptr_t thread_or_ptr) {
@@ -339,11 +390,13 @@ static int SYSV_ABI hle_scePthreadCreate(uintptr_t* thread, const void* attr, vo
     if (!start_routine || !SyscallManager::instance()) return -0x7FFDFFEA;
 
     bool is_detached = false;
+    uint64_t affinity = 0x7F;
     {
         std::lock_guard<std::mutex> lock(g_thread_mutex);
         auto it = attr ? g_thread_attrs.find(attr) : g_thread_attrs.end();
         if (it != g_thread_attrs.end()) {
             is_detached = (it->second.detachstate == 1);
+            affinity = it->second.affinity;
         }
     }
 
@@ -351,6 +404,7 @@ static int SYSV_ABI hle_scePthreadCreate(uintptr_t* thread, const void* attr, vo
     auto obj = std::make_shared<HostThreadObj>();
     obj->id = tid;
     obj->detached = is_detached;
+    obj->affinity.store(affinity);
 
     {
         std::lock_guard<std::mutex> lock(g_thread_mutex);
@@ -437,7 +491,7 @@ static int SYSV_ABI hle_scePthreadGetthreadid() {
     if (t_tcb_addr) return *reinterpret_cast<int32_t*>(t_tcb_addr + 0x38);
     return 1;
 }
-static int SYSV_ABI hle_scePthreadYield() { TRACE_TICK("scePthreadYield"); std::this_thread::yield(); return 0; }
+static int SYSV_ABI hle_scePthreadYield() { TRACE_TICK("scePthreadYield"); adaptive_yield(); return 0; }
 static int SYSV_ABI hle_pthread_cleanup_push(void* routine, void* arg) { (void)routine; (void)arg; return 0; }
 static int SYSV_ABI hle_pthread_cleanup_pop(int execute) { (void)execute; return 0; }
 
@@ -479,8 +533,8 @@ void register_kernel_pthread(SyscallManager& mgr) {
     REG_HLE("scePthreadAttrGetschedparam", hle_pthread_attr_stub);
     REG_HLE("scePthreadAttrSetschedpolicy", hle_pthread_attr_stub);
     REG_HLE("scePthreadAttrSetinheritsched", hle_pthread_attr_stub);
-    REG_HLE("scePthreadAttrSetaffinity", hle_pthread_attr_stub);
-    REG_HLE("scePthreadAttrGetaffinity", hle_pthread_attr_stub);
+    REG_HLE("scePthreadAttrSetaffinity", hle_scePthreadAttrSetaffinity);
+    REG_HLE("scePthreadAttrGetaffinity", hle_scePthreadAttrGetaffinity);
     REG_HLE("scePthreadAttrGet", hle_scePthreadAttrGet);
     REG_HLE("scePthreadAttrGet_np", hle_scePthreadAttrGet);
     REG_HLE("pthread_attr_get_np", hle_scePthreadAttrGet);
@@ -500,8 +554,8 @@ void register_kernel_pthread(SyscallManager& mgr) {
     REG_HLE("pthread_cancel", hle_pthread_cancel);
     REG_HLE("scePthreadRename", hle_scePthreadRename);
     REG_HLE("scePthreadGetname", hle_pthread_attr_stub);
-    REG_HLE("scePthreadSetaffinity", hle_pthread_attr_stub);
-    REG_HLE("scePthreadGetaffinity", hle_pthread_attr_stub);
+    REG_HLE("scePthreadSetaffinity", hle_scePthreadSetaffinity);
+    REG_HLE("scePthreadGetaffinity", hle_scePthreadGetaffinity);
     REG_HLE("scePthreadSetprio", hle_pthread_attr_stub);
     REG_HLE("scePthreadGetprio", hle_pthread_attr_stub);
     REG_HLE("scePthreadGetschedparam", hle_pthread_attr_stub);

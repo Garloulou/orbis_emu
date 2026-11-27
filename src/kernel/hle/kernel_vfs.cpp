@@ -4,6 +4,7 @@
 
 #include "kernel/hle/hle_internal.h"
 #include "kernel/emu_config.h"
+#include <optional>
 #include <fstream>
 #include <iterator>
 
@@ -293,6 +294,7 @@ static int64_t SYSV_ABI hle_writev(int fd, const Ps4IoVec* iov, int iovcnt) {
 
 static int64_t SYSV_ABI hle_read(int fd, void* buf, size_t count) {
     TRACE_WAIT("read", fd);
+    TRACE_TICK("read");
     if (!buf || count == 0) return 0;
     std::lock_guard<std::mutex> lock(g_vfs_mutex);
     auto dev_it = g_dev_fds.find(fd);
@@ -332,11 +334,62 @@ static int64_t SYSV_ABI hle_sceKernelRead(int fd, void* buf, size_t count) {
     return hle_read(fd, buf, count);
 }
 
+#ifdef _WIN32
+// Handles "overlapped" dedies aux lectures positionnelles (pread), un par fd
+static std::mutex g_pos_mutex;
+static std::unordered_map<int, HANDLE> g_pos_handles;
+static HANDLE positional_handle(int fd) {
+    std::lock_guard<std::mutex> lk(g_pos_mutex);
+    auto it = g_pos_handles.find(fd);
+    if (it != g_pos_handles.end()) return it->second;
+    HANDLE h = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+    HANDLE ph = nullptr;
+    if (h != INVALID_HANDLE_VALUE && h) {
+        ph = ReOpenFile(h, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_OVERLAPPED);
+        if (ph == INVALID_HANDLE_VALUE) ph = nullptr;
+    }
+    g_pos_handles[fd] = ph; // nullptr = repli sur lseek/read
+    return ph;
+}
+static void close_positional_handle(int fd) {
+    std::lock_guard<std::mutex> lk(g_pos_mutex);
+    auto it = g_pos_handles.find(fd);
+    if (it != g_pos_handles.end()) { if (it->second) CloseHandle(it->second); g_pos_handles.erase(it); }
+}
+#endif
+
 static int64_t SYSV_ABI hle_pread(int fd, void* buf, size_t count, int64_t offset) {
     TRACE_WAIT("pread", fd);
+    TRACE_TICK("pread");
     if (!buf || count == 0) return 0;
-    std::lock_guard<std::mutex> lock(g_vfs_mutex);
+    static const bool s_ptrace = std::getenv("ORBIS_TRACE_WAIT") != nullptr;
+    const auto s_t0 = std::chrono::steady_clock::now();
+    struct PLog { int fd; size_t n; int64_t off; std::chrono::steady_clock::time_point t0; ~PLog() {
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        if (ms >= 100) std::cout << "[TL] PREAD fd=" << fd << " octets=" << n << " off=" << off << " ms=" << ms << "\n"; } };
+    std::optional<PLog> plog;
+    if (s_ptrace) plog.emplace(PLog{fd, count, offset, s_t0});
 #ifdef _WIN32
+    // Lecture positionnelle SANS verrou global ni deplacement du curseur : un second handle
+    // "overlapped" par fd (ReOpenFile) permet des lectures en parallele. Avant, toutes les
+    // lectures passaient par g_vfs_mutex + lseek/read/lseek : avec le streaming de P.T. (Fios,
+    // plusieurs threads), une lecture de 2 Ko attendait jusqu'a 500 ms.
+    if (HANDLE ph = positional_handle(fd)) {
+        OVERLAPPED ov{};
+        ov.Offset = static_cast<DWORD>(static_cast<uint64_t>(offset) & 0xFFFFFFFFu);
+        ov.OffsetHigh = static_cast<DWORD>(static_cast<uint64_t>(offset) >> 32);
+        ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        DWORD got = 0;
+        BOOL ok = ReadFile(ph, buf, static_cast<DWORD>(std::min<size_t>(count, 0x7FFFF000u)), &got, &ov);
+        if (!ok && GetLastError() == ERROR_IO_PENDING) ok = GetOverlappedResult(ph, &ov, &got, TRUE);
+        const DWORD err = ok ? 0 : GetLastError();
+        if (ov.hEvent) CloseHandle(ov.hEvent);
+        restore_current_tcb_fs();
+        if (ok || err == ERROR_HANDLE_EOF) return static_cast<int64_t>(got);
+        t_errno = 5; // EIO
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(g_vfs_mutex);
     int64_t old_pos = _lseeki64(fd, 0, SEEK_CUR);
     if (old_pos < 0 || _lseeki64(fd, offset, SEEK_SET) < 0) {
         t_errno = errno ? errno : 9;
@@ -387,6 +440,9 @@ static int64_t SYSV_ABI hle_readv(int fd, const iovec_t* iov, int iovcnt) {
 }
 
 static int SYSV_ABI hle_close(int fd) {
+#ifdef _WIN32
+    close_positional_handle(fd);
+#endif
     if (fd <= 2) {
         restore_current_tcb_fs();
         return 0;
