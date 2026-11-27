@@ -1016,6 +1016,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 rt_w = w;
                 rt_h = h;
             }
+            active_render_backend().set_render_target_format(m_state.context_regs[CTX_CB_COLOR0_INFO]);
             active_render_backend().set_render_target(cb0_base, rt_w, rt_h);
         }
     }
@@ -1345,7 +1346,11 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                      (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_LO_PS]) << 8);
     if (vs_pc) GcnShaderCompiler::compile_and_cache(vs_pc, false);
     if (ps_pc) GcnShaderCompiler::compile_and_cache(ps_pc, true);
-    bool use_vs_vm = (!has_mvp && vs_pc != 0 && gcn_is_valid_ptr(vs_pc, 8));
+    // Le VS est execute par la VM meme quand des matrices Unity sont reconnues (has_mvp) :
+    // l'ancien calcul MVP approche donnait des positions invalides pour l'interface des Unity
+    // recents (Soul Hackers 2 : ni logo ni texte au menu). ORBIS_VS_VM_ALWAYS=0 = ancien comportement.
+    static const bool s_vs_vm_always = [] { const char* e = std::getenv("ORBIS_VS_VM_ALWAYS"); return !(e && *e == '0'); }();
+    bool use_vs_vm = ((s_vs_vm_always || !has_mvp) && vs_pc != 0 && gcn_is_valid_ptr(vs_pc, 8));
 
     uint64_t vtable_addr = static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_USER_DATA_VS0 + 2]) |
                            (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_USER_DATA_VS0 + 3] & 0xFFFFU) << 32);

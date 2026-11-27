@@ -187,6 +187,7 @@ struct D3D11Backend::Impl {
         ID3D11Texture2D*          snap_tex = nullptr;
         ID3D11ShaderResourceView* snap_srv = nullptr;
         uint32_t w = 0, h = 0;
+        DXGI_FORMAT fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
     };
     std::unordered_map<uint64_t, OffscreenRT> offscreen_rts;
     uint64_t active_rt_base = 0;
@@ -533,8 +534,34 @@ void D3D11Backend::set_render_target(uint64_t cb_base, uint32_t width, uint32_t 
         m_impl->tex_cache.erase(tcit);
     }
 
+    // Format reel de la cible (CB_COLOR0_INFO : FORMAT [6:2], NUMBER_TYPE [10:8]). Unity rend en
+    // HDR (16_16_16_16 / 11_11_10 flottants) : en RGBA8, les valeurs > 1 etaient ecretees
+    // (bloom / halos satures en blanc, ex. ecran de chargement de Soul Hackers 2).
+    DXGI_FORMAT want_fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+    {
+        const uint32_t info = m_pending_cb_info.load(std::memory_order_relaxed);
+        const uint32_t cfmt = (info >> 2) & 0x1FU, ntype = (info >> 8) & 0x7U;
+        const bool is_float = (ntype == 7);
+        switch (cfmt) {
+            case 0x0C: want_fmt = is_float ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R16G16B16A16_UNORM; break; // 16_16_16_16
+            case 0x06: case 0x07: if (is_float) want_fmt = DXGI_FORMAT_R11G11B10_FLOAT; break;                     // 10_11_11 / 11_11_10
+            case 0x0E: if (is_float) want_fmt = DXGI_FORMAT_R32G32B32A32_FLOAT; break;                             // 32_32_32_32
+            case 0x0B: if (is_float) want_fmt = DXGI_FORMAT_R32G32_FLOAT; break;                                   // 32_32
+            case 0x05: if (is_float) want_fmt = DXGI_FORMAT_R16G16_FLOAT; break;                                   // 16_16
+            case 0x04: if (is_float) want_fmt = DXGI_FORMAT_R32_FLOAT; break;                                      // 32
+            case 0x09: want_fmt = DXGI_FORMAT_R10G10B10A2_UNORM; break;                                            // 2_10_10_10
+            default: break;
+        }
+        UINT support = 0;
+        if (want_fmt != DXGI_FORMAT_R8G8B8A8_UNORM &&
+            (FAILED(m_impl->device->CheckFormatSupport(want_fmt, &support)) ||
+             !(support & D3D11_FORMAT_SUPPORT_RENDER_TARGET) || !(support & D3D11_FORMAT_SUPPORT_BLENDABLE))) {
+            want_fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+        }
+    }
+
     auto& rt = m_impl->offscreen_rts[cb_base];
-    if (!rt.rtv || rt.w != width || rt.h != height) {
+    if (!rt.rtv || rt.w != width || rt.h != height || rt.fmt != want_fmt) {
         if (rt.snap_srv) { rt.snap_srv->Release(); rt.snap_srv = nullptr; }
         if (rt.snap_tex) { rt.snap_tex->Release(); rt.snap_tex = nullptr; }
         if (rt.dsv) { rt.dsv->Release(); rt.dsv = nullptr; }
@@ -546,10 +573,11 @@ void D3D11Backend::set_render_target(uint64_t cb_base, uint32_t width, uint32_t 
 
         D3D11_TEXTURE2D_DESC td{};
         td.Width = width; td.Height = height; td.MipLevels = 1; td.ArraySize = 1;
-        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.Format = want_fmt;
         td.SampleDesc.Count = 1;
         td.Usage = D3D11_USAGE_DEFAULT;
         td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        rt.fmt = want_fmt;
         if (FAILED(m_impl->device->CreateTexture2D(&td, nullptr, &rt.tex)) || !rt.tex ||
             FAILED(m_impl->device->CreateRenderTargetView(rt.tex, nullptr, &rt.rtv)) || !rt.rtv) {
             if (rt.rtv) { rt.rtv->Release(); rt.rtv = nullptr; }
@@ -679,7 +707,7 @@ ID3D11ShaderResourceView* D3D11Backend::resolve_tsharp_srv(const uint32_t* ts, c
             if (!rt.snap_tex && rt.w > 0 && rt.h > 0) {
                 D3D11_TEXTURE2D_DESC sd{};
                 sd.Width = rt.w; sd.Height = rt.h; sd.MipLevels = 1; sd.ArraySize = 1;
-                sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                sd.Format = rt.fmt; // CopyResource exige le meme format que la cible
                 sd.SampleDesc.Count = 1;
                 sd.Usage = D3D11_USAGE_DEFAULT;
                 sd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -1612,6 +1640,7 @@ void D3D11Backend::present(uint32_t fps_x10) {
             if (!kv.second.tex) continue;
             D3D11_TEXTURE2D_DESC d{};
             kv.second.tex->GetDesc(&d);
+            if (d.Format != DXGI_FORMAT_R8G8B8A8_UNORM) continue; // dump BMP : RGBA8 seulement
             d.Usage = D3D11_USAGE_STAGING; d.BindFlags = 0; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ; d.MiscFlags = 0;
             ID3D11Texture2D* st = nullptr;
             if (FAILED(m_impl->device->CreateTexture2D(&d, nullptr, &st)) || !st) continue;
