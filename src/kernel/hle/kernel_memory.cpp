@@ -141,8 +141,14 @@ static int SYSV_ABI hle_sceKernelGetDirectMemoryType(uint64_t start, int32_t* me
 
 static int SYSV_ABI hle_sceKernelAvailableDirectMemorySize(uint64_t searchStart, uint64_t searchEnd, size_t alignment, uint64_t* physOut, size_t* sizeOut) {
     if (!SyscallManager::instance()) return -0x7FFDFFEA;
-    size_t avail = SyscallManager::instance()->vm().get_available_direct_memory(searchStart, searchEnd, alignment);
-    if (physOut) *physOut = searchStart;
+    uint64_t best_start = 0;
+    size_t avail = SyscallManager::instance()->vm().get_available_direct_memory(searchStart, searchEnd, alignment, &best_start);
+    if (avail == 0) {
+        if (physOut) *physOut = 0;
+        if (sizeOut) *sizeOut = 0;
+        return -0x7FFDFFF4; // SCE_KERNEL_ERROR_ENOMEM
+    }
+    if (physOut) *physOut = best_start;
     if (sizeOut) *sizeOut = avail;
     return 0;
 }

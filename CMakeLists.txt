@@ -77,6 +77,7 @@ add_executable(orbis_emu
     src/kernel/videodec.cpp
     src/kernel/syscalls.cpp
     src/kernel/profiler.cpp
+    src/kernel/discord_rpc.cpp
     ${ORBIS_HLE_SOURCES}
     src/loader/loader.cpp
 )

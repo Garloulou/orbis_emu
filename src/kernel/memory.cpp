@@ -677,7 +677,9 @@ int VirtualMemoryManager::query_direct_memory(uint64_t offset, int flags, SceKer
     return -0x7FFDFFF3;
 }
 
-size_t VirtualMemoryManager::get_available_direct_memory(uint64_t search_start, uint64_t search_end, size_t alignment) {
+size_t VirtualMemoryManager::get_available_direct_memory(uint64_t search_start, uint64_t search_end, size_t alignment,
+                                                           uint64_t* out_phys_start) {
+    if (out_phys_start) *out_phys_start = 0;
     if (alignment != 0 && !is_power_of_two(alignment)) return 0;
 
     size_t align = (alignment < PAGE_SIZE) ? PAGE_SIZE : alignment;
@@ -687,6 +689,7 @@ size_t VirtualMemoryManager::get_available_direct_memory(uint64_t search_start, 
     std::lock_guard<std::mutex> lock(m_mutex);
     uint64_t cursor = search_start;
     uint64_t max_contiguous = 0;
+    uint64_t best_start = 0;
 
     for (const auto& blk : m_direct_blocks) {
         if (blk.end <= cursor) continue;
@@ -694,9 +697,12 @@ size_t VirtualMemoryManager::get_available_direct_memory(uint64_t search_start, 
 
         uint64_t gap_end = std::min(blk.start, end);
         uint64_t aligned_cursor = align_up(cursor, align);
-        if (aligned_cursor != 0 && aligned_cursor < gap_end) {
+        if ((cursor == 0 || aligned_cursor != 0) && aligned_cursor < gap_end) {
             uint64_t avail = align_down_page(gap_end - aligned_cursor);
-            if (avail > max_contiguous) max_contiguous = avail;
+            if (avail > max_contiguous) {
+                max_contiguous = avail;
+                best_start = aligned_cursor;
+            }
         }
         cursor = std::max(cursor, blk.end);
         if (cursor >= end) break;
@@ -704,12 +710,16 @@ size_t VirtualMemoryManager::get_available_direct_memory(uint64_t search_start, 
 
     if (cursor < end) {
         uint64_t aligned_cursor = align_up(cursor, align);
-        if (aligned_cursor != 0 && aligned_cursor < end) {
+        if ((cursor == 0 || aligned_cursor != 0) && aligned_cursor < end) {
             uint64_t avail = align_down_page(end - aligned_cursor);
-            if (avail > max_contiguous) max_contiguous = avail;
+            if (avail > max_contiguous) {
+                max_contiguous = avail;
+                best_start = aligned_cursor;
+            }
         }
     }
 
+    if (out_phys_start) *out_phys_start = best_start;
     return static_cast<size_t>(max_contiguous);
 }
 
