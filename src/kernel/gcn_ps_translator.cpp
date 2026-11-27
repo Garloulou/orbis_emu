@@ -154,6 +154,10 @@ struct Walker {
             if (vector_mask_sgpr.count(s)) { used_mask.insert(s); return "(m" + std::to_string(s) + " ? 1u : 0u)"; }
             return (cur[s] >= 0) ? slot_expr(cur[s]) : std::string("0u");
         }
+        // VCC peut servir de SGPR ordinaire (s_mov_b32 vcc_lo, constante) : le compilateur de
+        // shaders s'en sert pour des constantes (ex. coefficients YUV->RGB des videos CRI de
+        // Soul Hackers 2). Ne le lire comme masque que s'il a ete ecrit par une comparaison.
+        if ((s == 106 || s == 107) && !vector_mask_sgpr.count(s) && cur[s] >= 0) return slot_expr(cur[s]);
         if (s == 106) { used_mask.insert(106); return "(m106 ? 1u : 0u)"; }
         if (s == 107 || s == 124 || s == 127) return "0u";
         if (s == 126) return exec_expr.empty() ? "1u" : "(" + exec_expr + " ? 1u : 0u)";
