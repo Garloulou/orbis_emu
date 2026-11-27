@@ -3,6 +3,7 @@
 // =========================================================================
 
 #include "kernel/hle/hle_internal.h"
+#include "kernel/gcn_vm.h"
 
 namespace Kernel {
 
@@ -317,7 +318,27 @@ static int64_t SYSV_ABI hle_sceKernelGetSanitizerReplaceExternal(uint64_t* info)
 // -------------------------------------------------------------------------
 // Enregistrement des symboles HLE de ce module
 // -------------------------------------------------------------------------
+// SceKernelAppInfo (0x38 octets) : appele par les modules systeme du firmware (libSceFont,
+// libSceJson... charges en LLE). Valeurs neutres : application standard avec param.sfo.
+static int SYSV_ABI hle_sceKernelGetAppInfo(int pid, void* info) {
+    (void)pid;
+    if (!info) return -0x7FFDFFEA; // EINVAL
+    std::memset(info, 0, 0x38);
+    const int32_t has_param_sfo = 1;
+    std::memcpy(static_cast<uint8_t*>(info) + 0x2C, &has_param_sfo, 4);
+    return 0;
+}
+// Variante non nommee (NID 1yca4VvfcNA) appelee avec la taille de la structure (0x38)
+static int SYSV_ABI hle_kernel_app_info_sized(void* info, uint64_t size) {
+    if (!info || size == 0 || size > 0x1000) return -0x7FFDFFEA;
+    // Signature non confirmee : n'ecrire que si l'adresse est bien une memoire accessible
+    if (!gcn_is_valid_ptr(reinterpret_cast<uint64_t>(info), static_cast<size_t>(size))) return 0;
+    std::memset(info, 0, static_cast<size_t>(size));
+    return 0;
+}
 void register_kernel_process(SyscallManager& mgr) {
+    REG_HLE("sceKernelGetAppInfo", hle_sceKernelGetAppInfo);
+    mgr.register_symbol("nid_1yca4VvfcNA", Loader::decode_ps4_b64_nid("1yca4VvfcNA"), reinterpret_cast<uintptr_t>(&hle_kernel_app_info_sized));
     // Objets globaux de donnees (STT_OBJECT)
     static uint64_t g_stack_chk_guard = 0xDEADBEEFCAFEBABEULL;
     static const char* g_progname_str = "eboot.bin";

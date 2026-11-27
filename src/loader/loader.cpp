@@ -47,6 +47,8 @@ struct SysModuleIndex {
     std::string dir;
     std::unordered_map<std::string, std::string> files; // cle canonique -> chemin
     std::unordered_set<std::string> deny;
+    bool all_mode = false;                  // sysmodules_mode = all : tout sauf la liste noire
+    std::unordered_set<std::string> allow;  // mode "recommended" : seulement ces modules
 };
 
 static const SysModuleIndex& sysmodule_index() {
@@ -66,9 +68,21 @@ static const SysModuleIndex& sysmodule_index() {
             "libscemsgdialog", "libsceerrordialog", "libsceplaygo", "libscelibcinternal", "libc",
             "libscevrtracker", "libscecamera", "libscemove", "libsceaudioin"};
         for (const char* d : kDeny) s.deny.insert(d);
-        for (const auto& d : cfg.get_list("sysmodules_deny")) s.deny.insert(canonical_mod_key(d));
-        for (const auto& a : cfg.get_list("sysmodules_allow")) s.deny.erase(canonical_mod_key(a));
-        std::error_code ec;
+        // Mode par defaut "recommended" : uniquement des librairies autonomes (calcul pur), qui ne
+        // dialoguent pas avec les services systeme de la PS4 (IPC / ulobjmgr / mbus / regmgr...).
+        // Teste sur le firmware 11.00 : charger tout le reste fait planter des jeux (ex : P4D).
+        s.all_mode = cfg.get("sysmodules_mode", "recommended") == "all";
+        static const char* kRecommended[] = {
+            "libscengs2", "libsceult", "libscejson", "libscejson2", "libscecescs", "libscefont",
+            "libscefontft", "libscefreetypeot", "libscefreetype", "libscefreetypeol", "libscefreetypeoptbm",
+            "libscejpegdec", "libscejpegenc", "libscepngdec", "libscepngenc", "libscesha1", "libscemd5",
+            "libscexml", "libscezlib"};
+        for (const char* a : kRecommended) s.allow.insert(a);
+        for (const auto& d : cfg.get_list("sysmodules_deny")) { s.deny.insert(canonical_mod_key(d)); s.allow.erase(canonical_mod_key(d)); }
+        for (const auto& a : cfg.get_list("sysmodules_allow")) { s.deny.erase(canonical_mod_key(a)); s.allow.insert(canonical_mod_key(a)); }
+        // sysmodules_only : liste exacte (tests / depannage)
+        const auto only = cfg.get_list("sysmodules_only");
+        if (!only.empty()) { s.allow.clear(); s.all_mode = false; for (const auto& a : only) s.allow.insert(canonical_mod_key(a)); }        std::error_code ec;
         if (!fs::is_directory(s.dir, ec)) {
             std::cout << "[SysModules] Active, mais dossier introuvable : " << s.dir << "\n";
             return s;
@@ -195,7 +209,7 @@ std::string ElfLoader::resolve_prx_path(const std::string& needed_name) const {
         const std::string key = canonical_mod_key(fname);
         auto it = sm.files.find(key);
         if (it != sm.files.end()) {
-            if (sm.deny.count(key)) {
+            if (sm.deny.count(key) || (!sm.all_mode && !sm.allow.count(key))) {
                 std::cout << "[SysModules] " << fname << " ignore (reste en HLE)\n";
             } else {
                 std::cout << "[SysModules] Chargement LLE : " << it->second << "\n";
