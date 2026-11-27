@@ -1,4 +1,6 @@
 #include "kernel/discord_rpc.h"
+#include "kernel/emu_config.h"
+#include "kernel/render_backend.h"
 
 #include <atomic>
 #include <chrono>
@@ -21,6 +23,9 @@
 namespace Kernel {
 
 namespace {
+
+// ID de l'application Discord "Orbis Emu" (https://discord.com/developers/applications)
+constexpr const char* kOrbisDiscordAppId = "1139939140494971051";
 
 std::atomic<bool> g_running{false};
 std::thread g_thread;
@@ -244,10 +249,81 @@ static bool read_ipc_frame(HANDLE pipe) {
     return false;
 }
 
+// Presence personnalisee Orbis Emu. Tout est reglable dans orbis_emu.ini :
+//   discord_app_id      : Application Discord (son NOM est affiche : "Joue a <nom>")
+//   discord_large_image : cle d'asset ou URL (defaut : jaquette du jeu, sinon "orbis_logo")
+//   discord_small_image : cle d'asset ou URL (defaut : "orbis_logo")
+//   discord_small_text  : infobulle de la petite image (defaut : "Orbis Emu - emulateur PS4")
+//   discord_details     : 1re ligne ({title}, {title_id}, {fps})      defaut : "{title}"
+//   discord_state       : 2e ligne                                    defaut : "{title_id} • {fps} FPS"
+//   discord_button1_label / discord_button1_url (et button2)          boutons cliquables (https)
+struct RpcStyle {
+    std::string large_image, small_image, small_text, details, state;
+    std::vector<std::pair<std::string, std::string>> buttons;
+};
+
+static std::string fill_vars(std::string s, const GameMeta& m, int fps) {
+    auto rep = [&](const std::string& k, const std::string& v) {
+        for (size_t p = s.find(k); p != std::string::npos; p = s.find(k, p + v.size())) s.replace(p, k.size(), v);
+    };
+    rep("{title}", m.title);
+    rep("{title_id}", m.title_id.empty() ? std::string("Homebrew") : m.title_id);
+    rep("{fps}", fps >= 0 ? std::to_string(fps) : std::string("--"));
+    return s;
+}
+
+static std::string build_activity(DWORD pid, const GameMeta& meta, const RpcStyle& st, int64_t start_ts, int fps, int nonce) {
+    std::string details = fill_vars(st.details, meta, fps);
+    std::string state = fill_vars(st.state, meta, fps);
+    // Discord exige 2 a 128 caracteres
+    if (details.size() < 2) details += "  ";
+    if (state.size() < 2) state += "  ";
+    if (details.size() > 128) details.resize(128);
+    if (state.size() > 128) state.resize(128);
+    std::string a =
+        "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":" + std::to_string(pid) +
+        ",\"activity\":{\"details\":\"" + json_escape(details) +
+        "\",\"state\":\"" + json_escape(state) +
+        "\",\"timestamps\":{\"start\":" + std::to_string(start_ts) +
+        "},\"assets\":{\"large_image\":\"" + json_escape(st.large_image) +
+        "\",\"large_text\":\"" + json_escape(meta.title) + "\"";
+    if (!st.small_image.empty()) {
+        a += ",\"small_image\":\"" + json_escape(st.small_image) + "\",\"small_text\":\"" + json_escape(st.small_text) + "\"";
+    }
+    a += "}";
+    if (!st.buttons.empty()) {
+        a += ",\"buttons\":[";
+        for (size_t i = 0; i < st.buttons.size(); ++i) {
+            if (i) a += ",";
+            a += "{\"label\":\"" + json_escape(st.buttons[i].first) + "\",\"url\":\"" + json_escape(st.buttons[i].second) + "\"}";
+        }
+        a += "]";
+    }
+    a += "}},\"nonce\":\"" + std::to_string(pid) + "-" + std::to_string(nonce) + "\"}";
+    return a;
+}
+
 static void rpc_worker(GameMeta meta, std::string client_id, int64_t start_ts) {
     DWORD pid = GetCurrentProcessId();
-    std::string cover_url = fetch_cover_url(meta.title);
+    auto& cfg = EmuConfig::instance();
+    RpcStyle st;
+    const std::string cover_url = cfg.get_bool("discord_cover", true) ? fetch_cover_url(meta.title) : "";
+    st.large_image = cfg.get("discord_large_image", cover_url.empty() ? "orbis_logo" : cover_url);
+    st.small_image = cfg.get("discord_small_image", "orbis_logo");
+    st.small_text  = cfg.get("discord_small_text", "Orbis Emu - emulateur PS4");
+    st.details     = cfg.get("discord_details", "{title}");
+    st.state       = cfg.get("discord_state", "{title_id} \xE2\x80\xA2 {fps} FPS");
+    for (int b = 1; b <= 2; ++b) {
+        const std::string lbl = cfg.get("discord_button" + std::to_string(b) + "_label");
+        const std::string url = cfg.get("discord_button" + std::to_string(b) + "_url");
+        if (!lbl.empty() && url.rfind("https://", 0) == 0) st.buttons.emplace_back(lbl.substr(0, 32), url);
+    }
+
     HANDLE pipe = INVALID_HANDLE_VALUE;
+    int nonce = 1;
+    uint64_t last_frames = 0;
+    auto last_t = std::chrono::steady_clock::now();
+    int last_sent_fps = -2;
 
     while (g_running.load()) {
         if (pipe == INVALID_HANDLE_VALUE) {
@@ -260,7 +336,6 @@ static void rpc_worker(GameMeta meta, std::string client_id, int64_t start_ts) {
                 for (int k = 0; k < 50 && g_running.load(); ++k) Sleep(100);
                 continue;
             }
-
             std::string handshake = "{\"v\":1,\"client_id\":\"" + json_escape(client_id) + "\"}";
             if (!write_ipc_frame(pipe, 0, handshake) || !read_ipc_frame(pipe)) {
                 CloseHandle(pipe);
@@ -268,29 +343,28 @@ static void rpc_worker(GameMeta meta, std::string client_id, int64_t start_ts) {
                 for (int k = 0; k < 50 && g_running.load(); ++k) Sleep(100);
                 continue;
             }
+            last_sent_fps = -2; // forcer l'envoi apres (re)connexion
+        }
 
-            std::string state = meta.title_id.empty()
-                ? "Orbis PS4 Emulator"
-                : (meta.title_id + " | Orbis PS4 Emulator");
-            std::string large_img = cover_url.empty() ? "orbis_logo" : cover_url;
-            std::string activity =
-                "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":" + std::to_string(pid) +
-                ",\"activity\":{\"details\":\"" + json_escape(meta.title) +
-                "\",\"state\":\"" + json_escape(state) +
-                "\",\"timestamps\":{\"start\":" + std::to_string(start_ts) +
-                "},\"assets\":{\"large_image\":\"" + json_escape(large_img) +
-                "\",\"large_text\":\"" + json_escape(meta.title) + "\"}}},"
-                "\"nonce\":\"" + std::to_string(pid) + "-1\"}";
+        // FPS moyens depuis la derniere mise a jour
+        const auto now = std::chrono::steady_clock::now();
+        const uint64_t frames = active_render_backend().frame_count();
+        const double dt = std::chrono::duration<double>(now - last_t).count();
+        int fps = -1;
+        if (dt > 0.5 && frames >= last_frames && last_frames != 0) fps = static_cast<int>((frames - last_frames) / dt + 0.5);
+        last_frames = frames; last_t = now;
 
-            if (!write_ipc_frame(pipe, 1, activity)) {
+        if (fps != last_sent_fps) {
+            if (!write_ipc_frame(pipe, 1, build_activity(pid, meta, st, start_ts, fps, nonce++))) {
                 CloseHandle(pipe);
                 pipe = INVALID_HANDLE_VALUE;
                 continue;
             }
             read_ipc_frame(pipe);
+            last_sent_fps = fps;
         }
-
-        for (int k = 0; k < 50 && g_running.load(); ++k) Sleep(100);
+        // Discord limite SET_ACTIVITY a ~5 / 20 s : mise a jour toutes les 15 s
+        for (int k = 0; k < 150 && g_running.load(); ++k) Sleep(100);
     }
 
     if (pipe != INVALID_HANDLE_VALUE) {
@@ -310,13 +384,13 @@ void DiscordRichPresence::start(const std::string& game_root, const std::string&
     if (const char* no_rpc = std::getenv("ORBIS_NO_DISCORD")) {
         if (no_rpc[0] == '1') return;
     }
+    if (!EmuConfig::instance().get_bool("discord", true)) return;
     if (g_running.exchange(true)) return;
 
     GameMeta meta = parse_param_sfo(game_root, elf_path);
-    std::string client_id = "1139939140494971051";
-    if (const char* env_id = std::getenv("ORBIS_DISCORD_APP_ID")) {
-        if (env_id[0] != '\0') client_id = env_id;
-    }
+    // Application Discord d'Orbis Emu (son nom s'affiche dans "Joue a ...").
+    // Remplacable par discord_app_id dans orbis_emu.ini ou ORBIS_DISCORD_APP_ID.
+    std::string client_id = EmuConfig::instance().get("discord_app_id", kOrbisDiscordAppId);
     int64_t start_ts = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
 

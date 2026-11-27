@@ -1,12 +1,17 @@
 #include "loader/loader.h"
 #include "loader/nid.h"
 #include "kernel/syscalls.h"
+#include "kernel/emu_config.h"
 #include <fstream>
+#include <mutex>
+#include <unordered_map>
 #include <iostream>
 #include <iomanip>
 #include <cstring>
 #include <algorithm>
 #include <filesystem>
+#include <unordered_set>
+#include <cctype>
 
 namespace fs = std::filesystem;
 
@@ -22,10 +27,64 @@ static std::string canonical_mod_key(const std::string& name) {
     for (char& c : low) {
         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
     }
-    if (low.size() > 4 && low.substr(low.size() - 4) == ".prx") {
+    if (low.size() > 5 && low.substr(low.size() - 5) == ".sprx") {
+        low.resize(low.size() - 5);
+    } else if (low.size() > 4 && low.substr(low.size() - 4) == ".prx") {
         low.resize(low.size() - 4);
     }
     return low;
+}
+
+// -------------------------------------------------------------------------
+// Modules systeme PS4 (optionnel) : .sprx DECHIFFRES du firmware, places dans un
+// dossier (par defaut <exe>/sys_modules). Active par "sysmodules = 1" dans
+// orbis_emu.ini ou ORBIS_SYSMODULES=1. Les modules charges remplacent le HLE
+// (les exports PRX sont prioritaires a la resolution des symboles).
+// Les librairies qui parlent au materiel / au noyau restent toujours en HLE.
+// -------------------------------------------------------------------------
+struct SysModuleIndex {
+    bool enabled = false;
+    std::string dir;
+    std::unordered_map<std::string, std::string> files; // cle canonique -> chemin
+    std::unordered_set<std::string> deny;
+};
+
+static const SysModuleIndex& sysmodule_index() {
+    static SysModuleIndex idx = [] {
+        SysModuleIndex s;
+        auto& cfg = Kernel::EmuConfig::instance();
+        s.enabled = cfg.get_bool("sysmodules", false);
+        s.dir = cfg.get("sysmodules_dir", (fs::path(cfg.exe_dir()) / "sys_modules").string());
+        if (!s.enabled) return s;
+        // Toujours en HLE : noyau, GPU, video, audio materiel, entrees, reseau, services systeme
+        static const char* kDeny[] = {
+            "libkernel", "libkernel_sys", "libkernel_web", "libkernel_exe", "libscegnmdriver",
+            "libscegnmdriver_padebug", "libscevideoout", "libsceaudioout", "libscepad", "libsceuserservice",
+            "libscesystemservice", "libscesysmodule", "libsceajm", "libscevideodec", "libscevideodec2",
+            "libsceavplayer", "libscenet", "libscenetctl", "libscehttp", "libscessl", "libscenpmanager",
+            "libscenpcommon", "libscenpwebapi", "libscesavedata", "libscesavedatadialog", "libscecommondialog",
+            "libscemsgdialog", "libsceerrordialog", "libsceplaygo", "libscelibcinternal", "libc",
+            "libscevrtracker", "libscecamera", "libscemove", "libsceaudioin"};
+        for (const char* d : kDeny) s.deny.insert(d);
+        for (const auto& d : cfg.get_list("sysmodules_deny")) s.deny.insert(canonical_mod_key(d));
+        for (const auto& a : cfg.get_list("sysmodules_allow")) s.deny.erase(canonical_mod_key(a));
+        std::error_code ec;
+        if (!fs::is_directory(s.dir, ec)) {
+            std::cout << "[SysModules] Active, mais dossier introuvable : " << s.dir << "\n";
+            return s;
+        }
+        for (const auto& e : fs::directory_iterator(s.dir, ec)) {
+            if (!e.is_regular_file(ec)) continue;
+            const std::string name = e.path().filename().string();
+            std::string low = name;
+            for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (low.size() < 5 || (low.substr(low.size() - 5) != ".sprx" && low.substr(low.size() - 4) != ".prx")) continue;
+            s.files[canonical_mod_key(name)] = e.path().string();
+        }
+        std::cout << "[SysModules] " << s.files.size() << " module(s) disponible(s) dans " << s.dir << "\n";
+        return s;
+    }();
+    return idx;
 }
 
 ElfLoader::ElfLoader(Kernel::VirtualMemoryManager& vm)
@@ -126,6 +185,21 @@ std::string ElfLoader::resolve_prx_path(const std::string& needed_name) const {
             fs::path p = dir / cand;
             if (fs::exists(p, ec) && fs::is_regular_file(p, ec)) {
                 return p.string();
+            }
+        }
+    }
+
+    // Modules systeme du firmware (optionnel)
+    const auto& sm = sysmodule_index();
+    if (sm.enabled) {
+        const std::string key = canonical_mod_key(fname);
+        auto it = sm.files.find(key);
+        if (it != sm.files.end()) {
+            if (sm.deny.count(key)) {
+                std::cout << "[SysModules] " << fname << " ignore (reste en HLE)\n";
+            } else {
+                std::cout << "[SysModules] Chargement LLE : " << it->second << "\n";
+                return it->second;
             }
         }
     }
