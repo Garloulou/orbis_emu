@@ -1,10 +1,7 @@
 #!/usr/bin/env python3
-"""Orbis Emu - interface graphique (frontend) de l'emulateur PS4.
+"""Orbis Emu - Interface graphique de l'emulateur PS4."""
+from __future__ import annotations
 
-Pages : Bibliotheque (grille de jaquettes / liste), Modules systeme (installation
-guidee des .sprx du firmware), Stockage (emplacements utilises par l'emulateur),
-Parametres, Journal. Un assistant guide la premiere configuration.
-"""
 import json
 import os
 import queue
@@ -16,7 +13,10 @@ import sys
 import threading
 import time
 import tkinter as tk
+import urllib.parse
+import urllib.request
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -25,18 +25,29 @@ CONFIG_FILE = Path(os.environ.get("ORBIS_LAUNCHER_CONFIG") or Path(__file__).wit
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CUSA_RE = re.compile(r"((?:CUSA|NPXX|PCJS|PLJS|PCAS|PLAS)\d{5})", re.IGNORECASE)
 
-# Sous-dossiers du dossier de stockage Orbis
+KNOWN_TITLES: dict[str, str] = {
+    "CUSA04909": "JoJo's Bizarre Adventure: Eyes of Heaven",
+    "CUSA04897": "JoJo's Bizarre Adventure: Eyes of Heaven",
+    "CUSA20472": "Morbid: The Seven Acolytes",
+    "CUSA07023": "Sonic Mania",
+    "CUSA12811": "Persona 4: Dancing All Night",
+    "CUSA12813": "Persona 5: Dancing in Starlight",
+    "CUSA05262": "Odin Sphere Leifthrasir",
+    "CUSA19620": "13 Sentinels: Aegis Rim",
+    "CUSA15036": "Catherine: Full Body",
+    "CUSA10828": "SEGA Genesis Classics",
+    "CUSA01127": "P.T.",
+}
+
 STORAGE_LAYOUT = {
     "games_dir": ("games", "Jeux", "Jeux extraits (dossiers avec eboot.bin) et fichiers .pkg."),
-    "pkg_cache": ("pkg_cache", "Cache PKG", "Jeux extraits automatiquement depuis les .pkg au lancement."),
-    "user_dir": ("user", "Données utilisateur", "Sauvegardes et données de chaque jeu (un dossier par Title ID)."),
+    "pkg_cache": ("pkg_cache", "Cache PKG", "Jeux extraits automatiquement depuis les .pkg."),
+    "user_dir": ("user", "Données utilisateur", "Sauvegardes et données de chaque jeu (par Title ID)."),
     "sysmodules_dir": ("sys_modules", "Modules système", "Modules .sprx déchiffrés du firmware PS4."),
     "logs_dir": ("logs", "Journaux", "Journaux de chaque session de jeu."),
 }
 
-# Modules systeme connus : (nom, description, recommande, toujours en HLE)
 KNOWN_SYSMODULES = [
-    # Utilises automatiquement (liste blanche de l'emulateur, mode "recommended")
     ("libSceNgs2", "Moteur audio : son de nombreux jeux (ex : Mega Man Legacy Collection)", True, False),
     ("libScePngDec", "Décodage d'images PNG", True, False),
     ("libSceJson", "Analyse JSON", True, False),
@@ -48,9 +59,8 @@ KNOWN_SYSMODULES = [
     ("libSceCesCs", "Conversion d'encodages de caractères", False, False),
     ("libSceFreeTypeOt", "FreeType (OpenType)", False, False),
     ("libScePngEnc", "Encodage PNG", False, False),
-    ("libSceJpegDec", "Décodage JPEG", False, False),
+    ("libSceJpegDec", "Décodage JPEG", True if False else False, False),
     ("libSceZlib", "Compression zlib", False, False),
-    # Toujours emules (HLE) : services systeme, materiel
     ("libSceFiber", "Fibres : émulé (HLE)", False, True),
     ("libSceRtc", "Horloge : émulée (HLE)", False, True),
     ("libSceLibcInternal", "libc interne : émulée (HLE)", False, True),
@@ -62,6 +72,112 @@ KNOWN_SYSMODULES = [
     ("libScePad", "Manette : toujours émulée (HLE)", False, True),
 ]
 HLE_ONLY = {m[0].lower() for m in KNOWN_SYSMODULES if m[3]}
+
+
+# ---------------------------------------------------------------------------
+# Verification / installation des dependances Python au demarrage
+# ---------------------------------------------------------------------------
+def _install_packages_ui(packages: list[str]) -> bool:
+    win = tk.Tk()
+    win.title(f"{APP_NAME} — Installation des dépendances")
+    win.geometry("520x260")
+    win.configure(bg="#111318")
+    win.resizable(False, False)
+
+    tk.Label(win, text=f"Installation de {', '.join(packages)}…", bg="#111318", fg="#e8ecf2",
+             font=("Segoe UI", 10, "bold")).pack(anchor="w", padx=16, pady=(14, 6))
+    log = tk.Text(win, bg="#181b22", fg="#c8d0dc", font=("Consolas", 9), relief=tk.FLAT, height=9)
+    log.pack(fill=tk.BOTH, expand=True, padx=16, pady=(0, 8))
+    bar = ttk.Progressbar(win, mode="indeterminate")
+    bar.pack(fill=tk.X, padx=16, pady=(0, 14))
+    bar.start(12)
+
+    q: queue.Queue[str | bool] = queue.Queue()
+    ok_res = [False]
+
+    def worker() -> None:
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "pip", "install", "--upgrade", *packages],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                encoding="utf-8", errors="replace",
+            )
+            assert proc.stdout
+            for line in proc.stdout:
+                q.put(line)
+            q.put(proc.wait() == 0)
+        except Exception as exc:
+            q.put(f"Erreur : {exc}\n")
+            q.put(False)
+
+    def poll() -> None:
+        try:
+            while True:
+                item = q.get_nowait()
+                if isinstance(item, bool):
+                    ok_res[0] = item
+                    bar.stop()
+                    win.destroy()
+                    return
+                log.insert(tk.END, item)
+                log.see(tk.END)
+        except queue.Empty:
+            pass
+        win.after(60, poll)
+
+    threading.Thread(target=worker, daemon=True).start()
+    win.after(60, poll)
+    win.mainloop()
+    return ok_res[0]
+
+
+def ensure_dependencies() -> bool:
+    missing: list[str] = []
+    for mod, pkg in (("customtkinter", "customtkinter"), ("PIL", "pillow")):
+        try:
+            __import__(mod)
+        except ImportError:
+            missing.append(pkg)
+    if not missing:
+        return True
+
+    probe = tk.Tk()
+    probe.withdraw()
+    ans = messagebox.askyesno(
+        APP_NAME,
+        "L'interface moderne et le chargement des jaquettes nécessitent les paquets Python suivants :\n\n"
+        f"  • {', '.join(missing)}\n\n"
+        "Voulez-vous les installer automatiquement maintenant ?",
+    )
+    probe.destroy()
+    if not ans:
+        if "customtkinter" in missing:
+            probe2 = tk.Tk()
+            probe2.withdraw()
+            messagebox.showinfo(APP_NAME, "customtkinter est requis pour lancer l'interface graphique.\n"
+                                          "Installez-le avec : pip install customtkinter pillow")
+            probe2.destroy()
+            return False
+        return True
+
+    if not _install_packages_ui(missing):
+        probe2 = tk.Tk()
+        probe2.withdraw()
+        messagebox.showerror(APP_NAME, f"L'installation de {', '.join(missing)} a échoué.\n"
+                                       f"Essayez manuellement : pip install {' '.join(missing)}")
+        probe2.destroy()
+        return False
+    return True
+
+
+if not ensure_dependencies():
+    sys.exit(1)
+
+import customtkinter as ctk  # noqa: E402
+from PIL import Image, ImageOps  # noqa: E402
+
+ctk.set_appearance_mode("dark")
+ctk.set_default_color_theme("blue")
 
 
 # ---------------------------------------------------------------------------
@@ -92,7 +208,6 @@ def dir_size(path: Path) -> int:
 
 
 def parse_param_sfo(sfo_path: Path) -> dict[str, str]:
-    """Metadonnees texte (TITLE, TITLE_ID, APP_VER...) d'un param.sfo PS4."""
     info: dict[str, str] = {}
     try:
         data = sfo_path.read_bytes()
@@ -119,36 +234,30 @@ def parse_param_sfo(sfo_path: Path) -> dict[str, str]:
 
 
 def clean_pkg_title(stem: str, title_id: str) -> str:
-    name = stem
+    if title_id and title_id in KNOWN_TITLES:
+        return KNOWN_TITLES[title_id]
+    s = re.sub(r"\[[^\]]*\]", " ", stem)
     if title_id:
-        name = re.sub(rf"[_\-\[\(]*{re.escape(title_id)}[\]\)]*[_\-]*", " ", name, flags=re.IGNORECASE)
-    name = re.sub(r"^[A-Z]{2}\d{4}-", "", name)
-    name = re.sub(r"_\d{2}-[A-Z0-9]+-A\d+-V\d+$", "", name, flags=re.IGNORECASE)
-    name = re.sub(r"\.v\d+\.\d+.*$", "", name, flags=re.IGNORECASE)
-    name = name.replace("_", " ").replace(".", " ").strip(" -_")
-    return re.sub(r"\s{2,}", " ", name) or stem
+        s = re.sub(re.escape(title_id), " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"\b(PS4|EUR|USA|JPN|DUPLEX|CUSA\d{5}|v?\d+\.\d+|5\.05\+|Game|Undub)\b", " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"[._-]+", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s or stem
 
 
 def module_file_status(path: Path) -> tuple[bool, str]:
-    """(utilisable, description) d'un fichier .sprx / .prx."""
     try:
-        with open(path, "rb") as f:
-            head = f.read(0x20 + 0x20 * 64)
+        with path.open("rb") as f:
+            hdr = f.read(16)
     except OSError as exc:
         return False, f"illisible ({exc})"
-    if head[:4] == b"\x7fELF":
+    if len(hdr) < 4:
+        return False, "fichier trop petit"
+    if hdr[:4] == b"\x7fELF":
         return True, "ELF déchiffré"
-    if head[:4] == b"\x4f\x15\x3d\x1d":
-        nseg = struct.unpack_from("<H", head, 0x18)[0] if len(head) >= 0x1A else 0
-        for i in range(min(nseg, 64)):
-            off = 0x20 + i * 0x20
-            if off + 8 > len(head):
-                break
-            flags = struct.unpack_from("<Q", head, off)[0]
-            if flags & 0x2:
-                return False, "SELF chiffré (à déchiffrer d'abord)"
-        return True, "SELF déchiffré"
-    return False, "format inconnu"
+    if hdr[:4] in (b"\x4f\x15\x3d\x1d", b"\x54\x14\xf5\xee"):
+        return False, "SELF chiffré (doit être déchiffré depuis une PS4)"
+    return False, f"format inconnu ({hdr[:4].hex()})"
 
 
 def default_storage_root() -> Path:
@@ -165,6 +274,25 @@ def find_emulator() -> str:
     return ""
 
 
+def find_pkgtool(emu_path: str = "") -> Path | None:
+    env_pt = os.environ.get("ORBIS_PKGTOOL", "").strip()
+    if env_pt and Path(env_pt).is_file():
+        return Path(env_pt)
+    cands: list[Path] = []
+    if emu_path:
+        ed = Path(emu_path).parent
+        cands += [ed / "PkgTool.exe", ed / "tools" / "PkgTool" / "PkgTool.exe",
+                  ed.parent / "tools" / "PkgTool" / "PkgTool.exe",
+                  ed.parent.parent / "tools" / "PkgTool" / "PkgTool.exe"]
+    cands += [REPO_ROOT / "tools" / "PkgTool" / "PkgTool.exe",
+              REPO_ROOT.parent / "tools" / "PkgTool" / "PkgTool.exe"]
+    for c in cands:
+        if c.is_file():
+            return c
+    which = shutil.which("PkgTool.exe")
+    return Path(which) if which else None
+
+
 def open_in_explorer(path: Path) -> None:
     try:
         path.mkdir(parents=True, exist_ok=True)
@@ -176,6 +304,56 @@ def open_in_explorer(path: Path) -> None:
             subprocess.Popen(["xdg-open", str(path)])
     except Exception as exc:
         messagebox.showerror(APP_NAME, f"Impossible d'ouvrir {path} :\n{exc}")
+
+
+# ---------------------------------------------------------------------------
+# API Jaquettes (Steam Store + Wikipedia REST fallback + cache disque)
+# ---------------------------------------------------------------------------
+def _http_get_json(url: str, timeout: float = 4.0) -> dict | None:
+    req = urllib.request.Request(url, headers={"User-Agent": "OrbisEmu/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="ignore"))
+    except Exception:
+        return None
+
+
+def _fetch_cover_bytes(title: str) -> bytes | None:
+    if not title or title.startswith("PS4 "):
+        return None
+    img_url = ""
+    # 1) Steam Store API
+    sdata = _http_get_json(
+        f"https://store.steampowered.com/api/storesearch/?term={urllib.parse.quote(title)}&l=english&cc=US"
+    )
+    if sdata and sdata.get("items"):
+        app_id = sdata["items"][0].get("id")
+        if app_id:
+            img_url = f"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{app_id}/library_600x900.jpg"
+            try:
+                req = urllib.request.Request(img_url, headers={"User-Agent": "OrbisEmu/1.0"})
+                with urllib.request.urlopen(req, timeout=4.0) as r:
+                    return r.read()
+            except Exception:
+                img_url = f"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{app_id}/header.jpg"
+
+    # 2) Wikipedia REST API fallback (exclusivites PS4)
+    if not img_url:
+        wtitle = urllib.parse.quote(title.replace(" ", "_"))
+        wdata = _http_get_json(f"https://en.wikipedia.org/api/rest_v1/page/summary/{wtitle}")
+        if wdata:
+            thumb = (wdata.get("thumbnail") or {}).get("source", "")
+            if thumb:
+                img_url = thumb.split("?", 1)[0]
+
+    if not img_url:
+        return None
+    try:
+        req = urllib.request.Request(img_url, headers={"User-Agent": "OrbisEmu/1.0"})
+        with urllib.request.urlopen(req, timeout=5.0) as r:
+            return r.read()
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -206,7 +384,6 @@ class Config:
             try:
                 loaded = json.loads(CONFIG_FILE.read_text(encoding="utf-8-sig"))
                 self.data.update(loaded)
-                # Ancienne config du launcher : roms_dir -> dossier de jeux supplementaire
                 old = loaded.get("roms_dir")
                 if old and old not in self.data["extra_game_dirs"]:
                     self.data["extra_game_dirs"].append(old)
@@ -224,7 +401,6 @@ class Config:
         self.data[k] = v
 
     def storage(self, key: str) -> Path:
-        """Chemin effectif d'un emplacement (personnalise ou sous-dossier du stockage)."""
         custom = str(self.data.get(key) or "").strip()
         if custom:
             return Path(custom)
@@ -239,44 +415,48 @@ class Config:
 
 
 # ---------------------------------------------------------------------------
-# Application
+# Application principale (CustomTkinter)
 # ---------------------------------------------------------------------------
 class OrbisApp:
-    BG = "#0b0f19"
-    SIDEBAR = "#0e1424"
-    SURFACE = "#131a2a"
-    SURFACE_ALT = "#1a2338"
-    BORDER = "#24304a"
-    FG = "#e6edf7"
-    FG_DIM = "#8b9bb4"
+    BG = "#111318"
+    SIDEBAR = "#161920"
+    SURFACE = "#1b1f28"
+    SURFACE_ALT = "#232834"
+    BORDER = "#2a303d"
+    FG = "#e8ecf2"
+    FG_DIM = "#8e96a4"
     PS_BLUE = "#0070d1"
-    PS_BLUE_HOVER = "#1a88ea"
-    CYAN = "#38bdf8"
-    GREEN = "#34d399"
-    YELLOW = "#fbbf24"
-    RED = "#ef4444"
+    PS_BLUE_HOVER = "#1484e6"
+    GREEN = "#22c55e"
+    YELLOW = "#eab308"
+    RED = "#dc2626"
 
-    def __init__(self, root: tk.Tk) -> None:
+    def __init__(self, root: ctk.CTk) -> None:
         self.root = root
         self.cfg = Config()
         self.root.title(f"{APP_NAME} — Émulateur PlayStation 4")
-        self.root.geometry("1240x780")
+        self.root.geometry("1260x790")
         self.root.minsize(980, 620)
+        self.root.configure(fg_color=self.BG)
 
         self.process: subprocess.Popen | None = None
-        self.log_queue: queue.Queue[str] = queue.Queue()
+        self.log_queue: queue.Queue = queue.Queue()
         self.games: list[dict] = []
         self.selected: dict | None = None
-        self.images: dict[str, tk.PhotoImage] = {}
-        self.card_widgets: list[tuple[tk.Frame, dict]] = []
+        self.ctk_images: dict[str, ctk.CTkImage] = {}
+        self.card_widgets: list[tuple[ctk.CTkFrame, dict, ctk.CTkLabel]] = []
+        self.cover_pool = ThreadPoolExecutor(max_workers=3)
+        self.cover_inflight: set[str] = set()
         self.log_file = None
         self.run_started = 0.0
+        self._last_cols = 4
+        self._tree_games: list[dict] = []
 
         self.search_var = tk.StringVar()
         self.status_var = tk.StringVar(value="Prêt.")
         self.run_var = tk.StringVar(value="")
 
-        self._setup_style()
+        self._setup_ttk_style()
         self._build_shell()
         self._build_pages()
         self.show_page("library")
@@ -287,162 +467,161 @@ class OrbisApp:
         self._poll_logs()
 
         if not self.cfg["first_run_done"]:
-            self.root.after(300, self.run_wizard)
+            self.root.after(250, self.run_wizard)
         else:
             self.root.after(100, self.scan_games)
 
-    # ------------------------------------------------------------------ style
-    def _setup_style(self) -> None:
-        self.root.configure(bg=self.BG)
+    def _setup_ttk_style(self) -> None:
         s = ttk.Style(self.root)
         s.theme_use("clam")
-        s.configure(".", background=self.BG, foreground=self.FG, fieldbackground=self.SURFACE, bordercolor=self.BORDER,
-                    font=("Segoe UI", 9))
-        s.configure("TFrame", background=self.BG)
-        s.configure("Card.TFrame", background=self.SURFACE)
-        s.configure("Side.TFrame", background=self.SIDEBAR)
-        s.configure("TLabel", background=self.BG, foreground=self.FG)
-        s.configure("Card.TLabel", background=self.SURFACE, foreground=self.FG)
-        s.configure("Dim.TLabel", background=self.SURFACE, foreground=self.FG_DIM)
-        s.configure("DimBg.TLabel", background=self.BG, foreground=self.FG_DIM)
-        s.configure("H1.TLabel", background=self.BG, foreground="#ffffff", font=("Segoe UI", 18, "bold"))
-        s.configure("H2.TLabel", background=self.SURFACE, foreground="#ffffff", font=("Segoe UI", 11, "bold"))
-        s.configure("Logo.TLabel", background=self.SIDEBAR, foreground="#ffffff", font=("Segoe UI", 16, "bold"))
-        s.configure("LogoSub.TLabel", background=self.SIDEBAR, foreground=self.CYAN, font=("Segoe UI", 8))
-        s.configure("Status.TLabel", background=self.SIDEBAR, foreground=self.FG_DIM)
-        s.configure("TEntry", fieldbackground=self.BG, foreground=self.FG, insertcolor=self.FG, padding=(8, 5))
-        s.configure("TButton", background=self.SURFACE_ALT, foreground=self.FG, padding=(12, 6), focusthickness=0)
-        s.map("TButton", background=[("disabled", "#222b3e"), ("active", "#263350")],
-              foreground=[("disabled", "#5a6882")])
-        s.configure("Accent.TButton", background=self.PS_BLUE, foreground="#ffffff", font=("Segoe UI", 9, "bold"))
-        s.map("Accent.TButton", background=[("disabled", "#222b3e"), ("active", self.PS_BLUE_HOVER)])
-        s.configure("Danger.TButton", background=self.RED, foreground="#ffffff", font=("Segoe UI", 9, "bold"))
-        s.map("Danger.TButton", background=[("disabled", "#222b3e"), ("active", "#dc2626")])
-        s.configure("Nav.TButton", background=self.SIDEBAR, foreground=self.FG_DIM, anchor="w", padding=(18, 10),
-                    font=("Segoe UI", 10), borderwidth=0)
-        s.map("Nav.TButton", background=[("active", "#17203a")], foreground=[("active", "#ffffff")])
-        s.configure("NavOn.TButton", background="#17203a", foreground="#ffffff", anchor="w", padding=(18, 10),
-                    font=("Segoe UI", 10, "bold"), borderwidth=0)
-        s.configure("TCheckbutton", background=self.SURFACE, foreground=self.FG)
-        s.map("TCheckbutton", background=[("active", self.SURFACE)])
-        s.configure("Treeview", background=self.SURFACE, foreground=self.FG, fieldbackground=self.SURFACE, rowheight=28)
-        s.configure("Treeview.Heading", background=self.SURFACE_ALT, foreground=self.CYAN, font=("Segoe UI", 9, "bold"))
+        s.configure("Treeview", background=self.SURFACE, foreground=self.FG, fieldbackground=self.SURFACE,
+                    borderwidth=0, rowheight=30, font=("Segoe UI", 10))
+        s.configure("Treeview.Heading", background=self.SURFACE_ALT, foreground=self.FG,
+                    font=("Segoe UI", 10, "bold"), relief="flat")
         s.map("Treeview", background=[("selected", self.PS_BLUE)], foreground=[("selected", "#ffffff")])
-        s.configure("Vertical.TScrollbar", background=self.SURFACE_ALT, troughcolor=self.BG, arrowcolor=self.FG_DIM)
-        s.configure("Horizontal.TProgressbar", background=self.PS_BLUE, troughcolor=self.SURFACE_ALT)
 
-    # ------------------------------------------------------------------ squelette
+    # ------------------------------------------------------------------ shell
     def _build_shell(self) -> None:
-        side = ttk.Frame(self.root, style="Side.TFrame", width=210)
+        side = ctk.CTkFrame(self.root, fg_color=self.SIDEBAR, width=216, corner_radius=0,
+                            border_width=1, border_color=self.BORDER)
         side.pack(side=tk.LEFT, fill=tk.Y)
         side.pack_propagate(False)
-        ttk.Label(side, text="ORBIS EMU", style="Logo.TLabel").pack(anchor="w", padx=18, pady=(18, 0))
-        ttk.Label(side, text="Émulateur PlayStation 4", style="LogoSub.TLabel").pack(anchor="w", padx=18, pady=(0, 18))
 
-        self.nav_buttons: dict[str, ttk.Button] = {}
-        for key, label in (("library", "🎮  Bibliothèque"), ("sysmodules", "🧩  Modules système"),
-                           ("storage", "💾  Stockage"), ("settings", "⚙  Paramètres"), ("log", "📜  Journal")):
-            b = ttk.Button(side, text=label, style="Nav.TButton", command=lambda k=key: self.show_page(k))
-            b.pack(fill=tk.X)
+        hdr = ctk.CTkFrame(side, fg_color="transparent")
+        hdr.pack(fill=tk.X, padx=18, pady=(20, 18))
+        ctk.CTkLabel(hdr, text="ORBIS EMU", text_color="#ffffff",
+                     font=ctk.CTkFont("Segoe UI", 18, "bold")).pack(anchor="w")
+        ctk.CTkLabel(hdr, text="PlayStation 4 Emulator", text_color=self.FG_DIM,
+                     font=ctk.CTkFont("Segoe UI", 11)).pack(anchor="w")
+
+        self.nav_buttons: dict[str, ctk.CTkButton] = {}
+        for key, label in (("library", "Bibliothèque"), ("sysmodules", "Modules système"),
+                           ("storage", "Stockage"), ("settings", "Paramètres"), ("log", "Journal")):
+            b = ctk.CTkButton(
+                side, text=label, anchor="w", height=38, corner_radius=6,
+                fg_color="transparent", hover_color=self.SURFACE_ALT,
+                text_color=self.FG_DIM, font=ctk.CTkFont("Segoe UI", 13),
+                command=lambda k=key: self.show_page(k),
+            )
+            b.pack(fill=tk.X, padx=10, pady=2)
             self.nav_buttons[key] = b
 
-        ttk.Frame(side, style="Side.TFrame").pack(fill=tk.BOTH, expand=True)
-        ttk.Button(side, text="✨  Assistant", style="Nav.TButton", command=self.run_wizard).pack(fill=tk.X)
-        ttk.Label(side, textvariable=self.run_var, style="Status.TLabel", wraplength=180).pack(anchor="w", padx=18, pady=(6, 4))
-        ttk.Label(side, textvariable=self.status_var, style="Status.TLabel", wraplength=180).pack(anchor="w", padx=18, pady=(0, 14))
+        ctk.CTkFrame(side, fg_color="transparent").pack(fill=tk.BOTH, expand=True)
 
-        self.main = ttk.Frame(self.root)
+        ctk.CTkButton(
+            side, text="Assistant de configuration", anchor="w", height=34, corner_radius=6,
+            fg_color="transparent", hover_color=self.SURFACE_ALT,
+            text_color=self.FG_DIM, font=ctk.CTkFont("Segoe UI", 12),
+            command=self.run_wizard,
+        ).pack(fill=tk.X, padx=10, pady=(0, 8))
+
+        foot = ctk.CTkFrame(side, fg_color=self.SURFACE, corner_radius=6, border_width=1, border_color=self.BORDER)
+        foot.pack(fill=tk.X, padx=10, pady=(0, 12))
+        ctk.CTkLabel(foot, textvariable=self.run_var, text_color=self.GREEN,
+                     font=ctk.CTkFont("Segoe UI", 11, "bold"), justify="left", wraplength=176).pack(
+            anchor="w", padx=10, pady=(6, 0))
+        ctk.CTkLabel(foot, textvariable=self.status_var, text_color=self.FG_DIM,
+                     font=ctk.CTkFont("Segoe UI", 11), justify="left", wraplength=176).pack(
+            anchor="w", padx=10, pady=(2, 8))
+
+        self.main = ctk.CTkFrame(self.root, fg_color=self.BG, corner_radius=0)
         self.main.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
     def _build_pages(self) -> None:
-        self.pages: dict[str, ttk.Frame] = {}
+        self.pages: dict[str, ctk.CTkFrame] = {}
         for key, builder in (("library", self._build_library), ("sysmodules", self._build_sysmodules),
                              ("storage", self._build_storage), ("settings", self._build_settings),
                              ("log", self._build_log)):
-            frame = ttk.Frame(self.main, padding=(22, 16))
+            frame = ctk.CTkFrame(self.main, fg_color=self.BG, corner_radius=0)
             builder(frame)
             self.pages[key] = frame
 
     def show_page(self, key: str) -> None:
         for k, f in self.pages.items():
             f.pack_forget()
-            self.nav_buttons[k].configure(style="Nav.TButton")
-        self.pages[key].pack(fill=tk.BOTH, expand=True)
-        self.nav_buttons[key].configure(style="NavOn.TButton")
+            self.nav_buttons[k].configure(fg_color="transparent", text_color=self.FG_DIM,
+                                          font=ctk.CTkFont("Segoe UI", 13))
+        self.pages[key].pack(fill=tk.BOTH, expand=True, padx=24, pady=18)
+        self.nav_buttons[key].configure(fg_color=self.SURFACE_ALT, text_color="#ffffff",
+                                        font=ctk.CTkFont("Segoe UI", 13, "bold"))
         if key == "sysmodules":
             self.refresh_sysmodules()
         elif key == "storage":
             self.refresh_storage()
 
     # ------------------------------------------------------------------ bibliotheque
-    def _build_library(self, page: ttk.Frame) -> None:
-        top = ttk.Frame(page)
+    def _build_library(self, page: ctk.CTkFrame) -> None:
+        top = ctk.CTkFrame(page, fg_color="transparent")
         top.pack(fill=tk.X)
-        ttk.Label(top, text="Bibliothèque", style="H1.TLabel").pack(side=tk.LEFT)
-        self.count_lbl = ttk.Label(top, text="", style="DimBg.TLabel")
-        self.count_lbl.pack(side=tk.LEFT, padx=12, pady=(8, 0))
+        ctk.CTkLabel(top, text="Bibliothèque", text_color="#ffffff",
+                     font=ctk.CTkFont("Segoe UI", 22, "bold")).pack(side=tk.LEFT)
 
-        bar = ttk.Frame(page)
-        bar.pack(fill=tk.X, pady=(12, 10))
-        self.btn_play = ttk.Button(bar, text="▶  Jouer", style="Accent.TButton", command=self.launch_selected)
-        self.btn_play.pack(side=tk.LEFT)
-        self.btn_stop = ttk.Button(bar, text="■  Arrêter", style="Danger.TButton", command=self.stop_process,
-                                   state=tk.DISABLED)
-        self.btn_stop.pack(side=tk.LEFT, padx=(8, 0))
-        ttk.Button(bar, text="➕  Ajouter un jeu / PKG…", command=self.add_game_files).pack(side=tk.LEFT, padx=(16, 0))
-        ttk.Button(bar, text="📁  Ajouter un dossier…", command=self.add_game_dir).pack(side=tk.LEFT, padx=(8, 0))
-        ttk.Button(bar, text="↻", width=3, command=self.scan_games).pack(side=tk.LEFT, padx=(8, 0))
+        act = ctk.CTkFrame(top, fg_color="transparent")
+        act.pack(side=tk.RIGHT)
+        self.btn_stop = ctk.CTkButton(act, text="Arrêter", width=88, height=34, corner_radius=6,
+                                      fg_color=self.RED, hover_color="#b91c1c", state="disabled",
+                                      command=self.stop_process)
+        self.btn_stop.pack(side=tk.RIGHT, padx=(8, 0))
+        self.btn_play = ctk.CTkButton(act, text="Lancer", width=110, height=34, corner_radius=6,
+                                      fg_color=self.PS_BLUE, hover_color=self.PS_BLUE_HOVER,
+                                      font=ctk.CTkFont("Segoe UI", 13, "bold"),
+                                      state="disabled", command=self.launch_selected)
+        self.btn_play.pack(side=tk.RIGHT)
 
-        self.view_btn = ttk.Button(bar, text="☰ Liste" if self.cfg["view"] == "grid" else "▦ Grille",
-                                   command=self.toggle_view)
-        self.view_btn.pack(side=tk.RIGHT)
-        ttk.Entry(bar, textvariable=self.search_var, width=28).pack(side=tk.RIGHT, padx=(0, 8))
-        ttk.Label(bar, text="🔎", style="DimBg.TLabel").pack(side=tk.RIGHT, padx=(0, 4))
+        bar = ctk.CTkFrame(page, fg_color="transparent")
+        bar.pack(fill=tk.X, pady=(14, 10))
+        ctk.CTkEntry(bar, textvariable=self.search_var, placeholder_text="Rechercher un jeu ou CUSA…",
+                     width=260, height=34, fg_color=self.SURFACE, border_color=self.BORDER).pack(side=tk.LEFT)
+        self.view_btn = ctk.CTkButton(bar, text="Liste" if self.cfg["view"] == "grid" else "Grille",
+                                      width=80, height=34, fg_color=self.SURFACE_ALT, hover_color="#2c3342",
+                                      command=self.toggle_view)
+        self.view_btn.pack(side=tk.LEFT, padx=8)
+        ctk.CTkButton(bar, text="+ Ajouter PKG / ELF", width=140, height=34,
+                      fg_color=self.SURFACE_ALT, hover_color="#2c3342",
+                      command=self.add_game_files).pack(side=tk.LEFT)
+        ctk.CTkButton(bar, text="+ Dossier", width=96, height=34,
+                      fg_color=self.SURFACE_ALT, hover_color="#2c3342",
+                      command=self.add_game_dir).pack(side=tk.LEFT, padx=8)
+        ctk.CTkButton(bar, text="Actualiser", width=96, height=34,
+                      fg_color=self.SURFACE_ALT, hover_color="#2c3342",
+                      command=self.scan_games).pack(side=tk.LEFT)
 
-        self.lib_area = ttk.Frame(page, style="Card.TFrame")
-        self.lib_area.pack(fill=tk.BOTH, expand=True)
+        self.lib_host = ctk.CTkFrame(page, fg_color=self.BG, corner_radius=0)
+        self.lib_host.pack(fill=tk.BOTH, expand=True)
 
-        # Grille (canvas defilant)
-        self.grid_canvas = tk.Canvas(self.lib_area, bg=self.SURFACE, highlightthickness=0)
-        self.grid_scroll = ttk.Scrollbar(self.lib_area, orient=tk.VERTICAL, command=self.grid_canvas.yview)
-        self.grid_canvas.configure(yscrollcommand=self.grid_scroll.set)
-        self.grid_inner = tk.Frame(self.grid_canvas, bg=self.SURFACE)
-        self.grid_window = self.grid_canvas.create_window((0, 0), window=self.grid_inner, anchor="nw")
-        self.grid_inner.bind("<Configure>", lambda e: self.grid_canvas.configure(scrollregion=self.grid_canvas.bbox("all")))
-        self.grid_canvas.bind("<Configure>", self._on_grid_resize)
-        self.grid_canvas.bind_all("<MouseWheel>", self._on_mousewheel)
+        self.grid_scroll = ctk.CTkScrollableFrame(self.lib_host, fg_color=self.BG, corner_radius=0)
+        self.grid_scroll.bind("<Configure>", self._on_grid_resize)
 
-        # Liste
-        cols = ("title_id", "title", "type", "version", "size", "path")
-        self.tree = ttk.Treeview(self.lib_area, columns=cols, show="headings", selectmode="browse")
-        for c, t, w in (("title_id", "Title ID", 100), ("title", "Jeu", 300), ("type", "Format", 90),
-                        ("version", "Version", 70), ("size", "Taille", 90), ("path", "Emplacement", 420)):
+        self.list_frame = ctk.CTkFrame(self.lib_host, fg_color=self.SURFACE, corner_radius=8,
+                                       border_width=1, border_color=self.BORDER)
+        cols = ("title", "id", "type", "ver", "size", "path")
+        self.tree = ttk.Treeview(self.list_frame, columns=cols, show="headings")
+        for c, t, w in (("title", "Titre", 270), ("id", "Title ID", 105), ("type", "Format", 75),
+                        ("ver", "Version", 75), ("size", "Taille", 95), ("path", "Emplacement", 390)):
             self.tree.heading(c, text=t)
-            self.tree.column(c, width=w, anchor="w" if c in ("title", "path") else "center",
-                             stretch=c in ("title", "path"))
+            self.tree.column(c, width=w, anchor="w")
+        sb2 = ttk.Scrollbar(self.list_frame, orient=tk.VERTICAL, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb2.set)
+        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=2, pady=2)
+        sb2.pack(side=tk.RIGHT, fill=tk.Y)
         self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
-        self.tree.bind("<Double-1>", lambda _: self.launch_selected())
+        self.tree.bind("<Double-1>", lambda _e: self.launch_selected())
         self.tree.bind("<Button-3>", self._on_tree_menu)
 
-        self.empty_lbl = tk.Label(self.lib_area, bg=self.SURFACE, fg=self.FG_DIM, font=("Segoe UI", 11), justify="center",
-                                  text="Aucun jeu trouvé.\n\nAjoute un dossier de jeux (eboot.bin) ou des fichiers .pkg\n"
-                                       "avec les boutons ci-dessus, ou lance l'assistant de configuration.")
-        self._last_cols = 0
-
-    def _on_mousewheel(self, e) -> None:
-        if self.pages["library"].winfo_ismapped() and self.cfg["view"] == "grid":
-            self.grid_canvas.yview_scroll(int(-e.delta / 120), "units")
+        self.empty_lbl = ctk.CTkLabel(
+            self.lib_host, text="Aucun jeu trouvé.\n\nCliquez sur « + Ajouter PKG / ELF » ou « + Dossier ».",
+            text_color=self.FG_DIM, font=ctk.CTkFont("Segoe UI", 14), justify="center",
+        )
 
     def _on_grid_resize(self, e) -> None:
-        self.grid_canvas.itemconfigure(self.grid_window, width=e.width)
-        cols = max(1, (e.width - 8) // 192)
+        cols = max(1, (e.width - 24) // 196)
         if cols != self._last_cols:
             self._last_cols = cols
             self._layout_cards()
 
     def toggle_view(self) -> None:
         self.cfg["view"] = "list" if self.cfg["view"] == "grid" else "grid"
-        self.view_btn.configure(text="☰ Liste" if self.cfg["view"] == "grid" else "▦ Grille")
+        self.view_btn.configure(text="Liste" if self.cfg["view"] == "grid" else "Grille")
         self.cfg.save()
         self._render_library()
 
@@ -466,7 +645,7 @@ class OrbisApp:
             found, seen = [], set()
             for base in dirs:
                 for dirpath, dirnames, filenames in os.walk(base):
-                    dirnames[:] = [d for d in dirnames if d.lower() not in {"sce_module", "sce_sys", ".git", "_emu_vfs"}]
+                    dirnames[:] = [d for d in dirnames if d.lower() not in {"sce_module", "sce_sys", ".git", "_emu_vfs", "_covers"}]
                     cur = Path(dirpath)
                     for fname in filenames:
                         low = fname.lower()
@@ -480,7 +659,7 @@ class OrbisApp:
                     seen.add(str(p).lower())
                     found.append(self._describe(p))
             found.sort(key=lambda g: (g["title"].lower(), g["type"]))
-            self.log_queue.put(("__SCAN_DONE__", found))  # type: ignore[arg-type]
+            self.log_queue.put(("__SCAN_DONE__", found))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -497,13 +676,17 @@ class OrbisApp:
             g["title_id"] = m.group(1).upper() if m else ""
             g["title"] = clean_pkg_title(p.stem, g["title_id"])
             g["type"] = "PKG"
+            cached_icon = self.cfg.storage("pkg_cache") / p.stem / "uroot" / "sce_sys" / "icon0.png"
+            if cached_icon.is_file():
+                g["icon"] = str(cached_icon)
         else:
             sfo = parse_param_sfo(p.parent / "sce_sys" / "param.sfo")
             g["title_id"] = sfo.get("TITLE_ID", "")
             if not g["title_id"]:
                 m = CUSA_RE.search(str(p.parent))
                 g["title_id"] = m.group(1).upper() if m else ""
-            g["title"] = sfo.get("TITLE") or (p.parent.name if p.name.lower() == "eboot.bin" else p.stem)
+            g["title"] = KNOWN_TITLES.get(g["title_id"]) or sfo.get("TITLE") or (
+                p.parent.name if p.name.lower() == "eboot.bin" else p.stem)
             g["version"] = sfo.get("APP_VER", "")
             g["type"] = "Jeu" if p.name.lower() == "eboot.bin" else ext.lstrip(".").upper()
             icon = p.parent / "sce_sys" / "icon0.png"
@@ -517,105 +700,149 @@ class OrbisApp:
 
     def _render_library(self) -> None:
         games = self._filtered()
-        self.count_lbl.configure(text=f"{len(games)} jeu(x)")
-        for w in (self.grid_canvas, self.grid_scroll, self.tree, self.empty_lbl):
-            w.pack_forget()
+        self.grid_scroll.pack_forget()
+        self.list_frame.pack_forget()
+        self.empty_lbl.pack_forget()
         if not games:
-            self.empty_lbl.pack(fill=tk.BOTH, expand=True)
+            self.empty_lbl.pack(expand=True)
             return
         if self.cfg["view"] == "grid":
-            self.grid_scroll.pack(side=tk.RIGHT, fill=tk.Y)
-            self.grid_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+            self.grid_scroll.pack(fill=tk.BOTH, expand=True)
             self._build_cards(games)
         else:
-            self.tree.pack(fill=tk.BOTH, expand=True)
+            self.list_frame.pack(fill=tk.BOTH, expand=True)
             self.tree.delete(*self.tree.get_children())
             for i, g in enumerate(games):
-                self.tree.insert("", tk.END, iid=str(i), values=(g["title_id"] or "—", g["title"], g["type"],
+                self.tree.insert("", tk.END, iid=str(i), values=(g["title"], g["title_id"] or "—", g["type"],
                                                                  g["version"] or "—", format_size(g["size"]), g["path"]))
             self._tree_games = games
 
-    def _icon_for(self, g: dict) -> tk.PhotoImage | None:
-        path = g.get("icon")
-        if not path:
+    def _cover_cache_path(self, g: dict) -> Path:
+        cdir = self.cfg.storage("pkg_cache") / "_covers"
+        key = re.sub(r"[^A-Za-z0-9_.-]+", "_", g["title_id"] or g["title"])[:48]
+        return cdir / f"{key}.jpg"
+
+    def _load_ctk_image(self, path: Path) -> ctk.CTkImage | None:
+        key = str(path)
+        if key in self.ctk_images:
+            return self.ctk_images[key]
+        try:
+            with Image.open(path) as im:
+                rgb = im.convert("RGB")
+                fitted = ImageOps.fit(rgb, (162, 188), method=Image.Resampling.LANCZOS)
+                cimg = ctk.CTkImage(light_image=fitted, dark_image=fitted, size=(162, 188))
+                self.ctk_images[key] = cimg
+                return cimg
+        except Exception:
             return None
-        if path not in self.images:
-            try:
-                img = tk.PhotoImage(file=path)
-                f = max(1, img.width() // 168)
-                self.images[path] = img.subsample(f, f) if f > 1 else img
-            except Exception:
-                self.images[path] = None  # type: ignore[assignment]
-        return self.images[path]
+
+    def _request_cover_async(self, g: dict, art_lbl: ctk.CTkLabel) -> None:
+        cache_file = self._cover_cache_path(g)
+        if cache_file.is_file():
+            img = self._load_ctk_image(cache_file)
+            if img is not None:
+                art_lbl.configure(image=img, text="")
+                return
+        local_icon = Path(g["icon"]) if g.get("icon") else None
+        if local_icon and local_icon.is_file():
+            img = self._load_ctk_image(local_icon)
+            if img is not None:
+                art_lbl.configure(image=img, text="")
+
+        key = str(cache_file)
+        if key in self.cover_inflight:
+            return
+        self.cover_inflight.add(key)
+
+        def fetch() -> None:
+            data = _fetch_cover_bytes(g["title"])
+            if data:
+                try:
+                    cache_file.parent.mkdir(parents=True, exist_ok=True)
+                    cache_file.write_bytes(data)
+                except OSError:
+                    pass
+            self.root.after(0, lambda: self._apply_fetched_cover(cache_file, art_lbl, key))
+
+        self.cover_pool.submit(fetch)
+
+    def _apply_fetched_cover(self, cache_file: Path, art_lbl: ctk.CTkLabel, key: str) -> None:
+        self.cover_inflight.discard(key)
+        if not cache_file.is_file() or not art_lbl.winfo_exists():
+            return
+        img = self._load_ctk_image(cache_file)
+        if img is not None:
+            art_lbl.configure(image=img, text="")
 
     def _build_cards(self, games: list[dict]) -> None:
-        for w in self.grid_inner.winfo_children():
+        for w in self.grid_scroll.winfo_children():
             w.destroy()
         self.card_widgets = []
         for g in games:
-            card = tk.Frame(self.grid_inner, bg=self.SURFACE_ALT, width=180, height=254, highlightthickness=2,
-                            highlightbackground=self.SURFACE_ALT, cursor="hand2")
+            card = ctk.CTkFrame(self.grid_scroll, fg_color=self.SURFACE, width=180, height=262,
+                                corner_radius=8, border_width=1, border_color=self.BORDER, cursor="hand2")
             card.pack_propagate(False)
-            img = self._icon_for(g)
-            if img is not None:
-                art = tk.Label(card, image=img, bg=self.SURFACE_ALT)
-            else:
-                letters = "".join(w[0] for w in g["title"].split()[:2]).upper() or "?"
-                art = tk.Label(card, text=letters, bg="#1f2b47", fg=self.CYAN, font=("Segoe UI", 34, "bold"),
-                               width=6, height=3)
-            art.pack(pady=(6, 4))
-            title = g["title"] if len(g["title"]) <= 44 else g["title"][:42] + "…"
-            name = tk.Label(card, text=title, bg=self.SURFACE_ALT, fg=self.FG, font=("Segoe UI", 9, "bold"),
-                            wraplength=164, justify="center")
-            name.pack(padx=6)
-            sub = tk.Label(card, text=f"{g['title_id'] or 'Homebrew'} • {g['type']}", bg=self.SURFACE_ALT,
-                           fg=self.FG_DIM, font=("Segoe UI", 8))
-            sub.pack(side=tk.BOTTOM, pady=(0, 6))
+
+            letters = "".join(w[0] for w in g["title"].split()[:2]).upper() or "?"
+            art = ctk.CTkLabel(card, text=letters, width=162, height=188, fg_color=self.SURFACE_ALT,
+                               text_color=self.FG_DIM, corner_radius=6,
+                               font=ctk.CTkFont("Segoe UI", 28, "bold"))
+            art.pack(pady=(9, 6))
+            self._request_cover_async(g, art)
+
+            title = g["title"] if len(g["title"]) <= 36 else g["title"][:34] + "…"
+            name = ctk.CTkLabel(card, text=title, text_color=self.FG, font=ctk.CTkFont("Segoe UI", 12, "bold"),
+                                wraplength=160, justify="center")
+            name.pack(padx=8)
+            sub = ctk.CTkLabel(card, text=f"{g['title_id'] or 'Homebrew'} • {g['type']}",
+                               text_color=self.FG_DIM, font=ctk.CTkFont("Segoe UI", 10))
+            sub.pack(side=tk.BOTTOM, pady=(0, 8))
+
             for w in (card, art, name, sub):
                 w.bind("<Button-1>", lambda _e, gg=g: self._select(gg))
                 w.bind("<Double-1>", lambda _e, gg=g: (self._select(gg), self.launch_selected()))
                 w.bind("<Button-3>", lambda e, gg=g: (self._select(gg), self._game_menu(e)))
-            self.card_widgets.append((card, g))
+            self.card_widgets.append((card, g, art))
         self._layout_cards()
 
     def _layout_cards(self) -> None:
         cols = max(1, self._last_cols or 4)
-        for i, (card, _) in enumerate(self.card_widgets):
+        for i, (card, _, _) in enumerate(self.card_widgets):
             card.grid(row=i // cols, column=i % cols, padx=8, pady=8, sticky="n")
 
     def _select(self, g: dict) -> None:
         self.selected = g
-        for card, gg in self.card_widgets:
-            card.configure(highlightbackground=self.PS_BLUE if gg is g else self.SURFACE_ALT)
-        self.status_var.set(f"{g['title']}  ({g['title_id'] or 'Homebrew'})")
+        self.btn_play.configure(state="normal" if not (self.process and self.process.poll() is None) else "disabled")
+        for card, gg, _ in self.card_widgets:
+            sel = (gg["path"] == g["path"])
+            card.configure(border_color=self.PS_BLUE if sel else self.BORDER, border_width=2 if sel else 1)
 
     def _on_tree_select(self, _e=None) -> None:
         sel = self.tree.selection()
-        if sel:
+        if sel and int(sel[0]) < len(self._tree_games):
             self._select(self._tree_games[int(sel[0])])
 
     def _on_tree_menu(self, e) -> None:
-        row = self.tree.identify_row(e.y)
-        if row:
-            self.tree.selection_set(row)
-            self._on_tree_select()
+        iid = self.tree.identify_row(e.y)
+        if iid:
+            self.tree.selection_set(iid)
+            self._select(self._tree_games[int(iid)])
             self._game_menu(e)
 
     def _game_menu(self, e) -> None:
-        g = self.selected
-        if not g:
+        if not self.selected:
             return
-        m = tk.Menu(self.root, tearoff=0, bg=self.SURFACE, fg=self.FG, activebackground=self.PS_BLUE)
-        m.add_command(label="▶  Jouer", command=self.launch_selected)
-        m.add_separator()
+        g = self.selected
+        m = tk.Menu(self.root, tearoff=0, bg=self.SURFACE_ALT, fg=self.FG,
+                    activebackground=self.PS_BLUE, activeforeground="#ffffff", relief=tk.FLAT)
+        m.add_command(label="Lancer", command=self.launch_selected)
         m.add_command(label="Ouvrir le dossier du jeu", command=lambda: open_in_explorer(Path(g["root"])))
         if g["title_id"]:
             m.add_command(label="Ouvrir les sauvegardes",
                           command=lambda: open_in_explorer(self.cfg.storage("user_dir") / g["title_id"]))
-        m.add_command(label="Copier le chemin", command=lambda: (self.root.clipboard_clear(),
-                                                                 self.root.clipboard_append(g["path"])))
         if g["path"] in self.cfg["extra_pkgs"]:
-            m.add_command(label="Retirer de la bibliothèque", command=lambda: self._remove_pkg(g))
+            m.add_separator()
+            m.add_command(label="Retirer de la liste", command=lambda: self._remove_pkg(g))
         m.tk_popup(e.x_root, e.y_root)
 
     def _remove_pkg(self, g: dict) -> None:
@@ -624,66 +851,247 @@ class OrbisApp:
         self.scan_games()
 
     def add_game_files(self) -> None:
-        paths = filedialog.askopenfilenames(
-            title="Ajouter des jeux PS4",
-            filetypes=[("Jeux PS4", "*.pkg *.bin *.elf *.self"), ("Packages PS4", "*.pkg"), ("Tous", "*.*")])
-        if not paths:
+        files = filedialog.askopenfilenames(
+            title="Ajouter des jeux (.pkg ou eboot.bin)",
+            filetypes=[("Jeux PS4", "*.pkg;eboot.bin;*.elf;*.self"), ("Packages PS4", "*.pkg"), ("Tous", "*.*")],
+        )
+        if not files:
             return
-        copy = messagebox.askyesno(APP_NAME, "Copier ces fichiers dans le dossier « Jeux » du stockage Orbis ?\n\n"
-                                             "Oui : copie (le fichier d'origine reste en place).\n"
-                                             "Non : simple référence vers l'emplacement actuel.")
-        for p in paths:
-            p = Path(p)
-            if p.name.lower() == "eboot.bin":
-                d = str(p.parent)
-                if d not in self.cfg["extra_game_dirs"]:
-                    self.cfg["extra_game_dirs"].append(d)
-            elif copy:
-                dest = self.cfg.storage("games_dir")
-                dest.mkdir(parents=True, exist_ok=True)
-                self._copy_with_progress([(p, dest / p.name)], "Copie des jeux…")
-            elif str(p) not in self.cfg["extra_pkgs"]:
-                self.cfg["extra_pkgs"].append(str(p))
+        added_pkg = False
+        for f in files:
+            p = Path(f)
+            if p.suffix.lower() == ".pkg":
+                if str(p) not in self.cfg["extra_pkgs"]:
+                    self.cfg["extra_pkgs"].append(str(p))
+                    added_pkg = True
+            else:
+                parent = str(p.parent)
+                if parent not in self.cfg["extra_game_dirs"]:
+                    self.cfg["extra_game_dirs"].append(parent)
         self.cfg.save()
         self.scan_games()
+        if added_pkg and len(files) == 1:
+            self.status_var.set("Jeu ajouté. Double-cliquez pour l'extraire et le lancer.")
 
     def add_game_dir(self) -> None:
-        d = filedialog.askdirectory(title="Dossier contenant des jeux PS4 (eboot.bin / .pkg)")
+        d = filedialog.askdirectory(title="Choisir un dossier contenant des jeux PS4")
         if d and d not in self.cfg["extra_game_dirs"]:
             self.cfg["extra_game_dirs"].append(d)
             self.cfg.save()
             self.scan_games()
 
-    # ------------------------------------------------------------------ lancement
     def emu_env(self) -> dict[str, str]:
-        env = dict(os.environ)
+        env = os.environ.copy()
         env["ORBIS_PKG_CACHE"] = str(self.cfg.storage("pkg_cache"))
         env["ORBIS_USER_DIR"] = str(self.cfg.storage("user_dir"))
-        env["ORBIS_SYSMODULES"] = "1" if self.cfg["sysmodules"] else "0"
         env["ORBIS_SYSMODULES_DIR"] = str(self.cfg.storage("sysmodules_dir"))
+        env["ORBIS_SYSMODULES"] = "1" if self.cfg["sysmodules"] else "0"
         env["ORBIS_DISCORD"] = "1" if self.cfg["discord"] else "0"
         if not self.cfg["gcn_pipeline"]:
-            env["ORBIS_GCN_PS"] = "0"
-        for key in ("pkg_cache", "user_dir"):
-            self.cfg.storage(key).mkdir(parents=True, exist_ok=True)
+            env["ORBIS_NO_GCN_PIPELINE"] = "1"
+        else:
+            env.pop("ORBIS_NO_GCN_PIPELINE", None)
         return env
+
+    def _prompt_install_pkgtool(self) -> Path | None:
+        choice = messagebox.askyesnocancel(
+            APP_NAME,
+            "PkgTool.exe (LibOrbisPkg) est introuvable.\n"
+            "Il est indispensable pour extraire les fichiers .pkg PS4.\n\n"
+            "• Oui : télécharger et installer automatiquement dans tools/PkgTool\n"
+            "• Non : sélectionner un PkgTool.exe déjà présent sur le PC\n"
+            "• Annuler : annuler le lancement",
+        )
+        if choice is None:
+            return None
+        if choice is False:
+            picked = filedialog.askopenfilename(title="Sélectionner PkgTool.exe",
+                                                filetypes=[("PkgTool.exe", "PkgTool.exe"), ("Exécutable", "*.exe")])
+            return Path(picked) if picked else None
+
+        dest_dir = REPO_ROOT / "tools" / "PkgTool"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        win = ctk.CTkToplevel(self.root)
+        win.title(f"{APP_NAME} — Installation de PkgTool")
+        win.geometry("460x160")
+        win.configure(fg_color=self.BG)
+        win.transient(self.root)
+        win.grab_set()
+        lbl = ctk.CTkLabel(win, text="Téléchargement de LibOrbisPkg depuis GitHub…", text_color=self.FG)
+        lbl.pack(padx=20, pady=(20, 10))
+        bar = ctk.CTkProgressBar(win, width=400)
+        bar.pack(padx=20, pady=8)
+        bar.configure(mode="indeterminate")
+        bar.start()
+
+        res: list[Path | None] = [None]
+        err: list[str] = [""]
+        done = threading.Event()
+
+        def dl() -> None:
+            try:
+                rel = _http_get_json("https://api.github.com/repos/maxton/LibOrbisPkg/releases/latest", timeout=8.0)
+                if not rel:
+                    raise RuntimeError("Impossible de contacter GitHub.")
+                zip_url = ""
+                for a in rel.get("assets", []):
+                    n = a.get("name", "").lower()
+                    if "pkgtool" in n and n.endswith(".zip"):
+                        zip_url = a.get("browser_download_url", "")
+                        break
+                if not zip_url:
+                    raise RuntimeError("Archive PkgTool introuvable dans la release.")
+                zpath = dest_dir / "PkgTool.zip"
+                req = urllib.request.Request(zip_url, headers={"User-Agent": "OrbisEmu/1.0"})
+                with urllib.request.urlopen(req, timeout=20.0) as r:
+                    zpath.write_bytes(r.read())
+                with zipfile.ZipFile(zpath, "r") as zf:
+                    zf.extractall(dest_dir)
+                zpath.unlink(missing_ok=True)
+                pt = dest_dir / "PkgTool.exe"
+                if not pt.is_file():
+                    for p in dest_dir.rglob("PkgTool.exe"):
+                        pt = p
+                        break
+                if pt.is_file():
+                    res[0] = pt
+                else:
+                    raise RuntimeError("PkgTool.exe absent de l'archive.")
+            except Exception as exc:
+                err[0] = str(exc)
+            finally:
+                done.set()
+
+        threading.Thread(target=dl, daemon=True).start()
+        while not done.is_set():
+            win.update()
+            time.sleep(0.05)
+        bar.stop()
+        win.destroy()
+        if err[0]:
+            messagebox.showerror(APP_NAME, f"Échec de l'installation de PkgTool :\n{err[0]}")
+            return None
+        return res[0]
+
+    def _extract_pkg_with_progress(self, pkg_path: Path, pkgtool: Path) -> bool:
+        out_dir = self.cfg.storage("pkg_cache") / pkg_path.stem
+        eboot = out_dir / "uroot" / "eboot.bin"
+        if eboot.is_file() or (out_dir / "eboot.bin").is_file():
+            return True
+
+        out_dir.mkdir(parents=True, exist_ok=True)
+        win = ctk.CTkToplevel(self.root)
+        win.title(f"{APP_NAME} — Extraction du package")
+        win.geometry("540x210")
+        win.configure(fg_color=self.BG)
+        win.transient(self.root)
+        win.grab_set()
+
+        ctk.CTkLabel(win, text=f"Extraction : {pkg_path.name}", text_color="#ffffff",
+                     font=ctk.CTkFont("Segoe UI", 14, "bold")).pack(anchor="w", padx=20, pady=(16, 4))
+        info_lbl = ctk.CTkLabel(win, text="Initialisation de PkgTool…", text_color=self.FG_DIM,
+                                font=ctk.CTkFont("Segoe UI", 12))
+        info_lbl.pack(anchor="w", padx=20, pady=(0, 8))
+        bar = ctk.CTkProgressBar(win, width=500)
+        bar.pack(padx=20, pady=4)
+        bar.configure(mode="indeterminate")
+        bar.start()
+        file_lbl = ctk.CTkLabel(win, text="", text_color=self.FG_DIM, font=ctk.CTkFont("Consolas", 11))
+        file_lbl.pack(anchor="w", padx=20, pady=(6, 12))
+
+        cancelled = [False]
+        proc_ref: list[subprocess.Popen | None] = [None]
+        ok = [False]
+        done = threading.Event()
+        pkg_size = max(1, pkg_path.stat().st_size)
+
+        def cancel() -> None:
+            cancelled[0] = True
+            if proc_ref[0] and proc_ref[0].poll() is None:
+                proc_ref[0].terminate()
+
+        ctk.CTkButton(win, text="Annuler", width=100, fg_color=self.SURFACE_ALT, hover_color="#2c3342",
+                      command=cancel).pack(anchor="e", padx=20, pady=(0, 14))
+
+        def run_extract() -> None:
+            try:
+                for extra in ([], ["--passcode", "00000000000000000000000000000000"]):
+                    if cancelled[0]:
+                        break
+                    cmd = [str(pkgtool), "pkg_extract", *extra, str(pkg_path), str(out_dir)]
+                    proc_ref[0] = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                    rc = proc_ref[0].wait()
+                    if eboot.is_file() or (out_dir / "eboot.bin").is_file():
+                        ok[0] = True
+                        break
+                    if rc == 0:
+                        ok[0] = True
+                        break
+            finally:
+                done.set()
+
+        threading.Thread(target=run_extract, daemon=True).start()
+        t0 = time.time()
+        while not done.is_set():
+            elapsed = int(time.time() - t0)
+            n_files = 0
+            cur_bytes = 0
+            last_name = ""
+            try:
+                for dp, _, fns in os.walk(out_dir):
+                    n_files += len(fns)
+                    for fn in fns[-1:]:
+                        last_name = fn
+                    for fn in fns:
+                        try:
+                            cur_bytes += (Path(dp) / fn).stat().st_size
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+            pct = min(99, int(cur_bytes * 100 / pkg_size))
+            info_lbl.configure(
+                text=f"{n_files} fichier(s) extrait(s) • {format_size(cur_bytes)} / {format_size(pkg_size)} "
+                     f"(~{pct}%) • {elapsed // 60:02d}:{elapsed % 60:02d}"
+            )
+            if last_name:
+                file_lbl.configure(text=f"Fichier : {last_name[:56]}")
+            win.update()
+            time.sleep(0.15)
+
+        bar.stop()
+        win.destroy()
+        return ok[0] and not cancelled[0]
 
     def launch_selected(self) -> None:
         if not self.selected:
-            messagebox.showinfo(APP_NAME, "Sélectionne d'abord un jeu dans la bibliothèque.")
             return
         self.run_game(self.selected)
 
     def run_game(self, g: dict) -> None:
         if self.process and self.process.poll() is None:
-            messagebox.showwarning(APP_NAME, "Un jeu est déjà en cours. Arrête-le d'abord.")
+            messagebox.showwarning(APP_NAME, "Un jeu est déjà en cours. Arrêtez-le d'abord.")
             return
         emu = Path(self.cfg["emu_path"] or "")
         if not emu.is_file():
-            if messagebox.askyesno(APP_NAME, "L'émulateur (orbis_emu.exe) est introuvable.\n\n"
-                                             "Ouvrir les paramètres pour le choisir ?"):
+            if messagebox.askyesno(APP_NAME, "orbis_emu.exe est introuvable.\n\nOuvrir les paramètres pour le choisir ?"):
                 self.show_page("settings")
             return
+
+        target = Path(g["path"])
+        if target.suffix.lower() == ".pkg":
+            out_dir = self.cfg.storage("pkg_cache") / target.stem
+            if not (out_dir / "uroot" / "eboot.bin").is_file() and not (out_dir / "eboot.bin").is_file():
+                pt = find_pkgtool(str(emu))
+                if not pt:
+                    pt = self._prompt_install_pkgtool()
+                    if not pt:
+                        return
+                if not self._extract_pkg_with_progress(target, pt):
+                    messagebox.showerror(APP_NAME, "L'extraction du fichier .pkg a échoué ou a été annulée.")
+                    return
+
         env = self.emu_env()
         self.clear_log()
         self.append_log(f"[{APP_NAME}] Lancement : {g['title']} ({g['path']})\n" + "=" * 72 + "\n")
@@ -704,8 +1112,8 @@ class OrbisApp:
             return
         self.run_started = time.time()
         self.running_title = g["title"]
-        self.btn_play.configure(state=tk.DISABLED)
-        self.btn_stop.configure(state=tk.NORMAL)
+        self.btn_play.configure(state="disabled")
+        self.btn_stop.configure(state="normal")
 
         def worker() -> None:
             try:
@@ -734,8 +1142,8 @@ class OrbisApp:
                     self._render_library()
                     self.status_var.set(f"{len(self.games)} jeu(x) dans la bibliothèque.")
                 elif msg == "__PROCESS_DONE__":
-                    self.btn_play.configure(state=tk.NORMAL)
-                    self.btn_stop.configure(state=tk.DISABLED)
+                    self.btn_play.configure(state="normal" if self.selected else "disabled")
+                    self.btn_stop.configure(state="disabled")
                     self.run_var.set("")
                     if self.log_file:
                         self.log_file.close()
@@ -748,37 +1156,36 @@ class OrbisApp:
             pass
         if self.process and self.process.poll() is None:
             el = int(time.time() - self.run_started)
-            self.run_var.set(f"▶ {getattr(self, 'running_title', '')}\n{el // 60:02d}:{el % 60:02d}")
+            self.run_var.set(f"En cours : {getattr(self, 'running_title', '')[:22]}\n{el // 60:02d}:{el % 60:02d}")
         self.root.after(50, self._poll_logs)
 
     # ------------------------------------------------------------------ modules systeme
-    def _build_sysmodules(self, page: ttk.Frame) -> None:
-        ttk.Label(page, text="Modules système PS4", style="H1.TLabel").pack(anchor="w")
-        ttk.Label(page, style="DimBg.TLabel", wraplength=900, justify="left",
-                  text="Certains jeux fonctionnent mieux avec les vraies librairies du firmware PS4 (ex : audio "
-                       "libSceNgs2 : sans lui, Mega Man Legacy Collection est muet). Elles doivent provenir de TA "
-                       "console et être DÉCHIFFRÉES. Sélectionne le dossier de ton dump, les fichiers .sprx ou "
-                       "l'archive .zip : Orbis vérifie et installe tout. Seuls les modules « recommandés » "
-                       "remplacent l'émulation ; les autres restent émulés (plus stable).").pack(anchor="w", pady=(4, 12))
+    def _build_sysmodules(self, page: ctk.CTkFrame) -> None:
+        ctk.CTkLabel(page, text="Modules système PS4", text_color="#ffffff",
+                     font=ctk.CTkFont("Segoe UI", 22, "bold")).pack(anchor="w")
+        ctk.CTkLabel(
+            page, text_color=self.FG_DIM, wraplength=900, justify="left", font=ctk.CTkFont("Segoe UI", 12),
+            text="Certains jeux fonctionnent mieux avec les librairies déchiffrées du firmware PS4 (ex : libSceNgs2). "
+                 "Seuls les modules recommandés remplacent le HLE ; les autres restent émulés."
+        ).pack(anchor="w", pady=(4, 12))
 
-        bar = ttk.Frame(page)
+        bar = ctk.CTkFrame(page, fg_color="transparent")
         bar.pack(fill=tk.X, pady=(0, 10))
-        ttk.Button(bar, text="📁  Installer depuis un dossier…", style="Accent.TButton",
-                   command=self.install_sysmodules_dir).pack(side=tk.LEFT)
-        ttk.Button(bar, text="📦  Installer des fichiers / un .zip…", command=self.install_sysmodules_files).pack(side=tk.LEFT, padx=8)
-        ttk.Button(bar, text="Ouvrir le dossier", command=lambda: open_in_explorer(self.cfg.storage("sysmodules_dir"))
-                   ).pack(side=tk.LEFT)
+        ctk.CTkButton(bar, text="Installer depuis un dossier…", fg_color=self.PS_BLUE, hover_color=self.PS_BLUE_HOVER,
+                      command=self.install_sysmodules_dir).pack(side=tk.LEFT)
+        ctk.CTkButton(bar, text="Fichiers / .zip…", fg_color=self.SURFACE_ALT, hover_color="#2c3342",
+                      command=self.install_sysmodules_files).pack(side=tk.LEFT, padx=8)
+        ctk.CTkButton(bar, text="Ouvrir le dossier", fg_color=self.SURFACE_ALT, hover_color="#2c3342",
+                      command=lambda: open_in_explorer(self.cfg.storage("sysmodules_dir"))).pack(side=tk.LEFT)
         self.sm_enabled = tk.BooleanVar(value=bool(self.cfg["sysmodules"]))
-        cb_frame = ttk.Frame(bar, style="Card.TFrame", padding=(10, 4))
-        cb_frame.pack(side=tk.RIGHT)
-        ttk.Checkbutton(cb_frame, text="Utiliser les modules installés", variable=self.sm_enabled,
-                        command=self._toggle_sysmodules).pack()
+        ctk.CTkCheckBox(bar, text="Utiliser les modules installés", variable=self.sm_enabled,
+                        command=self._toggle_sysmodules).pack(side=tk.RIGHT)
 
-        frame = ttk.Frame(page, style="Card.TFrame")
+        frame = ctk.CTkFrame(page, fg_color=self.SURFACE, corner_radius=8, border_width=1, border_color=self.BORDER)
         frame.pack(fill=tk.BOTH, expand=True)
         cols = ("module", "statut", "fichier", "role")
         self.sm_tree = ttk.Treeview(frame, columns=cols, show="headings")
-        for c, t, w in (("module", "Module", 170), ("statut", "Statut", 170), ("fichier", "Fichier", 190),
+        for c, t, w in (("module", "Module", 170), ("statut", "Statut", 180), ("fichier", "Fichier", 190),
                         ("role", "Rôle", 380)):
             self.sm_tree.heading(c, text=t)
             self.sm_tree.column(c, width=w, anchor="w")
@@ -788,9 +1195,9 @@ class OrbisApp:
         self.sm_tree.tag_configure("hle", foreground=self.YELLOW)
         sb = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=self.sm_tree.yview)
         self.sm_tree.configure(yscrollcommand=sb.set)
-        self.sm_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.sm_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=2, pady=2)
         sb.pack(side=tk.RIGHT, fill=tk.Y)
-        self.sm_summary = ttk.Label(page, style="DimBg.TLabel")
+        self.sm_summary = ctk.CTkLabel(page, text="", text_color=self.FG_DIM, font=ctk.CTkFont("Segoe UI", 12))
         self.sm_summary.pack(anchor="w", pady=(8, 0))
 
     def _toggle_sysmodules(self) -> None:
@@ -816,10 +1223,10 @@ class OrbisApp:
                 if hle:
                     st, tag = "Installé • reste en HLE", "hle"
                 elif ok:
-                    st, tag = f"✔ Installé ({why})", "ok"
+                    st, tag = f"Installé ({why})", "ok"
                     usable += 1
                 else:
-                    st, tag = f"✖ {why}", "bad"
+                    st, tag = why, "bad"
                 rows.append((name, st, p.name, role, tag))
             else:
                 st = "Recommandé • absent" if rec else ("Émulé (HLE)" if hle else "Absent")
@@ -829,258 +1236,228 @@ class OrbisApp:
                 ok, why = module_file_status(p)
                 installed += 1
                 usable += ok
-                rows.append((p.stem, f"✔ {why}" if ok else f"✖ {why}", p.name, "Autre module", "ok" if ok else "bad"))
+                rows.append((p.stem, why, p.name, "Autre module", "ok" if ok else "bad"))
         for r in rows:
             self.sm_tree.insert("", tk.END, values=r[:4], tags=(r[4],))
-        state = "activés" if self.cfg["sysmodules"] else "désactivés (coche la case pour les utiliser)"
+        state = "activés" if self.cfg["sysmodules"] else "désactivés"
         self.sm_summary.configure(text=f"{installed} module(s) installé(s), {usable} utilisable(s) • Modules {state} • {d}")
 
     def install_sysmodules_dir(self) -> None:
-        src = filedialog.askdirectory(title="Dossier du dump firmware (ou dossier contenant des .sprx)")
+        src = filedialog.askdirectory(title="Dossier contenant des .sprx")
         if src:
             self._install_modules([p for p in Path(src).rglob("*") if p.suffix.lower() in (".sprx", ".prx")])
 
     def install_sysmodules_files(self) -> None:
-        paths = filedialog.askopenfilenames(title="Modules système PS4 (.sprx, .prx ou archive .zip)",
-                                            filetypes=[("Modules PS4 / archive", "*.sprx *.prx *.zip"), ("Tous", "*.*")])
-        if not paths:
+        picked = filedialog.askopenfilenames(
+            title="Modules .sprx ou archive .zip",
+            filetypes=[("Modules ou archive", "*.sprx;*.prx;*.zip"), ("Tous", "*.*")],
+        )
+        if not picked:
             return
-        files = [Path(p) for p in paths if Path(p).suffix.lower() in (".sprx", ".prx")]
-        tmp_dirs = set()
-        for z in (Path(p) for p in paths if Path(p).suffix.lower() == ".zip"):
-            extracted = self._extract_zip_modules(z)
-            tmp_dirs.update(p.parent for p in extracted)
-            files += extracted
-        try:
-            self._install_modules(files)
-        finally:
-            for d in tmp_dirs:
-                shutil.rmtree(d, ignore_errors=True)
+        files: list[Path] = []
+        for s in picked:
+            p = Path(s)
+            if p.suffix.lower() == ".zip":
+                files.extend(self._extract_zip_modules(p))
+            elif p.suffix.lower() in (".sprx", ".prx"):
+                files.append(p)
+        self._install_modules(files)
 
     def _extract_zip_modules(self, zpath: Path) -> list[Path]:
-        """Extrait les .sprx/.prx d'une archive (ex : 11.00_sys_modules.zip) dans un dossier temporaire."""
-        import tempfile
-        tmp = Path(tempfile.mkdtemp(prefix="orbis_sysmod_"))
-        out: list[Path] = []
+        dest = self.cfg.storage("sysmodules_dir")
+        dest.mkdir(parents=True, exist_ok=True)
+        extracted: list[Path] = []
         try:
-            with zipfile.ZipFile(zpath) as z:
-                members = [m for m in z.infolist() if m.filename.lower().endswith((".sprx", ".prx")) and not m.is_dir()]
-                win = tk.Toplevel(self.root, bg=self.BG, padx=20, pady=16)
-                win.title("Lecture de l'archive…")
-                win.transient(self.root)
-                ttk.Label(win, text=f"Extraction de {zpath.name}").pack(anchor="w")
-                bar = ttk.Progressbar(win, length=420, maximum=max(1, len(members)))
-                bar.pack(pady=(8, 0))
-                for i, m in enumerate(members):
-                    name = Path(m.filename).name  # a plat, sans chemins (pas de ../)
-                    dst = tmp / name
-                    with z.open(m) as src, open(dst, "wb") as f:
-                        shutil.copyfileobj(src, f)
-                    out.append(dst)
-                    if i % 8 == 0:
-                        bar["value"] = i + 1
-                        win.update()
-                win.destroy()
-        except (OSError, zipfile.BadZipFile) as exc:
-            messagebox.showerror(APP_NAME, f"Archive illisible :\n{exc}")
-        return out
+            with zipfile.ZipFile(zpath, "r") as zf:
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    name = Path(info.filename).name
+                    if not name.lower().endswith((".sprx", ".prx")):
+                        continue
+                    target = dest / name
+                    with zf.open(info) as src, target.open("wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    extracted.append(target)
+        except Exception as exc:
+            messagebox.showerror(APP_NAME, f"Impossible de lire l'archive {zpath.name} :\n{exc}")
+        return extracted
 
     def _install_modules(self, files: list[Path]) -> None:
         if not files:
-            messagebox.showinfo(APP_NAME, "Aucun fichier .sprx / .prx trouvé à cet endroit.")
+            messagebox.showinfo(APP_NAME, "Aucun fichier .sprx / .prx trouvé.")
             return
         dest = self.cfg.storage("sysmodules_dir")
         dest.mkdir(parents=True, exist_ok=True)
-        good, bad = [], []
+        valid, encrypted = [], []
         for p in files:
             ok, why = module_file_status(p)
-            (good if ok else bad).append((p, why))
-        jobs = [(p, dest / p.name) for p, _ in good]
+            (valid if ok else encrypted).append((p, why))
+        if not valid:
+            messagebox.showerror(APP_NAME, f"Aucun module déchiffré valide trouvé ({len(encrypted)} refusé(s)).")
+            return
+        jobs = [(p, dest / p.name) for p, _ in valid if p.resolve() != (dest / p.name).resolve()]
         if jobs:
-            self._copy_with_progress(jobs, "Installation des modules système…")
-        self.cfg["sysmodules"] = True
-        self.sm_enabled.set(True)
-        self.cfg.save()
+            self._copy_with_progress(jobs, "Installation des modules système")
+        if messagebox.askyesno(APP_NAME, f"{len(valid)} module(s) installé(s).\nActiver les modules système ?"):
+            self.cfg["sysmodules"] = True
+            self.sm_enabled.set(True)
+            self.cfg.save()
         self.refresh_sysmodules()
-        msg = f"{len(good)} module(s) installé(s) dans :\n{dest}"
-        if bad:
-            msg += f"\n\n{len(bad)} fichier(s) ignoré(s) :\n" + "\n".join(f"• {p.name} : {w}" for p, w in bad[:12])
-            if len(bad) > 12:
-                msg += f"\n… et {len(bad) - 12} autre(s)"
-        messagebox.showinfo(APP_NAME, msg)
 
     def _copy_with_progress(self, jobs: list[tuple[Path, Path]], title: str) -> None:
-        win = tk.Toplevel(self.root, bg=self.BG, padx=20, pady=16)
-        win.title(title)
-        win.transient(self.root)
-        win.grab_set()
-        ttk.Label(win, text=title).pack(anchor="w")
-        lbl = ttk.Label(win, text="", style="DimBg.TLabel", width=60)
-        lbl.pack(anchor="w", pady=(6, 6))
-        bar = ttk.Progressbar(win, length=420, maximum=max(1, len(jobs)))
-        bar.pack()
-        for i, (src, dst) in enumerate(jobs):
-            lbl.configure(text=src.name)
-            win.update()
-            try:
-                if src.resolve() != dst.resolve():
-                    shutil.copy2(src, dst)
-            except OSError as exc:
-                self.append_log(f"[{APP_NAME}] Copie impossible {src} : {exc}\n")
-            bar["value"] = i + 1
-        win.destroy()
+        for src, dst in jobs:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
 
     # ------------------------------------------------------------------ stockage
-    def _build_storage(self, page: ttk.Frame) -> None:
-        ttk.Label(page, text="Stockage", style="H1.TLabel").pack(anchor="w")
-        ttk.Label(page, style="DimBg.TLabel", wraplength=900, justify="left",
-                  text="Choisis où Orbis range ses fichiers. Par défaut, tout est regroupé dans un seul dossier ; "
-                       "chaque emplacement peut aussi être placé ailleurs (ex : les jeux sur un autre disque).").pack(
+    def _build_storage(self, page: ctk.CTkFrame) -> None:
+        ctk.CTkLabel(page, text="Stockage", text_color="#ffffff",
+                     font=ctk.CTkFont("Segoe UI", 22, "bold")).pack(anchor="w")
+        ctk.CTkLabel(page, text_color=self.FG_DIM, font=ctk.CTkFont("Segoe UI", 12),
+                     text="Choisissez où Orbis Emu range ses fichiers (cache PKG, sauvegardes, modules, journaux).").pack(
             anchor="w", pady=(4, 12))
-        rootc = ttk.Frame(page, style="Card.TFrame", padding=14)
+
+        rootc = ctk.CTkFrame(page, fg_color=self.SURFACE, corner_radius=8, border_width=1, border_color=self.BORDER)
         rootc.pack(fill=tk.X)
         rootc.columnconfigure(1, weight=1)
-        ttk.Label(rootc, text="Dossier Orbis", style="H2.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 12))
+        ctk.CTkLabel(rootc, text="Dossier principal", text_color="#ffffff",
+                     font=ctk.CTkFont("Segoe UI", 13, "bold")).grid(row=0, column=0, padx=14, pady=12, sticky="w")
         self.root_var = tk.StringVar()
-        ttk.Entry(rootc, textvariable=self.root_var, state="readonly").grid(row=0, column=1, sticky="ew")
-        ttk.Button(rootc, text="Changer…", command=self._choose_storage_root).grid(row=0, column=2, padx=(8, 0))
-        ttk.Button(rootc, text="Ouvrir", command=lambda: open_in_explorer(Path(self.root_var.get()))).grid(
-            row=0, column=3, padx=(8, 0))
+        ctk.CTkEntry(rootc, textvariable=self.root_var, state="readonly",
+                     fg_color=self.BG, border_color=self.BORDER).grid(row=0, column=1, sticky="ew", pady=12)
+        ctk.CTkButton(rootc, text="Changer…", width=90, fg_color=self.SURFACE_ALT,
+                      command=self._choose_storage_root).grid(row=0, column=2, padx=(8, 0), pady=12)
+        ctk.CTkButton(rootc, text="Ouvrir", width=74, fg_color=self.SURFACE_ALT,
+                      command=lambda: open_in_explorer(Path(self.root_var.get()))).grid(row=0, column=3, padx=(8, 14), pady=12)
 
-        self.storage_rows: dict[str, tuple[tk.StringVar, ttk.Label]] = {}
-        grid = ttk.Frame(page, style="Card.TFrame", padding=14)
+        self.storage_rows: dict[str, tuple[tk.StringVar, ctk.CTkLabel]] = {}
+        grid = ctk.CTkFrame(page, fg_color=self.SURFACE, corner_radius=8, border_width=1, border_color=self.BORDER)
         grid.pack(fill=tk.X, pady=(12, 0))
         grid.columnconfigure(1, weight=1)
         for r, (key, (_, label, desc)) in enumerate(STORAGE_LAYOUT.items()):
-            ttk.Label(grid, text=label, style="Card.TLabel", font=("Segoe UI", 10, "bold")).grid(
-                row=r * 2, column=0, sticky="w", padx=(0, 12), pady=(8, 0))
+            ctk.CTkLabel(grid, text=label, text_color=self.FG, font=ctk.CTkFont("Segoe UI", 12, "bold")).grid(
+                row=r * 2, column=0, sticky="w", padx=(14, 12), pady=(10, 0))
             var = tk.StringVar()
-            ttk.Entry(grid, textvariable=var, state="readonly").grid(row=r * 2, column=1, sticky="ew", pady=(8, 0))
-            size_lbl = ttk.Label(grid, text="", style="Dim.TLabel", width=12, anchor="e")
-            size_lbl.grid(row=r * 2, column=2, padx=8, pady=(8, 0))
-            ttk.Button(grid, text="Changer…", command=lambda k=key: self._choose_storage(k)).grid(
-                row=r * 2, column=3, pady=(8, 0))
-            ttk.Button(grid, text="Ouvrir", command=lambda k=key: open_in_explorer(self.cfg.storage(k))).grid(
-                row=r * 2, column=4, padx=(6, 0), pady=(8, 0))
-            ttk.Button(grid, text="Défaut", command=lambda k=key: self._reset_storage(k)).grid(
-                row=r * 2, column=5, padx=(6, 0), pady=(8, 0))
-            ttk.Label(grid, text=desc, style="Dim.TLabel").grid(row=r * 2 + 1, column=1, sticky="w")
+            ctk.CTkEntry(grid, textvariable=var, state="readonly",
+                         fg_color=self.BG, border_color=self.BORDER).grid(row=r * 2, column=1, sticky="ew", pady=(10, 0))
+            size_lbl = ctk.CTkLabel(grid, text="", text_color=self.FG_DIM, width=80, anchor="e")
+            size_lbl.grid(row=r * 2, column=2, padx=8, pady=(10, 0))
+            ctk.CTkButton(grid, text="Changer…", width=84, fg_color=self.SURFACE_ALT,
+                          command=lambda k=key: self._choose_storage(k)).grid(row=r * 2, column=3, pady=(10, 0))
+            ctk.CTkButton(grid, text="Ouvrir", width=68, fg_color=self.SURFACE_ALT,
+                          command=lambda k=key: open_in_explorer(self.cfg.storage(k))).grid(row=r * 2, column=4, padx=(6, 0), pady=(10, 0))
+            ctk.CTkButton(grid, text="Défaut", width=68, fg_color=self.SURFACE_ALT,
+                          command=lambda k=key: self._reset_storage(k)).grid(row=r * 2, column=5, padx=(6, 14), pady=(10, 0))
+            ctk.CTkLabel(grid, text=desc, text_color=self.FG_DIM, font=ctk.CTkFont("Segoe UI", 11)).grid(
+                row=r * 2 + 1, column=1, sticky="w", pady=(0, 4))
             self.storage_rows[key] = (var, size_lbl)
 
-        extra = ttk.Frame(page, style="Card.TFrame", padding=14)
+        extra = ctk.CTkFrame(page, fg_color=self.SURFACE, corner_radius=8, border_width=1, border_color=self.BORDER)
         extra.pack(fill=tk.BOTH, expand=True, pady=(12, 0))
-        ttk.Label(extra, text="Autres dossiers de jeux", style="H2.TLabel").pack(anchor="w")
+        ctk.CTkLabel(extra, text="Autres dossiers de jeux", text_color="#ffffff",
+                     font=ctk.CTkFont("Segoe UI", 13, "bold")).pack(anchor="w", padx=14, pady=(10, 4))
         self.extra_list = tk.Listbox(extra, bg=self.BG, fg=self.FG, selectbackground=self.PS_BLUE, height=4,
-                                     relief=tk.FLAT, highlightthickness=0, font=("Segoe UI", 9))
-        self.extra_list.pack(fill=tk.BOTH, expand=True, pady=6)
-        eb = ttk.Frame(extra, style="Card.TFrame")
-        eb.pack(fill=tk.X)
-        ttk.Button(eb, text="Ajouter…", command=lambda: (self.add_game_dir(), self.refresh_storage())).pack(side=tk.LEFT)
-        ttk.Button(eb, text="Retirer", command=self._remove_extra_dir).pack(side=tk.LEFT, padx=8)
+                                     relief=tk.FLAT, highlightthickness=0, font=("Segoe UI", 10))
+        self.extra_list.pack(fill=tk.BOTH, expand=True, padx=14, pady=4)
+        eb = ctk.CTkFrame(extra, fg_color="transparent")
+        eb.pack(fill=tk.X, padx=14, pady=(4, 12))
+        ctk.CTkButton(eb, text="Ajouter…", width=90, fg_color=self.SURFACE_ALT,
+                      command=lambda: (self.add_game_dir(), self.refresh_storage())).pack(side=tk.LEFT)
+        ctk.CTkButton(eb, text="Retirer", width=90, fg_color=self.SURFACE_ALT,
+                      command=self._remove_extra_dir).pack(side=tk.LEFT, padx=8)
 
     def refresh_storage(self) -> None:
         self.root_var.set(str(Path(self.cfg["storage_root"] or default_storage_root())))
         for key, (var, size_lbl) in self.storage_rows.items():
             p = self.cfg.storage(key)
-            var.set(str(p) + ("" if self.cfg[key] else "   (dans le dossier Orbis)"))
-            size_lbl.configure(text="…")
-
-            def measure(pp=p, lbl=size_lbl) -> None:
-                s = dir_size(pp) if pp.is_dir() else 0
-                self.root.after(0, lambda: lbl.configure(text=format_size(s) if s else "vide"))
-
-            threading.Thread(target=measure, daemon=True).start()
+            var.set(str(p))
+            size_lbl.configure(text=format_size(dir_size(p)) if p.is_dir() else "—")
         self.extra_list.delete(0, tk.END)
         for d in self.cfg["extra_game_dirs"]:
             self.extra_list.insert(tk.END, d)
 
     def _choose_storage_root(self) -> None:
-        d = filedialog.askdirectory(title="Dossier principal d'Orbis Emu")
-        if d:
-            self.cfg["storage_root"] = d
-            for key in STORAGE_LAYOUT:
-                self.cfg.storage(key).mkdir(parents=True, exist_ok=True) if not self.cfg[key] else None
-            self.cfg.save()
-            self.refresh_storage()
-            self.scan_games()
+        d = filedialog.askdirectory(title="Choisir le dossier principal Orbis")
+        if not d:
+            return
+        self.cfg["storage_root"] = d
+        self.cfg.save()
+        self.refresh_storage()
+        self.scan_games()
 
     def _choose_storage(self, key: str) -> None:
-        d = filedialog.askdirectory(title=f"Emplacement : {STORAGE_LAYOUT[key][1]}")
-        if d:
-            old = self.cfg.storage(key)
-            self.cfg[key] = d
-            new = self.cfg.storage(key)
-            if old.is_dir() and any(old.iterdir()) and old.resolve() != new.resolve():
-                if messagebox.askyesno(APP_NAME, f"Déplacer le contenu actuel vers le nouvel emplacement ?\n\n{old}\n→ {new}"):
-                    self._move_tree(old, new)
-            self.cfg.save()
-            self.refresh_storage()
-            if key in ("games_dir", "pkg_cache"):
-                self.scan_games()
+        d = filedialog.askdirectory(title=f"Choisir : {STORAGE_LAYOUT[key][1]}")
+        if not d:
+            return
+        self.cfg[key] = d
+        self.cfg.save()
+        self.refresh_storage()
+        if key in ("games_dir", "pkg_cache"):
+            self.scan_games()
 
     def _reset_storage(self, key: str) -> None:
         self.cfg[key] = ""
         self.cfg.save()
         self.refresh_storage()
 
-    def _move_tree(self, old: Path, new: Path) -> None:
-        new.mkdir(parents=True, exist_ok=True)
-        jobs = [(p, new / p.relative_to(old)) for p in old.rglob("*") if p.is_file()]
-        for _, dst in jobs:
-            dst.parent.mkdir(parents=True, exist_ok=True)
-        self._copy_with_progress(jobs, "Déplacement des fichiers…")
-        try:
-            shutil.rmtree(old)
-        except OSError as exc:
-            messagebox.showwarning(APP_NAME, f"Copie terminée, mais l'ancien dossier n'a pas pu être supprimé :\n{exc}")
-
     def _remove_extra_dir(self) -> None:
         sel = self.extra_list.curselection()
         if sel:
-            d = self.extra_list.get(sel[0])
-            self.cfg["extra_game_dirs"] = [x for x in self.cfg["extra_game_dirs"] if x != d]
+            dirs = list(self.cfg["extra_game_dirs"])
+            dirs.pop(sel[0])
+            self.cfg["extra_game_dirs"] = dirs
             self.cfg.save()
             self.refresh_storage()
             self.scan_games()
 
     # ------------------------------------------------------------------ parametres
-    def _build_settings(self, page: ttk.Frame) -> None:
-        ttk.Label(page, text="Paramètres", style="H1.TLabel").pack(anchor="w", pady=(0, 12))
-        c = ttk.Frame(page, style="Card.TFrame", padding=14)
+    def _build_settings(self, page: ctk.CTkFrame) -> None:
+        ctk.CTkLabel(page, text="Paramètres", text_color="#ffffff",
+                     font=ctk.CTkFont("Segoe UI", 22, "bold")).pack(anchor="w", pady=(0, 12))
+        c = ctk.CTkFrame(page, fg_color=self.SURFACE, corner_radius=8, border_width=1, border_color=self.BORDER)
         c.pack(fill=tk.X)
         c.columnconfigure(1, weight=1)
-        ttk.Label(c, text="Émulateur", style="H2.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 12))
+        ctk.CTkLabel(c, text="Émulateur", text_color="#ffffff",
+                     font=ctk.CTkFont("Segoe UI", 13, "bold")).grid(row=0, column=0, sticky="w", padx=14, pady=(14, 4))
         self.emu_var = tk.StringVar(value=self.cfg["emu_path"])
-        ttk.Entry(c, textvariable=self.emu_var).grid(row=0, column=1, sticky="ew")
-        ttk.Button(c, text="Parcourir…", command=self._browse_emu).grid(row=0, column=2, padx=(8, 0))
-        ttk.Button(c, text="Détecter", command=self._detect_emu).grid(row=0, column=3, padx=(8, 0))
-        self.emu_state = ttk.Label(c, style="Dim.TLabel")
-        self.emu_state.grid(row=1, column=1, sticky="w", pady=(4, 0))
+        ctk.CTkEntry(c, textvariable=self.emu_var, fg_color=self.BG, border_color=self.BORDER).grid(
+            row=0, column=1, sticky="ew", pady=(14, 4))
+        ctk.CTkButton(c, text="Parcourir…", width=95, fg_color=self.SURFACE_ALT,
+                      command=self._browse_emu).grid(row=0, column=2, padx=(8, 0), pady=(14, 4))
+        ctk.CTkButton(c, text="Détecter", width=85, fg_color=self.SURFACE_ALT,
+                      command=self._detect_emu).grid(row=0, column=3, padx=(8, 14), pady=(14, 4))
+        self.emu_state = ctk.CTkLabel(c, text="", text_color=self.FG_DIM, font=ctk.CTkFont("Segoe UI", 12))
+        self.emu_state.grid(row=1, column=1, sticky="w", pady=(0, 12))
         self._update_emu_state()
 
-        opts = ttk.Frame(page, style="Card.TFrame", padding=14)
+        opts = ctk.CTkFrame(page, fg_color=self.SURFACE, corner_radius=8, border_width=1, border_color=self.BORDER)
         opts.pack(fill=tk.X, pady=(12, 0))
-        ttk.Label(opts, text="Options", style="H2.TLabel").pack(anchor="w", pady=(0, 6))
+        ctk.CTkLabel(opts, text="Options", text_color="#ffffff",
+                     font=ctk.CTkFont("Segoe UI", 13, "bold")).pack(anchor="w", padx=14, pady=(12, 8))
         self.opt_vars = {}
         for key, text, hint in (
-                ("gcn_pipeline", "Pipeline graphique GCN (shaders traduits)", "Recommandé. Décocher pour l'ancien rendu."),
+                ("gcn_pipeline", "Pipeline graphique GCN (shaders traduits)", "Recommandé."),
                 ("sysmodules", "Utiliser les modules système installés", "Voir la page Modules système."),
-                ("discord", "Discord Rich Presence", "Affiche le jeu en cours sur ton profil Discord."),
-                ("save_logs", "Enregistrer les journaux de jeu", "Dans le dossier Journaux du stockage.")):
+                ("discord", "Discord Rich Presence", "Affiche le jeu en cours sur Discord."),
+                ("save_logs", "Enregistrer les journaux de jeu", "Dans le dossier Journaux.")):
             v = tk.BooleanVar(value=bool(self.cfg[key]))
             self.opt_vars[key] = v
-            row = ttk.Frame(opts, style="Card.TFrame")
-            row.pack(fill=tk.X, pady=2)
-            ttk.Checkbutton(row, text=text, variable=v, command=lambda k=key: self._set_opt(k)).pack(side=tk.LEFT)
-            ttk.Label(row, text="  " + hint, style="Dim.TLabel").pack(side=tk.LEFT)
+            row = ctk.CTkFrame(opts, fg_color="transparent")
+            row.pack(fill=tk.X, padx=14, pady=4)
+            ctk.CTkCheckBox(row, text=text, variable=v, command=lambda k=key: self._set_opt(k)).pack(side=tk.LEFT)
+            ctk.CTkLabel(row, text="  " + hint, text_color=self.FG_DIM, font=ctk.CTkFont("Segoe UI", 11)).pack(side=tk.LEFT)
+        ctk.CTkFrame(opts, fg_color="transparent", height=8).pack()
 
-        info = ttk.Frame(page, style="Card.TFrame", padding=14)
+        info = ctk.CTkFrame(page, fg_color=self.SURFACE, corner_radius=8, border_width=1, border_color=self.BORDER)
         info.pack(fill=tk.X, pady=(12, 0))
-        ttk.Label(info, text="Avancé", style="H2.TLabel").pack(anchor="w")
-        ttk.Label(info, style="Dim.TLabel", wraplength=880, justify="left",
-                  text="Les autres réglages (application Discord, textes de la présence, modules à forcer en HLE…) "
-                       "se trouvent dans orbis_emu.ini, à côté de orbis_emu.exe.").pack(anchor="w", pady=(4, 6))
-        ttk.Button(info, text="Ouvrir orbis_emu.ini", command=self._open_ini).pack(anchor="w")
+        ctk.CTkLabel(info, text="Avancé", text_color="#ffffff",
+                     font=ctk.CTkFont("Segoe UI", 13, "bold")).pack(anchor="w", padx=14, pady=(12, 4))
+        ctk.CTkLabel(info, text_color=self.FG_DIM, font=ctk.CTkFont("Segoe UI", 12),
+                     text="Les réglages avancés se trouvent dans orbis_emu.ini à côté de orbis_emu.exe.").pack(
+            anchor="w", padx=14)
+        ctk.CTkButton(info, text="Ouvrir orbis_emu.ini", width=160, fg_color=self.SURFACE_ALT,
+                      command=self._open_ini).pack(anchor="w", padx=14, pady=(8, 14))
 
     def _set_opt(self, key: str) -> None:
         self.cfg[key] = bool(self.opt_vars[key].get())
@@ -1107,15 +1484,16 @@ class OrbisApp:
     def _update_emu_state(self) -> None:
         p = Path(self.cfg["emu_path"] or "")
         if p.is_file():
-            self.emu_state.configure(text=f"✔ Trouvé ({format_size(p.stat().st_size)}, modifié le "
-                                          f"{time.strftime('%d/%m/%Y %H:%M', time.localtime(p.stat().st_mtime))})")
+            self.emu_state.configure(
+                text=f"Trouvé ({format_size(p.stat().st_size)}, modifié le {time.strftime('%d/%m/%Y %H:%M', time.localtime(p.stat().st_mtime))})"
+            )
         else:
-            self.emu_state.configure(text="✖ Introuvable : compile avec build.bat puis clique sur « Détecter ».")
+            self.emu_state.configure(text="Introuvable : compilez avec build.bat puis cliquez sur « Détecter ».")
 
     def _open_ini(self) -> None:
         emu = Path(self.cfg["emu_path"] or "")
         if not emu.is_file():
-            messagebox.showinfo(APP_NAME, "Choisis d'abord l'émulateur.")
+            messagebox.showinfo(APP_NAME, "Choisissez d'abord l'émulateur.")
             return
         ini = emu.parent / "orbis_emu.ini"
         if not ini.exists():
@@ -1129,49 +1507,42 @@ class OrbisApp:
             os.startfile(str(ini))  # type: ignore[attr-defined]
 
     # ------------------------------------------------------------------ journal
-    def _build_log(self, page: ttk.Frame) -> None:
-        top = ttk.Frame(page)
-        top.pack(fill=tk.X)
-        ttk.Label(top, text="Journal", style="H1.TLabel").pack(side=tk.LEFT)
-        ttk.Button(top, text="Effacer", command=self.clear_log).pack(side=tk.RIGHT)
-        ttk.Button(top, text="Dossier des journaux", command=lambda: open_in_explorer(self.cfg.storage("logs_dir"))
-                   ).pack(side=tk.RIGHT, padx=8)
-        frame = ttk.Frame(page, style="Card.TFrame")
-        frame.pack(fill=tk.BOTH, expand=True, pady=(12, 0))
-        self.log_text = tk.Text(frame, bg="#080b12", fg="#cbd5e1", insertbackground=self.FG,
-                                font=("Consolas", 9), relief=tk.FLAT, padx=8, pady=6, state=tk.DISABLED, wrap=tk.NONE)
-        for tag, col in (("err", "#f87171"), ("warn", self.YELLOW), ("ok", self.GREEN), ("info", self.CYAN)):
-            self.log_text.tag_configure(tag, foreground=col)
-        sy = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=self.log_text.yview)
-        self.log_text.configure(yscrollcommand=sy.set)
-        self.log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        sy.pack(side=tk.RIGHT, fill=tk.Y)
+    def _build_log(self, page: ctk.CTkFrame) -> None:
+        top = ctk.CTkFrame(page, fg_color="transparent")
+        top.pack(fill=tk.X, pady=(0, 10))
+        ctk.CTkLabel(top, text="Journal d'exécution", text_color="#ffffff",
+                     font=ctk.CTkFont("Segoe UI", 22, "bold")).pack(side=tk.LEFT)
+        ctk.CTkButton(top, text="Effacer", width=80, fg_color=self.SURFACE_ALT,
+                      command=self.clear_log).pack(side=tk.RIGHT)
+        ctk.CTkButton(top, text="Dossier des journaux", width=150, fg_color=self.SURFACE_ALT,
+                      command=lambda: open_in_explorer(self.cfg.storage("logs_dir"))).pack(side=tk.RIGHT, padx=8)
+        self.log_box = ctk.CTkTextbox(page, fg_color=self.SURFACE, text_color="#d4dce8",
+                                      border_width=1, border_color=self.BORDER,
+                                      font=ctk.CTkFont("Consolas", 11), state="disabled")
+        self.log_box.pack(fill=tk.BOTH, expand=True)
 
     def append_log(self, text: str) -> None:
-        low = text.lower()
-        tag = ("err" if ("erreur" in low or "crash" in low or "exception" in low) else
-               "warn" if ("non resolu" in low or "stub" in low) else
-               "info" if ("[pkg]" in low or "[sysmodules]" in low or "[discord" in low or "[config]" in low) else
-               "ok" if ("succes" in low or "initialise" in low) else None)
-        self.log_text.configure(state=tk.NORMAL)
-        self.log_text.insert(tk.END, text, tag) if tag else self.log_text.insert(tk.END, text)
-        if int(self.log_text.index("end-1c").split(".")[0]) > 20000:
-            self.log_text.delete("1.0", "2000.0")
-        self.log_text.see(tk.END)
-        self.log_text.configure(state=tk.DISABLED)
+        self.log_box.configure(state="normal")
+        self.log_box.insert(tk.END, text)
+        if int(self.log_box.index("end-1c").split(".")[0]) > 4000:
+            self.log_box.delete("1.0", "1000.0")
+        self.log_box.see(tk.END)
+        self.log_box.configure(state="disabled")
 
     def clear_log(self) -> None:
-        self.log_text.configure(state=tk.NORMAL)
-        self.log_text.delete("1.0", tk.END)
-        self.log_text.configure(state=tk.DISABLED)
+        self.log_box.configure(state="normal")
+        self.log_box.delete("1.0", tk.END)
+        self.log_box.configure(state="disabled")
 
-    # ------------------------------------------------------------------ assistant
     def run_wizard(self) -> None:
         Wizard(self)
 
     def _on_close(self) -> None:
-        self.stop_process()
-        self.cfg.save()
+        if self.process and self.process.poll() is None:
+            if not messagebox.askyesno(APP_NAME, "Un jeu est en cours. L'arrêter et quitter ?"):
+                return
+            self.process.terminate()
+        self.cover_pool.shutdown(wait=False)
         self.root.destroy()
 
 
@@ -1181,32 +1552,32 @@ class OrbisApp:
 class Wizard:
     def __init__(self, app: OrbisApp) -> None:
         self.app = app
-        self.cfg = app.cfg
-        self.win = tk.Toplevel(app.root, bg=app.BG)
+        self.win = ctk.CTkToplevel(app.root)
         self.win.title(f"{APP_NAME} — Assistant de configuration")
-        self.win.geometry("720x480")
-        self.win.resizable(False, False)
+        self.win.geometry("600x400")
+        self.win.configure(fg_color=app.BG)
         self.win.transient(app.root)
         self.win.grab_set()
         self.step = 0
-        self.emu = tk.StringVar(value=self.cfg["emu_path"] or find_emulator())
-        self.root_dir = tk.StringVar(value=self.cfg["storage_root"] or str(default_storage_root()))
-        self.games_extra = tk.StringVar(value=(self.cfg["extra_game_dirs"] or [""])[0])
 
-        self.header = ttk.Label(self.win, style="H1.TLabel")
-        self.header.pack(anchor="w", padx=28, pady=(22, 2))
-        self.steps_lbl = ttk.Label(self.win, style="DimBg.TLabel")
-        self.steps_lbl.pack(anchor="w", padx=28)
-        self.body = ttk.Frame(self.win, style="Card.TFrame", padding=20)
-        self.body.pack(fill=tk.BOTH, expand=True, padx=28, pady=14)
-        nav = ttk.Frame(self.win)
-        nav.pack(fill=tk.X, padx=28, pady=(0, 20))
-        self.btn_back = ttk.Button(nav, text="◀ Précédent", command=lambda: self.go(-1))
-        self.btn_back.pack(side=tk.LEFT)
-        self.btn_next = ttk.Button(nav, text="Suivant ▶", style="Accent.TButton", command=lambda: self.go(1))
-        self.btn_next.pack(side=tk.RIGHT)
-        ttk.Button(nav, text="Passer", command=self.finish).pack(side=tk.RIGHT, padx=8)
-        self.pages = [self.p_welcome, self.p_emu, self.p_storage, self.p_games, self.p_modules, self.p_done]
+        self.emu_v = tk.StringVar(value=app.cfg["emu_path"] or find_emulator())
+        self.root_v = tk.StringVar(value=app.cfg["storage_root"] or str(default_storage_root()))
+        self.games_v = tk.StringVar(value=app.cfg["games_dir"] or "")
+
+        self.head = ctk.CTkLabel(self.win, text="", text_color="#ffffff", font=ctk.CTkFont("Segoe UI", 18, "bold"))
+        self.head.pack(anchor="w", padx=24, pady=(20, 8))
+        self.body = ctk.CTkFrame(self.win, fg_color=app.BG)
+        self.body.pack(fill=tk.BOTH, expand=True, padx=24, pady=6)
+
+        nav = ctk.CTkFrame(self.win, fg_color="transparent")
+        nav.pack(fill=tk.X, padx=24, pady=(8, 18))
+        self.b_back = ctk.CTkButton(nav, text="Précédent", width=96, fg_color=app.SURFACE_ALT,
+                                    command=lambda: self.go(-1))
+        self.b_back.pack(side=tk.LEFT)
+        self.b_next = ctk.CTkButton(nav, text="Suivant", width=110, fg_color=app.PS_BLUE,
+                                    hover_color=app.PS_BLUE_HOVER, command=lambda: self.go(1))
+        self.b_next.pack(side=tk.RIGHT)
+        self.pages = [self.p_welcome, self.p_emu, self.p_storage, self.p_games, self.p_done]
         self.render()
 
     def clear(self) -> None:
@@ -1214,28 +1585,27 @@ class Wizard:
             w.destroy()
 
     def text(self, t: str) -> None:
-        ttk.Label(self.body, text=t, style="Card.TLabel", wraplength=620, justify="left", font=("Segoe UI", 10)).pack(
-            anchor="w", pady=(0, 12))
+        ctk.CTkLabel(self.body, text=t, text_color=self.app.FG, wraplength=540, justify="left",
+                     font=ctk.CTkFont("Segoe UI", 13)).pack(anchor="w", pady=(0, 14))
 
     def path_row(self, var: tk.StringVar, kind: str) -> None:
-        row = ttk.Frame(self.body, style="Card.TFrame")
-        row.pack(fill=tk.X)
-        ttk.Entry(row, textvariable=var).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        r = ctk.CTkFrame(self.body, fg_color="transparent")
+        r.pack(fill=tk.X, pady=6)
+        ctk.CTkEntry(r, textvariable=var, fg_color=self.app.SURFACE, border_color=self.app.BORDER).pack(
+            side=tk.LEFT, fill=tk.X, expand=True)
 
-        def browse() -> None:
-            p = (filedialog.askopenfilename(parent=self.win, filetypes=[("Exécutable", "*.exe"), ("Tous", "*.*")])
-                 if kind == "file" else filedialog.askdirectory(parent=self.win))
+        def pick() -> None:
+            p = filedialog.askopenfilename(filetypes=[("Exécutable", "*.exe")]) if kind == "exe" else filedialog.askdirectory()
             if p:
                 var.set(p)
-                self.render()
 
-        ttk.Button(row, text="Parcourir…", command=browse).pack(side=tk.LEFT, padx=(8, 0))
+        ctk.CTkButton(r, text="Parcourir…", width=96, fg_color=self.app.SURFACE_ALT, command=pick).pack(
+            side=tk.LEFT, padx=(8, 0))
 
     def render(self) -> None:
         self.clear()
-        self.steps_lbl.configure(text=f"Étape {self.step + 1} sur {len(self.pages)}")
-        self.btn_back.configure(state=tk.NORMAL if self.step > 0 else tk.DISABLED)
-        self.btn_next.configure(text="Terminer ✔" if self.step == len(self.pages) - 1 else "Suivant ▶")
+        self.b_back.configure(state="normal" if self.step > 0 else "disabled")
+        self.b_next.configure(text="Terminer" if self.step == len(self.pages) - 1 else "Suivant")
         self.pages[self.step]()
 
     def go(self, d: int) -> None:
@@ -1246,93 +1616,43 @@ class Wizard:
         self.render()
 
     def p_welcome(self) -> None:
-        self.header.configure(text="Bienvenue dans Orbis Emu 👋")
-        self.text("Cet assistant va te guider en quelques étapes :\n\n"
-                  "  1.  Trouver l'émulateur (orbis_emu.exe)\n"
-                  "  2.  Choisir où Orbis range ses fichiers (jeux, sauvegardes, cache)\n"
-                  "  3.  Ajouter tes jeux\n"
-                  "  4.  Installer les modules système PS4 (facultatif)\n\n"
-                  "Tu pourras tout modifier plus tard dans Stockage et Paramètres, ou relancer cet assistant.")
+        self.head.configure(text="Bienvenue dans Orbis Emu")
+        self.text("Cet assistant configure l'émulateur en quelques secondes : emplacement de orbis_emu.exe, "
+                  "dossier de stockage et dossier des jeux.")
 
     def p_emu(self) -> None:
-        self.header.configure(text="Émulateur")
-        self.text("Orbis a besoin de orbis_emu.exe. S'il n'existe pas encore, double-clique sur build.bat "
-                  "à la racine du projet pour le compiler, puis reviens ici.")
-        self.path_row(self.emu, "file")
-        ok = Path(self.emu.get()).is_file()
-        ttk.Label(self.body, text="✔ Émulateur trouvé" if ok else "✖ Introuvable pour l'instant",
-                  style="Card.TLabel", foreground=self.app.GREEN if ok else self.app.YELLOW).pack(anchor="w", pady=8)
-        ttk.Button(self.body, text="Détecter automatiquement",
-                   command=lambda: (self.emu.set(find_emulator()), self.render())).pack(anchor="w")
+        self.head.configure(text="1. Émulateur (orbis_emu.exe)")
+        self.text("Vérifiez l'emplacement de l'exécutable orbis_emu.exe :")
+        self.path_row(self.emu_v, "exe")
 
     def p_storage(self) -> None:
-        self.header.configure(text="Stockage")
-        self.text("Choisis le dossier principal d'Orbis. Les sous-dossiers suivants y seront créés :")
-        for _, (sub, label, desc) in STORAGE_LAYOUT.items():
-            ttk.Label(self.body, text=f"   • {sub}\\  —  {label} : {desc}", style="Dim.TLabel").pack(anchor="w")
-        ttk.Label(self.body, text="", style="Card.TLabel").pack()
-        self.path_row(self.root_dir, "dir")
+        self.head.configure(text="2. Dossier de stockage")
+        self.text("Dossier utilisé pour les sauvegardes, le cache PKG, les modules et les journaux :")
+        self.path_row(self.root_v, "dir")
 
     def p_games(self) -> None:
-        self.header.configure(text="Tes jeux")
-        games = Path(self.root_dir.get()) / "games"
-        self.text(f"Mets tes jeux dans :\n   {games}\n\n"
-                  "Formats : dossier extrait (contenant eboot.bin) ou fichier .pkg (extrait automatiquement au "
-                  "premier lancement).\n\nTu as déjà un dossier de jeux ailleurs ? Ajoute-le ici (facultatif) :")
-        self.path_row(self.games_extra, "dir")
-        ttk.Button(self.body, text="Ouvrir le dossier games", command=lambda: open_in_explorer(games)).pack(
-            anchor="w", pady=10)
-
-    def p_modules(self) -> None:
-        self.header.configure(text="Modules système PS4 (facultatif)")
-        self.text("Certains jeux ont besoin des vraies librairies de la PS4 (ex : audio libSceNgs2). "
-                  "Elles viennent d'un dump de TA console et doivent être déchiffrées.\n\n"
-                  "Sélectionne simplement le dossier du dump : Orbis garde ce qui est utile et vérifie chaque fichier. "
-                  "Tu peux aussi le faire plus tard depuis la page « Modules système ».")
-        self._apply_storage()
-        ttk.Button(self.body, text="📁  Installer les modules maintenant…", style="Accent.TButton",
-                   command=self.app.install_sysmodules_dir).pack(anchor="w")
+        self.head.configure(text="3. Dossier de vos jeux (optionnel)")
+        self.text("Dossier contenant vos fichiers .pkg ou jeux extraits :")
+        self.path_row(self.games_v, "dir")
 
     def p_done(self) -> None:
-        self.header.configure(text="C'est prêt ✔")
-        self._apply_storage()
-        emu_ok = Path(self.emu.get()).is_file()
-        self.text("Récapitulatif :\n\n"
-                  f"   Émulateur : {'✔ ' + self.emu.get() if emu_ok else '✖ à configurer (Paramètres)'}\n"
-                  f"   Dossier Orbis : {self.root_dir.get()}\n"
-                  f"   Modules système : {'activés' if self.cfg['sysmodules'] else 'non installés (facultatif)'}\n\n"
-                  "Clique sur « Terminer » : la bibliothèque va se remplir. Double-clique sur un jeu pour y jouer !")
-
-    def _apply_storage(self) -> None:
-        self.cfg["emu_path"] = self.emu.get().strip()
-        self.cfg["storage_root"] = self.root_dir.get().strip()
-        for key in STORAGE_LAYOUT:
-            if not self.cfg[key]:
-                try:
-                    self.cfg.storage(key).mkdir(parents=True, exist_ok=True)
-                except OSError:
-                    pass
-        extra = self.games_extra.get().strip()
-        if extra and Path(extra).is_dir() and extra not in self.cfg["extra_game_dirs"]:
-            self.cfg["extra_game_dirs"].append(extra)
-        self.cfg.save()
+        self.head.configure(text="Configuration prête")
+        self.text("Cliquez sur « Terminer » pour ouvrir votre bibliothèque.")
 
     def finish(self) -> None:
-        self._apply_storage()
-        self.cfg["first_run_done"] = True
-        self.cfg.save()
-        self.app.emu_var.set(self.cfg["emu_path"])
-        self.app._update_emu_state()
+        self.app.cfg["emu_path"] = self.emu_v.get().strip()
+        self.app.cfg["storage_root"] = self.root_v.get().strip()
+        gd = self.games_v.get().strip()
+        if gd and gd not in self.app.cfg["extra_game_dirs"]:
+            self.app.cfg["extra_game_dirs"].append(gd)
+        self.app.cfg["first_run_done"] = True
+        self.app.cfg.save()
         self.win.destroy()
         self.app.scan_games()
 
 
 def main() -> None:
-    root = tk.Tk()
-    try:
-        root.tk.call("tk", "scaling", 1.25)
-    except tk.TclError:
-        pass
+    root = ctk.CTk()
     OrbisApp(root)
     root.mainloop()
 
