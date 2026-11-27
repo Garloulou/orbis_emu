@@ -25,7 +25,7 @@ namespace Kernel {
 namespace {
 
 // ID de l'application Discord "Orbis Emu" (https://discord.com/developers/applications)
-constexpr const char* kOrbisDiscordAppId = "1139939140494971051";
+constexpr const char* kOrbisDiscordAppId = "1575959766461718638";
 
 std::atomic<bool> g_running{false};
 std::thread g_thread;
@@ -168,26 +168,20 @@ static std::string url_encode(const std::string& s) {
     return out;
 }
 
-// Cherche la jaquette du jeu via l'API publique Steam Store (retourne une URL HTTPS valide pour Discord)
-static std::string fetch_cover_url(const std::string& title) {
-    if (title.empty() || title.rfind("PS4 ", 0) == 0) return "";
+static std::string http_get_https(const wchar_t* host, const std::string& path) {
     HINTERNET hSession = WinHttpOpen(L"OrbisEmu/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) return "";
     WinHttpSetTimeouts(hSession, 1500, 1500, 1500, 1500);
-
-    HINTERNET hConnect = WinHttpConnect(hSession, L"store.steampowered.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+    HINTERNET hConnect = WinHttpConnect(hSession, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
     if (!hConnect) { WinHttpCloseHandle(hSession); return ""; }
-
-    std::string path = "/api/storesearch/?term=" + url_encode(title) + "&l=english&cc=US";
     std::wstring wpath(path.begin(), path.end());
     HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", wpath.c_str(), nullptr,
                                             WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
-    std::string cover_url;
+    std::string body;
     if (hRequest) {
         if (WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, nullptr, 0, 0, 0) &&
             WinHttpReceiveResponse(hRequest, nullptr)) {
-            std::string body;
             DWORD avail = 0;
             while (WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0 && body.size() < 32768) {
                 std::string chunk(avail, '\0');
@@ -198,24 +192,50 @@ static std::string fetch_cover_url(const std::string& title) {
                     break;
                 }
             }
-            size_t id_pos = body.find("\"id\":");
-            if (id_pos != std::string::npos) {
-                id_pos += 5;
-                while (id_pos < body.size() && body[id_pos] == ' ') ++id_pos;
-                size_t id_end = id_pos;
-                while (id_end < body.size() && body[id_end] >= '0' && body[id_end] <= '9') ++id_end;
-                if (id_end > id_pos) {
-                    std::string app_id = body.substr(id_pos, id_end - id_pos);
-                    cover_url = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/" +
-                                app_id + "/header.jpg";
-                }
-            }
         }
         WinHttpCloseHandle(hRequest);
     }
     WinHttpCloseHandle(hConnect);
     WinHttpCloseHandle(hSession);
-    return cover_url;
+    return body;
+}
+
+// Cherche la jaquette du jeu via Steam Store, puis Wikipedia REST API pour les exclusivites PS4
+static std::string fetch_cover_url(const std::string& title) {
+    if (title.empty() || title.rfind("PS4 ", 0) == 0) return "";
+
+    std::string body = http_get_https(L"store.steampowered.com",
+                                      "/api/storesearch/?term=" + url_encode(title) + "&l=english&cc=US");
+    size_t id_pos = body.find("\"id\":");
+    if (id_pos != std::string::npos) {
+        id_pos += 5;
+        while (id_pos < body.size() && body[id_pos] == ' ') ++id_pos;
+        size_t id_end = id_pos;
+        while (id_end < body.size() && body[id_end] >= '0' && body[id_end] <= '9') ++id_end;
+        if (id_end > id_pos) {
+            return "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/" +
+                   body.substr(id_pos, id_end - id_pos) + "/header.jpg";
+        }
+    }
+
+    std::string wiki_title = title;
+    for (char& c : wiki_title) if (c == ' ') c = '_';
+    std::string wbody = http_get_https(L"en.wikipedia.org", "/api/rest_v1/page/summary/" + url_encode(wiki_title));
+    size_t th = wbody.find("\"thumbnail\":");
+    if (th != std::string::npos) {
+        size_t sp = wbody.find("\"source\":\"", th);
+        if (sp != std::string::npos) {
+            sp += 10;
+            size_t se = wbody.find('"', sp);
+            if (se != std::string::npos && se > sp) {
+                std::string u = wbody.substr(sp, se - sp);
+                size_t q = u.find('?');
+                if (q != std::string::npos) u.resize(q);
+                return u;
+            }
+        }
+    }
+    return "";
 }
 
 static bool write_ipc_frame(HANDLE pipe, uint32_t opcode, const std::string& json) {
