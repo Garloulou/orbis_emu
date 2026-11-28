@@ -69,6 +69,7 @@ add_executable(orbis_emu
     src/kernel/memory.cpp
     src/kernel/display.cpp
     src/kernel/d3d11_backend.cpp
+    src/kernel/d3d12_backend.cpp
     src/kernel/opengl_backend.cpp
     src/kernel/gnm.cpp
     src/kernel/gcn_vm.cpp
@@ -86,7 +87,7 @@ add_executable(orbis_emu
 target_include_directories(orbis_emu PRIVATE src)
 
 target_link_libraries(orbis_emu PRIVATE
-    user32 gdi32 winmm winhttp ws2_32 d3d11 dxgi d3dcompiler opengl32 mfplat mfuuid mfreadwrite ole32 windowscodecs shlwapi)
+    user32 gdi32 winmm winhttp ws2_32 d3d11 d3d12 dxgi d3dcompiler opengl32 mfplat mfuuid mfreadwrite ole32 windowscodecs shlwapi)
 
 if(MINGW AND ORBIS_STATIC_RUNTIME)
     target_link_options(orbis_emu PRIVATE -static -static-libgcc -static-libstdc++)

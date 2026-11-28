@@ -293,25 +293,21 @@ static int SYSV_ABI hle_sceAjmBatchJobRunBufferRa(void* batch, uint32_t instance
 
 static int SYSV_ABI hle_sceAjmBatchJobRunSplitBufferRa(void* batch, uint32_t instance, uint64_t flags,
                                                        const AjmBuffer* ins, uint64_t num_in,
-                                                       const AjmBuffer* outs, uint64_t num_out,
-                                                       void* sideband, uint64_t sideband_size, void** ret_addr) {
+                                                       const AjmBuffer* outs) {
     (void)batch; (void)instance; (void)flags;
-    uint64_t in_total = 0, out_total = 0;
-    for (uint64_t i = 0; i < num_in && ins; ++i) in_total += ins[i].size;
-    for (uint64_t i = 0; i < num_out && outs; ++i) out_total += outs[i].size;
-    ajm_fill_job(outs, num_out, in_total, sideband, sideband_size, out_total);
-    if (ret_addr) *ret_addr = sideband ? sideband : ajm_dummy();
+    // Note: l'ABI bridge ne transmet que 6 registres (args 7..10 sont sur la pile guest)
+    if (outs && num_in > 0 && ins) {
+        ajm_fill_job(outs, 1, ins[0].size, nullptr, 0, outs[0].size);
+    }
     return 0;
 }
 
 static int SYSV_ABI hle_sceAjmBatchJobControlBufferRa(void* batch, uint32_t instance, uint64_t flags,
-                                                      void* in, uint64_t in_size, void* sideband,
-                                                      uint64_t sideband_size, void** ret_addr) {
+                                                      void* in, uint64_t in_size, void* sideband) {
     (void)batch; (void)instance; (void)flags; (void)in; (void)in_size;
-    // Seul l'en-tete AjmSidebandResult { result, internal_result } est ecrit (OK) : remettre
-    // tout le tampon a zero faisait planter P4D (le reste appartient au jeu).
-    if (sideband && sideband_size >= 8 && sideband_size <= 4096) std::memset(sideband, 0, 8);
-    if (ret_addr) *ret_addr = sideband ? sideband : ajm_dummy();
+    // Note: l'ABI bridge ne transmet que 6 registres (arg 7/8 ne sont pas transmis : ecrire dans
+    // ret_addr ecrasait l'adresse de retour guest sur la pile / le code de eboot.bin !).
+    if (sideband) std::memset(sideband, 0, 8);
     return 0;
 }
 
