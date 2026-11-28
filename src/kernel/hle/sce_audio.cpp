@@ -361,9 +361,6 @@ void register_sce_audio(SyscallManager& mgr) {
     REG_HLE("sceAjmBatchWait", hle_sceAjmBatchWait);
     REG_HLE("sceAjmBatchCancel", hle_sceCommonStubZero);
     REG_HLE("sceAjmBatchJobControlBufferRa", hle_sceCommonStubZero); // (zero-fill du sideband : plante P4D)
-    REG_HLE("sceAvPlayerInit", hle_sceCommonStubZero);
-    REG_HLE("sceAvPlayerClose", hle_sceCommonStubZero);
-    REG_HLE("sceAvPlayerIsActive", hle_sceCommonStubZero);
 }
 
 } // namespace Kernel
