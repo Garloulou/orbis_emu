@@ -128,7 +128,7 @@ struct PsoKey {
     uint32_t write_mask = 0xF;
     uint32_t depth_en = 0, depth_write = 0, depth_func = D3D12_COMPARISON_FUNC_ALWAYS;
     uint32_t cull = D3D12_CULL_MODE_NONE, front_ccw = 0;
-    uint32_t pad[2] = {0, 0};
+    uint32_t stencil_ctl = 0, stencil_ops = 0;
 };
 static_assert(sizeof(PsoKey) == 80, "PsoKey ne doit pas contenir de padding implicite");
 struct PsoKeyHash { size_t operator()(const PsoKey& k) const { return static_cast<size_t>(fnv1a(&k, sizeof(k))); } };
@@ -696,12 +696,44 @@ struct D3D12Backend::Impl {
         d.DepthStencilState.DepthEnable = k.depth_en ? TRUE : FALSE;
         d.DepthStencilState.DepthWriteMask = k.depth_write ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
         d.DepthStencilState.DepthFunc = static_cast<D3D12_COMPARISON_FUNC>(k.depth_func);
-        d.DepthStencilState.StencilEnable = FALSE;
-        d.DepthStencilState.StencilReadMask = 0xFF;
-        d.DepthStencilState.StencilWriteMask = 0xFF;
-        const D3D12_DEPTH_STENCILOP_DESC sop = { D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS };
-        d.DepthStencilState.FrontFace = sop;
-        d.DepthStencilState.BackFace = sop;
+        auto map_sop = [](uint32_t op) -> D3D12_STENCIL_OP {
+            switch (op & 0xFu) {
+                case 1: return D3D12_STENCIL_OP_ZERO;
+                case 3: case 4: return D3D12_STENCIL_OP_REPLACE;
+                case 5: return D3D12_STENCIL_OP_INCR_SAT;
+                case 6: return D3D12_STENCIL_OP_DECR_SAT;
+                case 7: return D3D12_STENCIL_OP_INVERT;
+                case 8: return D3D12_STENCIL_OP_INCR;
+                case 9: return D3D12_STENCIL_OP_DECR;
+                default: return D3D12_STENCIL_OP_KEEP;
+            }
+        };
+        if (k.stencil_ctl & 1u) {
+            d.DepthStencilState.StencilEnable = TRUE;
+            d.DepthStencilState.StencilReadMask  = static_cast<UINT8>((k.stencil_ctl >> 8) & 0xFFu);
+            d.DepthStencilState.StencilWriteMask = static_cast<UINT8>((k.stencil_ctl >> 16) & 0xFFu);
+            const D3D12_COMPARISON_FUNC ff = static_cast<D3D12_COMPARISON_FUNC>(((k.stencil_ctl >> 2) & 7u) + 1u);
+            d.DepthStencilState.FrontFace.StencilFailOp      = map_sop(k.stencil_ops >> 0);
+            d.DepthStencilState.FrontFace.StencilPassOp      = map_sop(k.stencil_ops >> 4);
+            d.DepthStencilState.FrontFace.StencilDepthFailOp = map_sop(k.stencil_ops >> 8);
+            d.DepthStencilState.FrontFace.StencilFunc        = ff;
+            if (k.stencil_ctl & 2u) {
+                const D3D12_COMPARISON_FUNC bf = static_cast<D3D12_COMPARISON_FUNC>(((k.stencil_ctl >> 5) & 7u) + 1u);
+                d.DepthStencilState.BackFace.StencilFailOp      = map_sop(k.stencil_ops >> 12);
+                d.DepthStencilState.BackFace.StencilPassOp      = map_sop(k.stencil_ops >> 16);
+                d.DepthStencilState.BackFace.StencilDepthFailOp = map_sop(k.stencil_ops >> 20);
+                d.DepthStencilState.BackFace.StencilFunc        = bf;
+            } else {
+                d.DepthStencilState.BackFace = d.DepthStencilState.FrontFace;
+            }
+        } else {
+            d.DepthStencilState.StencilEnable = FALSE;
+            d.DepthStencilState.StencilReadMask = 0xFF;
+            d.DepthStencilState.StencilWriteMask = 0xFF;
+            const D3D12_DEPTH_STENCILOP_DESC sop = { D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS };
+            d.DepthStencilState.FrontFace = sop;
+            d.DepthStencilState.BackFace = sop;
+        }
 
         if (k.kind == 1) d.InputLayout = { kGcnLayout, static_cast<UINT>(sizeof(kGcnLayout) / sizeof(kGcnLayout[0])) };
         else             d.InputLayout = { kLegacyLayout, static_cast<UINT>(sizeof(kLegacyLayout) / sizeof(kLegacyLayout[0])) };
@@ -756,13 +788,15 @@ struct D3D12Backend::Impl {
     bool record_draw(const Target& tg, PsoKey key, const std::vector<uint8_t>& vs, const std::vector<uint8_t>& ps,
                      const void* vdata, UINT stride, UINT vcount, const void* cbdata, UINT cbbytes,
                      Tex12* const srvs[kTableSize], const UINT samps[kTableSize],
-                     const D3D12_VIEWPORT& vp, const D3D12_RECT& sc, const float blend_factor[4]) {
+                     const D3D12_VIEWPORT& vp, const D3D12_RECT& sc, const float blend_factor[4],
+                     uint8_t stencil_ref = 0) {
         key.rtv_fmt = static_cast<uint32_t>(tg.color->fmt);
         if (tg.has_dsv) {
             key.dsv_fmt = DXGI_FORMAT_D24_UNORM_S8_UINT;
         } else {
             key.dsv_fmt = DXGI_FORMAT_UNKNOWN;
             key.depth_en = 0; key.depth_write = 0; key.depth_func = D3D12_COMPARISON_FUNC_ALWAYS;
+            key.stencil_ctl = 0; key.stencil_ops = 0;
         }
         ID3D12PipelineState* pso = get_pso(key, vs, ps);
         if (!pso) return false;
@@ -830,7 +864,7 @@ struct D3D12Backend::Impl {
         list->RSSetViewports(1, &vp);
         list->RSSetScissorRects(1, &sc);
         list->OMSetBlendFactor(blend_factor);
-        list->OMSetStencilRef(0);
+        list->OMSetStencilRef(stencil_ref);
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         D3D12_VERTEX_BUFFER_VIEW vbv{};
         vbv.BufferLocation = vb_res->GetGPUVirtualAddress() + vb_off;
@@ -1341,6 +1375,9 @@ void D3D12Backend::set_render_target(uint64_t cb_base, uint32_t width, uint32_t 
         const uint32_t cfmt = (info >> 2) & 0x1FU, ntype = (info >> 8) & 0x7U;
         const bool is_float = (ntype == 7);
         switch (cfmt) {
+            case 0x01: want_fmt = DXGI_FORMAT_R8_UNORM; break;                                                     // 8
+            case 0x02: if (is_float) want_fmt = DXGI_FORMAT_R16_FLOAT; break;                                      // 16
+            case 0x03: want_fmt = DXGI_FORMAT_R8G8_UNORM; break;                                                   // 8_8
             case 0x0C: want_fmt = is_float ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R16G16B16A16_UNORM; break; // 16_16_16_16
             case 0x06: case 0x07: if (is_float) want_fmt = DXGI_FORMAT_R11G11B10_FLOAT; break;                     // 10_11_11 / 11_11_10
             case 0x0E: if (is_float) want_fmt = DXGI_FORMAT_R32G32B32A32_FLOAT; break;                             // 32_32_32_32
@@ -1515,7 +1552,7 @@ void D3D12Backend::draw_triangles(const D3D11Vertex* verts,
     }
     static const bool s_hle_lighting = []() {
         const char* e = std::getenv("ORBIS_HLE_LIGHTING");
-        return !e || *e != '0';
+        return e && *e != '0';
     }();
     if (s_hle_lighting) cb_flags |= CB_FLAG_HLE_LIGHTING;
     const uint32_t cb_data[4] = { has_tex_mode, cb_flags, dst_sel, yuv_matrix };
@@ -1699,12 +1736,23 @@ bool D3D12Backend::draw_gcn(const GcnVertex* verts, uint32_t vert_count, const G
     key.ps_key = p.prog->key;
     set_cull(key, p.cull_mode);
     set_depth(key, p.z_test_en, p.z_write_en, p.z_func);
+    uint8_t stencil_ref = 0;
+    if (p.db_depth_control & 1u) {
+        const uint32_t bf_en = (p.db_depth_control >> 7) & 1u;
+        const uint32_t fn_f  = (p.db_depth_control >> 8) & 7u;
+        const uint32_t fn_b  = (p.db_depth_control >> 20) & 7u;
+        const uint32_t rmask = (p.db_stencil_ref_mask >> 8) & 0xFFu;
+        const uint32_t wmask = (p.db_stencil_ref_mask >> 16) & 0xFFu;
+        stencil_ref = static_cast<uint8_t>(p.db_stencil_ref_mask & 0xFFu);
+        key.stencil_ctl = 1u | (bf_en << 1) | (fn_f << 2) | (fn_b << 5) | (rmask << 8) | (wmask << 16);
+        key.stencil_ops = p.db_stencil_control & 0x00FFFFFFu;
+    }
     const uint32_t cw = p.color_write_mask & 0xFu;
     key.write_mask = cw;
     if (cw != 0 && p.blend_en) set_blend_from_reg(key, p.blend0_reg ? p.blend0_reg : 0x00010504u, false);
     const float bf[4] = {1.0f, 1.0f, 1.0f, 1.0f};
 
-    if (!I.record_draw(tg, key, I.gcn_vs, ps, verts, sizeof(GcnVertex), vert_count, cb, kCbBytes, srvs, samps, vp, sc, bf))
+    if (!I.record_draw(tg, key, I.gcn_vs, ps, verts, sizeof(GcnVertex), vert_count, cb, kCbBytes, srvs, samps, vp, sc, bf, stencil_ref))
         return false;
     m_has_gpu_draws.store(true, std::memory_order_release);
     return true;
@@ -1730,8 +1778,9 @@ void D3D12Backend::present(uint32_t fps_x10) {
             I.last_fps_x10 = fps_x10;
             d3d_shared::render_fps_to_rgba(I.fps_buf.data(), 192, 36, fps_x10);
             ready = I.upload_sub(I.fps_tex, 0, reinterpret_cast<const uint8_t*>(I.fps_buf.data()), 192 * 4);
+            if (ready) I.transition(I.fps_tex, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         }
-        if (ready && I.fps_tex->state != D3D12_RESOURCE_STATE_COPY_DEST) {
+        if (ready) {
             const float x0 = -1.0f + (16.0f * 2.0f) / static_cast<float>(m_width);
             const float x1 = -1.0f + ((16.0f + 192.0f) * 2.0f) / static_cast<float>(m_width);
             const float y0 =  1.0f - (16.0f * 2.0f) / static_cast<float>(m_height);

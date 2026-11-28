@@ -1505,11 +1505,11 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
     const bool col_all_ok  = col_addr && col_nrec && range_ok(col_addr, col_stride, col_nrec, 4);
     const bool norm_all_ok = norm_addr && norm_nrec && range_ok(norm_addr, norm_stride, norm_nrec, 12);
 
-    auto compute_vert = [&](uint32_t v_idx, uint64_t& ok_cnt, uint64_t& fail_cnt) -> SimpleVert {
+    auto compute_vert = [&](uint32_t v_idx, uint64_t& ok_cnt, uint64_t& fail_cnt, uint32_t inst_id = 0) -> SimpleVert {
         SimpleVert sv{0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f};
         bool vm_ok = false;
         if (use_vs_vm) {
-            VsOutput vo = GcnVm::run_vertex_shader(m_state, vs_pc, v_idx, 0);
+            VsOutput vo = GcnVm::run_vertex_shader(m_state, vs_pc, v_idx, inst_id);
             if (std::isfinite(vo.pos[3]) && std::fabs(vo.pos[3]) > 1e-6f &&
                 !(vo.pos[0] == 0.0f && vo.pos[1] == 0.0f && vo.pos[2] == 0.0f && vo.pos[3] == 1.0f)) {
                 sv.x = vo.pos[0]; sv.y = vo.pos[1]; sv.z = vo.pos[2]; sv.w = vo.pos[3];
@@ -1619,11 +1619,12 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
         return sv;
     };
 
+    uint32_t cur_inst_id = 0;
     auto transform_vert = [&](uint32_t v_idx) -> SimpleVert {
         if (v_idx < s_vcache.size() && s_vstamp[v_idx] == s_draw_stamp) {
             return s_vcache[v_idx];
         }
-        return compute_vert(v_idx, s_rstats.vm_ok_verts, s_rstats.vm_fail_verts);
+        return compute_vert(v_idx, s_rstats.vm_ok_verts, s_rstats.vm_fail_verts, cur_inst_id);
     };
 
     if (use_vs_vm && index_count >= 256 && !s_vcache.empty()) {
@@ -1823,6 +1824,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 for (int d = 0; d < 4; ++d) { const int sl = prog->tex[t].ss_slot[d]; gp.ssharp[t][d] = (sl >= 0) ? s_slots[sl] : 0u; }
             }
             // Construction des sommets (position clip + attributs remappes par SPI_PS_INPUT_CNTL)
+            const uint32_t inst_count = std::min<uint32_t>(std::max<uint32_t>(m_state.num_instances, 1u), 4096u);
             static std::vector<GcnVertex> s_gv;
             s_gv.clear();
             bool params_ok = true;
@@ -1842,38 +1844,50 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                     }
                 }
             };
-            if (prim == 17) {
-                const uint32_t num_rects = std::min<uint32_t>(index_count / 3U, 1000000U);
-                for (uint32_t r = 0; r < num_rects && params_ok; ++r) {
-                    const uint32_t i0 = fetch_index(r * 3U), i1 = fetch_index(r * 3U + 1U), i2 = fetch_index(r * 3U + 2U);
-                    if (i0 >= vb_num_records || i1 >= vb_num_records || i2 >= vb_num_records) continue;
-                    GcnVertex v[3];
-                    make_vert(i0, v[0]); make_vert(i1, v[1]); make_vert(i2, v[2]);
-                    // Coin a angle droit (comme build_rect_quad), 4e sommet = b + c - a
-                    auto dotc = [&](int ia, int ib, int ic) {
-                        return std::fabs((v[ib].pos[0] - v[ia].pos[0]) * (v[ic].pos[0] - v[ia].pos[0]) +
-                                         (v[ib].pos[1] - v[ia].pos[1]) * (v[ic].pos[1] - v[ia].pos[1]));
-                    };
-                    const float d0 = dotc(0, 1, 2), d1 = dotc(1, 0, 2), d2 = dotc(2, 0, 1);
-                    int ai = 0, bi = 1, ci = 2;
-                    if (d1 <= d0 && d1 <= d2) { ai = 1; bi = 0; ci = 2; }
-                    else if (d2 < d0 && d2 < d1) { ai = 2; bi = 0; ci = 1; }
-                    GcnVertex v3;
-                    for (int k = 0; k < 4; ++k) v3.pos[k] = v[bi].pos[k] + v[ci].pos[k] - v[ai].pos[k];
-                    for (int n = 0; n < 8; ++n) for (int k = 0; k < 4; ++k) v3.attr[n][k] = v[bi].attr[n][k] + v[ci].attr[n][k] - v[ai].attr[n][k];
-                    s_gv.push_back(v[ai]); s_gv.push_back(v[bi]); s_gv.push_back(v[ci]);
-                    s_gv.push_back(v[bi]); s_gv.push_back(v3);    s_gv.push_back(v[ci]);
+            auto emit_gcn_instance = [&]() {
+                if (prim == 17) {
+                    const uint32_t num_rects = std::min<uint32_t>(index_count / 3U, 1000000U);
+                    for (uint32_t r = 0; r < num_rects && params_ok; ++r) {
+                        const uint32_t i0 = fetch_index(r * 3U), i1 = fetch_index(r * 3U + 1U), i2 = fetch_index(r * 3U + 2U);
+                        if (i0 >= vb_num_records || i1 >= vb_num_records || i2 >= vb_num_records) continue;
+                        GcnVertex v[3];
+                        make_vert(i0, v[0]); make_vert(i1, v[1]); make_vert(i2, v[2]);
+                        auto dotc = [&](int ia, int ib, int ic) {
+                            return std::fabs((v[ib].pos[0] - v[ia].pos[0]) * (v[ic].pos[0] - v[ia].pos[0]) +
+                                             (v[ib].pos[1] - v[ia].pos[1]) * (v[ic].pos[1] - v[ia].pos[1]));
+                        };
+                        const float d0 = dotc(0, 1, 2), d1 = dotc(1, 0, 2), d2 = dotc(2, 0, 1);
+                        int ai = 0, bi = 1, ci = 2;
+                        if (d1 <= d0 && d1 <= d2) { ai = 1; bi = 0; ci = 2; }
+                        else if (d2 < d0 && d2 < d1) { ai = 2; bi = 0; ci = 1; }
+                        GcnVertex v3;
+                        for (int k = 0; k < 4; ++k) v3.pos[k] = v[bi].pos[k] + v[ci].pos[k] - v[ai].pos[k];
+                        for (int n = 0; n < 8; ++n) for (int k = 0; k < 4; ++k) v3.attr[n][k] = v[bi].attr[n][k] + v[ci].attr[n][k] - v[ai].attr[n][k];
+                        s_gv.push_back(v[ai]); s_gv.push_back(v[bi]); s_gv.push_back(v[ci]);
+                        s_gv.push_back(v[bi]); s_gv.push_back(v3);    s_gv.push_back(v[ci]);
+                    }
+                } else {
+                    s_gv.reserve(s_gv.size() + static_cast<size_t>(num_tris) * 3U);
+                    for (uint32_t t = 0; t < num_tris && params_ok; ++t) {
+                        uint32_t i0 = 0, i1 = 0, i2 = 0;
+                        get_tri_indices(t, i0, i1, i2);
+                        if (i0 >= vb_num_records || i1 >= vb_num_records || i2 >= vb_num_records) continue;
+                        GcnVertex v[3];
+                        make_vert(i0, v[0]); make_vert(i1, v[1]); make_vert(i2, v[2]);
+                        s_gv.push_back(v[0]); s_gv.push_back(v[1]); s_gv.push_back(v[2]);
+                    }
                 }
-            } else {
-                s_gv.reserve(static_cast<size_t>(num_tris) * 3U);
-                for (uint32_t t = 0; t < num_tris && params_ok; ++t) {
-                    uint32_t i0 = 0, i1 = 0, i2 = 0;
-                    get_tri_indices(t, i0, i1, i2);
-                    if (i0 >= vb_num_records || i1 >= vb_num_records || i2 >= vb_num_records) continue;
-                    GcnVertex v[3];
-                    make_vert(i0, v[0]); make_vert(i1, v[1]); make_vert(i2, v[2]);
-                    s_gv.push_back(v[0]); s_gv.push_back(v[1]); s_gv.push_back(v[2]);
+            };
+            for (uint32_t inst = 0; inst < inst_count && params_ok; ++inst) {
+                cur_inst_id = inst;
+                if (inst > 0) {
+                    if (++s_draw_stamp == 0) {
+                        std::fill(s_vstamp.begin(), s_vstamp.end(), 0);
+                        std::fill(s_vparam_stamp.begin(), s_vparam_stamp.end(), 0);
+                        s_draw_stamp = 1;
+                    }
                 }
+                emit_gcn_instance();
             }
             if (params_ok && !s_gv.empty()) {
                 int sc_rect[4]{};
@@ -1903,6 +1917,9 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 gp.blend0_reg = blend0;
                 gp.cull_mode = m_state.context_regs[CTX_PA_SU_SC_MODE_CNTL] & 0x7U;
                 gp.viewport_rect = is_disp ? nullptr : vp_rect;
+                gp.db_depth_control = depth_ctl;
+                gp.db_stencil_control = m_state.context_regs[CTX_DB_STENCIL_CONTROL];
+                gp.db_stencil_ref_mask = m_state.context_regs[CTX_DB_STENCILREFMASK];
                 if (active_render_backend().draw_gcn(s_gv.data(), static_cast<uint32_t>(s_gv.size()), gp)) {
                     if (std::find(m_drawn_rts_this_submit.begin(), m_drawn_rts_this_submit.end(), cb0_base) ==
                         m_drawn_rts_this_submit.end()) {
@@ -1917,70 +1934,81 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
 
     // Fast-path GPU matériel Direct3D 11
     if (use_d3d) {
+        const uint32_t inst_count = std::min<uint32_t>(std::max<uint32_t>(m_state.num_instances, 1u), 4096u);
         static std::vector<D3D11Vertex> s_d3d_verts;
         s_d3d_verts.clear();
-        s_d3d_verts.reserve(static_cast<size_t>(num_tris) * 3U);
+        s_d3d_verts.reserve(static_cast<size_t>(num_tris) * 3U * inst_count);
 
         const float dr = base_r / 255.0f, dg = base_g / 255.0f, db = base_b / 255.0f;
-        if (prim == 17) {
-            const uint32_t num_rects = std::min<uint32_t>(index_count / 3U, 1000000U);
-            for (uint32_t r = 0; r < num_rects; ++r) {
-                uint32_t i0 = fetch_index(r * 3U + 0U);
-                uint32_t i1 = fetch_index(r * 3U + 1U);
-                uint32_t i2 = fetch_index(r * 3U + 2U);
-                if (i0 >= vb_num_records || i1 >= vb_num_records || i2 >= vb_num_records) continue;
-                SimpleVert a{}, b{}, c{}, v3{};
-                build_rect_quad(transform_vert(i0), transform_vert(i1), transform_vert(i2), a, b, c, v3);
-                if (m_has_const_ps_color) {
-                    for (SimpleVert* sv : {&a, &b, &c, &v3}) {
-                        sv->r = m_const_ps_color[0]; sv->g = m_const_ps_color[1];
-                        sv->b = m_const_ps_color[2]; sv->a = m_const_ps_color[3];
-                    }
+        for (uint32_t inst = 0; inst < inst_count; ++inst) {
+            cur_inst_id = inst;
+            if (inst > 0) {
+                if (++s_draw_stamp == 0) {
+                    std::fill(s_vstamp.begin(), s_vstamp.end(), 0);
+                    std::fill(s_vparam_stamp.begin(), s_vparam_stamp.end(), 0);
+                    s_draw_stamp = 1;
                 }
-                if (tsharp_ptr &&
-                    std::fabs(b.u - a.u) < 0.1f && std::fabs(c.u - a.u) < 0.1f &&
-                    std::fabs(b.v - a.v) < 0.1f && std::fabs(c.v - a.v) < 0.1f) {
-                    auto synth_uv = [](SimpleVert& sv) {
-                        if (std::fabs(sv.w) > 1e-6f) {
-                            sv.u = (sv.x / sv.w) * 0.5f + 0.5f;
-                            sv.v = 0.5f - (sv.y / sv.w) * 0.5f;
-                        }
-                    };
-                    synth_uv(a); synth_uv(b); synth_uv(c); synth_uv(v3);
-                }
-                if (gl_clip_z) {
-                    a.z = (a.z + a.w) * 0.5f; b.z = (b.z + b.w) * 0.5f;
-                    c.z = (c.z + c.w) * 0.5f; v3.z = (v3.z + v3.w) * 0.5f;
-                }
-                s_d3d_verts.push_back({a.x, a.y, a.z, a.w, a.u, a.v, a.r, a.g, a.b, a.a, 0.0f, 0.0f, 0.0f});
-                s_d3d_verts.push_back({b.x, b.y, b.z, b.w, b.u, b.v, b.r, b.g, b.b, b.a, 0.0f, 0.0f, 0.0f});
-                s_d3d_verts.push_back({c.x, c.y, c.z, c.w, c.u, c.v, c.r, c.g, c.b, c.a, 0.0f, 0.0f, 0.0f});
-                s_d3d_verts.push_back({b.x, b.y, b.z, b.w, b.u, b.v, b.r, b.g, b.b, b.a, 0.0f, 0.0f, 0.0f});
-                s_d3d_verts.push_back({v3.x, v3.y, v3.z, v3.w, v3.u, v3.v, v3.r, v3.g, v3.b, v3.a, 0.0f, 0.0f, 0.0f});
-                s_d3d_verts.push_back({c.x, c.y, c.z, c.w, c.u, c.v, c.r, c.g, c.b, c.a, 0.0f, 0.0f, 0.0f});
             }
-        } else {
-            for (uint32_t t = 0; t < num_tris; ++t) {
-                uint32_t i0 = 0, i1 = 0, i2 = 0;
-                get_tri_indices(t, i0, i1, i2);
-                if (i0 >= vb_num_records || i1 >= vb_num_records || i2 >= vb_num_records) continue;
+            if (prim == 17) {
+                const uint32_t num_rects = std::min<uint32_t>(index_count / 3U, 1000000U);
+                for (uint32_t r = 0; r < num_rects; ++r) {
+                    uint32_t i0 = fetch_index(r * 3U + 0U);
+                    uint32_t i1 = fetch_index(r * 3U + 1U);
+                    uint32_t i2 = fetch_index(r * 3U + 2U);
+                    if (i0 >= vb_num_records || i1 >= vb_num_records || i2 >= vb_num_records) continue;
+                    SimpleVert a{}, b{}, c{}, v3{};
+                    build_rect_quad(transform_vert(i0), transform_vert(i1), transform_vert(i2), a, b, c, v3);
+                    if (m_has_const_ps_color) {
+                        for (SimpleVert* sv : {&a, &b, &c, &v3}) {
+                            sv->r = m_const_ps_color[0]; sv->g = m_const_ps_color[1];
+                            sv->b = m_const_ps_color[2]; sv->a = m_const_ps_color[3];
+                        }
+                    }
+                    if (tsharp_ptr &&
+                        std::fabs(b.u - a.u) < 0.1f && std::fabs(c.u - a.u) < 0.1f &&
+                        std::fabs(b.v - a.v) < 0.1f && std::fabs(c.v - a.v) < 0.1f) {
+                        auto synth_uv = [](SimpleVert& sv) {
+                            if (std::fabs(sv.w) > 1e-6f) {
+                                sv.u = (sv.x / sv.w) * 0.5f + 0.5f;
+                                sv.v = 0.5f - (sv.y / sv.w) * 0.5f;
+                            }
+                        };
+                        synth_uv(a); synth_uv(b); synth_uv(c); synth_uv(v3);
+                    }
+                    if (gl_clip_z) {
+                        a.z = (a.z + a.w) * 0.5f; b.z = (b.z + b.w) * 0.5f;
+                        c.z = (c.z + c.w) * 0.5f; v3.z = (v3.z + v3.w) * 0.5f;
+                    }
+                    s_d3d_verts.push_back({a.x, a.y, a.z, a.w, a.u, a.v, a.r, a.g, a.b, a.a, 0.0f, 0.0f, 0.0f});
+                    s_d3d_verts.push_back({b.x, b.y, b.z, b.w, b.u, b.v, b.r, b.g, b.b, b.a, 0.0f, 0.0f, 0.0f});
+                    s_d3d_verts.push_back({c.x, c.y, c.z, c.w, c.u, c.v, c.r, c.g, c.b, c.a, 0.0f, 0.0f, 0.0f});
+                    s_d3d_verts.push_back({b.x, b.y, b.z, b.w, b.u, b.v, b.r, b.g, b.b, b.a, 0.0f, 0.0f, 0.0f});
+                    s_d3d_verts.push_back({v3.x, v3.y, v3.z, v3.w, v3.u, v3.v, v3.r, v3.g, v3.b, v3.a, 0.0f, 0.0f, 0.0f});
+                    s_d3d_verts.push_back({c.x, c.y, c.z, c.w, c.u, c.v, c.r, c.g, c.b, c.a, 0.0f, 0.0f, 0.0f});
+                }
+            } else {
+                for (uint32_t t = 0; t < num_tris; ++t) {
+                    uint32_t i0 = 0, i1 = 0, i2 = 0;
+                    get_tri_indices(t, i0, i1, i2);
+                    if (i0 >= vb_num_records || i1 >= vb_num_records || i2 >= vb_num_records) continue;
 
-                SimpleVert v0 = transform_vert(i0);
-                SimpleVert v1 = transform_vert(i1);
-                SimpleVert v2 = transform_vert(i2);
-                if (gl_clip_z) {
-                    v0.z = (v0.z + v0.w) * 0.5f;
-                    v1.z = (v1.z + v1.w) * 0.5f;
-                    v2.z = (v2.z + v2.w) * 0.5f;
+                    SimpleVert v0 = transform_vert(i0);
+                    SimpleVert v1 = transform_vert(i1);
+                    SimpleVert v2 = transform_vert(i2);
+                    if (gl_clip_z) {
+                        v0.z = (v0.z + v0.w) * 0.5f;
+                        v1.z = (v1.z + v1.w) * 0.5f;
+                        v2.z = (v2.z + v2.w) * 0.5f;
+                    }
+                    if (!tsharp_ptr) {
+                        v0.r *= dr; v0.g *= dg; v0.b *= db;
+                        v1.r *= dr; v1.g *= dg; v1.b *= db;
+                        v2.r *= dr; v2.g *= dg; v2.b *= db;
+                    }
+                    s_d3d_verts.push_back({v0.x, v0.y, v0.z, v0.w, v0.u, v0.v, v0.r, v0.g, v0.b, v0.a, v0.nx, v0.ny, v0.nz});
+                    s_d3d_verts.push_back({v1.x, v1.y, v1.z, v1.w, v1.u, v1.v, v1.r, v1.g, v1.b, v1.a, v1.nx, v1.ny, v1.nz});
+                    s_d3d_verts.push_back({v2.x, v2.y, v2.z, v2.w, v2.u, v2.v, v2.r, v2.g, v2.b, v2.a, v2.nx, v2.ny, v2.nz});
                 }
-                if (!tsharp_ptr) {
-                    v0.r *= dr; v0.g *= dg; v0.b *= db;
-                    v1.r *= dr; v1.g *= dg; v1.b *= db;
-                    v2.r *= dr; v2.g *= dg; v2.b *= db;
-                }
-                s_d3d_verts.push_back({v0.x, v0.y, v0.z, v0.w, v0.u, v0.v, v0.r, v0.g, v0.b, v0.a, v0.nx, v0.ny, v0.nz});
-                s_d3d_verts.push_back({v1.x, v1.y, v1.z, v1.w, v1.u, v1.v, v1.r, v1.g, v1.b, v1.a, v1.nx, v1.ny, v1.nz});
-                s_d3d_verts.push_back({v2.x, v2.y, v2.z, v2.w, v2.u, v2.v, v2.r, v2.g, v2.b, v2.a, v2.nx, v2.ny, v2.nz});
             }
         }
         if (log_this_frame) {

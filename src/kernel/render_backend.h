@@ -39,6 +39,9 @@ struct GcnDrawParams {
     uint32_t     blend0_reg = 0;
     uint32_t     cull_mode = 0;
     const float* viewport_rect = nullptr;
+    uint32_t     db_depth_control = 0;
+    uint32_t     db_stencil_control = 0;
+    uint32_t     db_stencil_ref_mask = 0x00FFFF00u;
 };
 
 class IRenderBackend {

@@ -3,6 +3,7 @@
 // =========================================================================
 
 #include "kernel/hle/hle_internal.h"
+#include <unordered_map>
 
 namespace Kernel {
 
@@ -13,6 +14,7 @@ struct HostEqueueObj {
     std::mutex mtx;
     std::condition_variable cv;
     std::vector<SceKernelEvent> events;
+    std::unordered_map<int, bool> user_events; // id -> edge_triggered
     bool is_flip_eq = false;
 };
 static std::unordered_map<int64_t, std::shared_ptr<HostEqueueObj>> g_eq_map;
@@ -39,6 +41,10 @@ void SyscallManager::trigger_equeue_event(int32_t eq_handle, uint64_t ident, int
 }
 
 static int SYSV_ABI hle_sceKernelCreateEqueue(void* outEq, const char* name) {
+    if (!outEq) {
+        HLE_ERR("Equeue", "sceKernelCreateEqueue outEq == nullptr");
+        return -0x7FFDFFEA;
+    }
     int64_t id = g_next_eq_id.fetch_add(1);
     auto obj = std::make_shared<HostEqueueObj>();
     if (name && (std::string(name).find("flip") != std::string::npos || std::string(name).find("EOP") != std::string::npos)) {
@@ -48,14 +54,17 @@ static int SYSV_ABI hle_sceKernelCreateEqueue(void* outEq, const char* name) {
         std::lock_guard<std::mutex> lock(g_sync_map_mutex);
         g_eq_map[id] = std::move(obj);
     }
-    if (outEq) *reinterpret_cast<uint64_t*>(outEq) = static_cast<uint64_t>(id);
+    *reinterpret_cast<uint64_t*>(outEq) = static_cast<uint64_t>(id);
     std::cout << "[HLE - sceKernelCreateEqueue] File creee (" << (name ? name : "eq") << ") id=0x" << std::hex << id << std::dec << "\n";
     return 0;
 }
 
 static int SYSV_ABI hle_sceKernelDeleteEqueue(int eq) {
     std::lock_guard<std::mutex> lock(g_sync_map_mutex);
-    g_eq_map.erase(eq);
+    if (g_eq_map.erase(eq) == 0) {
+        HLE_ERR("Equeue", "sceKernelDeleteEqueue id invalide 0x" << std::hex << eq << std::dec);
+        return -0x7FFDFFF7; // EBADF
+    }
     return 0;
 }
 
@@ -69,8 +78,9 @@ static int SYSV_ABI hle_sceKernelWaitEqueue(int eq, SceKernelEvent* ev, int num,
         if (it != g_eq_map.end()) obj = it->second;
     }
     if (!obj) {
-        if (out) *out = 1;
-        return 0;
+        HLE_ERR("Equeue", "sceKernelWaitEqueue handle invalide 0x" << std::hex << eq << std::dec);
+        if (out) *out = 0;
+        return -0x7FFDFFF7; // EBADF
     }
 
     auto deadline = timeoutUs
@@ -148,11 +158,92 @@ static int SYSV_ABI hle_sceKernelPollEqueue(int eq, SceKernelEvent* ev, int num,
     return 0;
 }
 
-static int SYSV_ABI hle_sceKernelAddUserEvent(int eq, int id) { (void)eq; (void)id; return 0; }
-static int SYSV_ABI hle_sceKernelAddUserEventEdge(int eq, int id) { (void)eq; (void)id; return 0; }
-static int SYSV_ABI hle_sceKernelDeleteUserEvent(int eq, int id) { (void)eq; (void)id; return 0; }
+static int add_user_event_impl(int eq, int id, bool edge) {
+    std::shared_ptr<HostEqueueObj> obj;
+    {
+        std::lock_guard<std::mutex> lock(g_sync_map_mutex);
+        auto it = g_eq_map.find(eq);
+        if (it != g_eq_map.end()) obj = it->second;
+    }
+    if (!obj) {
+        HLE_ERR("sceKernelAddUserEvent", "equeue invalide " << eq);
+        return -0x7FFDFFF7; // EBADF
+    }
+    std::lock_guard<std::mutex> lk(obj->mtx);
+    if (obj->user_events.count(id)) {
+        HLE_DBG("sceKernelAddUserEvent", "user event " << id << " deja present sur eq=" << eq);
+        return -0x7FFDFFEF; // EEXIST
+    }
+    obj->user_events[id] = edge;
+    return 0;
+}
+
+static int SYSV_ABI hle_sceKernelAddUserEvent(int eq, int id) {
+    return add_user_event_impl(eq, id, false);
+}
+static int SYSV_ABI hle_sceKernelAddUserEventEdge(int eq, int id) {
+    return add_user_event_impl(eq, id, true);
+}
+static int SYSV_ABI hle_sceKernelDeleteUserEvent(int eq, int id) {
+    std::shared_ptr<HostEqueueObj> obj;
+    {
+        std::lock_guard<std::mutex> lock(g_sync_map_mutex);
+        auto it = g_eq_map.find(eq);
+        if (it != g_eq_map.end()) obj = it->second;
+    }
+    if (!obj) {
+        HLE_ERR("sceKernelDeleteUserEvent", "equeue invalide " << eq);
+        return -0x7FFDFFF7; // EBADF
+    }
+    std::lock_guard<std::mutex> lk(obj->mtx);
+    if (obj->user_events.erase(id) == 0) {
+        HLE_DBG("sceKernelDeleteUserEvent", "user event " << id << " introuvable sur eq=" << eq);
+        return -0x7FFDFFFE; // ENOENT
+    }
+    for (auto it = obj->events.begin(); it != obj->events.end(); ) {
+        if (it->ident == static_cast<uint64_t>(id) && it->filter == -0x20) {
+            it = obj->events.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    return 0;
+}
 static int SYSV_ABI hle_sceKernelTriggerUserEvent(int eq, int id, void* udata) {
-    SyscallManager::trigger_equeue_event(eq, static_cast<uint64_t>(id), -0x20, 0, udata);
+    std::shared_ptr<HostEqueueObj> obj;
+    {
+        std::lock_guard<std::mutex> lock(g_sync_map_mutex);
+        auto it = g_eq_map.find(eq);
+        if (it != g_eq_map.end()) obj = it->second;
+    }
+    if (!obj) {
+        HLE_ERR("sceKernelTriggerUserEvent", "equeue invalide " << eq);
+        return -0x7FFDFFF7; // EBADF
+    }
+    std::lock_guard<std::mutex> lk(obj->mtx);
+    auto u_it = obj->user_events.find(id);
+    if (u_it == obj->user_events.end()) {
+        HLE_DBG("sceKernelTriggerUserEvent", "user event " << id << " non enregistre sur eq=" << eq);
+        return -0x7FFDFFFE; // ENOENT
+    }
+    if (u_it->second) { // edge-triggered : coalesce si deja en attente
+        for (auto& ev : obj->events) {
+            if (ev.ident == static_cast<uint64_t>(id) && ev.filter == -0x20) {
+                ev.udata = udata;
+                obj->cv.notify_all();
+                return 0;
+            }
+        }
+    }
+    SceKernelEvent ev{};
+    ev.ident = static_cast<uint64_t>(id);
+    ev.filter = -0x20;
+    ev.flags = 0;
+    ev.fflags = 0;
+    ev.data = 0;
+    ev.udata = udata;
+    obj->events.push_back(ev);
+    obj->cv.notify_all();
     return 0;
 }
 static void* SYSV_ABI hle_sceKernelGetEventUserData(const SceKernelEvent* ev) { return ev ? ev->udata : nullptr; }

@@ -3,33 +3,120 @@
 // =========================================================================
 
 #include "kernel/hle/hle_internal.h"
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <array>
 
 namespace Kernel {
+
+namespace {
+struct XInputGamepad {
+    uint16_t wButtons;
+    uint8_t  bLeftTrigger;
+    uint8_t  bRightTrigger;
+    int16_t  sThumbLX;
+    int16_t  sThumbLY;
+    int16_t  sThumbRX;
+    int16_t  sThumbRY;
+};
+struct XInputState {
+    uint32_t      dwPacketNumber;
+    XInputGamepad Gamepad;
+};
+struct XInputVibration {
+    uint16_t wLeftMotorSpeed;
+    uint16_t wRightMotorSpeed;
+};
+using PFN_XInputGetState = uint32_t(WINAPI*)(uint32_t dwUserIndex, XInputState* pState);
+using PFN_XInputSetState = uint32_t(WINAPI*)(uint32_t dwUserIndex, XInputVibration* pVibration);
+
+struct XInputApi {
+    PFN_XInputGetState get_state = nullptr;
+    PFN_XInputSetState set_state = nullptr;
+    XInputApi() {
+        HMODULE mod = LoadLibraryA("xinput1_4.dll");
+        if (!mod) mod = LoadLibraryA("xinput9_1_0.dll");
+        if (mod) {
+            get_state = reinterpret_cast<PFN_XInputGetState>(GetProcAddress(mod, "XInputGetState"));
+            set_state = reinterpret_cast<PFN_XInputSetState>(GetProcAddress(mod, "XInputSetState"));
+        }
+    }
+};
+static XInputApi& xinput_api() {
+    static XInputApi api;
+    return api;
+}
+
+static bool is_xinput_connected(uint32_t port) {
+    auto fn = xinput_api().get_state;
+    if (!fn) return false;
+    XInputState st{};
+    return fn(port, &st) == 0; // ERROR_SUCCESS
+}
+
+struct ScePadVibrationParam {
+    uint8_t largeMotor;
+    uint8_t smallMotor;
+};
+struct ScePadLightBarParam {
+    uint8_t r, g, b, reserve;
+};
+
+static constexpr int MAX_PAD_PORTS = 4;
+static std::mutex g_pad_mtx;
+static std::array<bool, MAX_PAD_PORTS> g_pad_opened{};
+static std::array<int32_t, MAX_PAD_PORTS> g_pad_user_id{0x10000001, 0x10000002, 0x10000003, 0x10000004};
+static std::array<ScePadLightBarParam, MAX_PAD_PORTS> g_pad_lightbar{{{0, 0, 255, 0}, {255, 0, 0, 0}, {0, 255, 0, 0}, {255, 0, 255, 0}}};
+
+static int pad_index_from_handle(int32_t handle) {
+    if (handle >= 0x100 && handle < 0x100 + MAX_PAD_PORTS) return handle - 0x100;
+    return -1;
+}
+} // namespace
 
 static int SYSV_ABI hle_scePadInit() {
     std::cout << "[HLE - scePadInit] DualShock 4 initialise.\n";
     return 0;
 }
-static bool g_pad_opened = false;
 
 static int SYSV_ABI hle_scePadOpen(int32_t userId, int32_t type, int32_t index, const void* pParam) {
-    (void)userId; (void)type; (void)pParam;
-    if (index > 0) {
+    (void)type; (void)pParam;
+    if (index < 0 || index >= MAX_PAD_PORTS) {
+        return static_cast<int>(0x80920001); // SCE_PAD_ERROR_INVALID_ARG
+    }
+    if (index > 0 && !is_xinput_connected(static_cast<uint32_t>(index))) {
         return static_cast<int>(0x80920007); // SCE_PAD_ERROR_DEVICE_NOT_CONNECTED
+    }
+    std::lock_guard<std::mutex> lock(g_pad_mtx);
+    if (userId != 0 && userId != -1) {
+        g_pad_user_id[index] = userId;
     }
     // Beaucoup de jeux (Unity/Mono) ouvrent la manette plusieurs fois : on renvoie le meme
     // handle au lieu d'une erreur ALREADY_OPENED qui laissait le jeu sans controle.
-    if (g_pad_opened) {
-        return 0x100;
+    if (g_pad_opened[index]) {
+        return 0x100 + index;
     }
-    g_pad_opened = true;
-    std::cout << "[HLE - scePadOpen] Manette ouverte (handle=0x100).\n";
-    return 0x100;
+    g_pad_opened[index] = true;
+    std::cout << "[HLE - scePadOpen] Manette " << index << " ouverte (handle=0x"
+              << std::hex << (0x100 + index) << std::dec << ").\n";
+    return 0x100 + index;
 }
 
 static int SYSV_ABI hle_scePadClose(int32_t handle) {
-    (void)handle;
-    g_pad_opened = false;
+    int idx = pad_index_from_handle(handle);
+    if (idx < 0) {
+        return static_cast<int>(0x80920002); // SCE_PAD_ERROR_INVALID_HANDLE
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_pad_mtx);
+        g_pad_opened[idx] = false;
+    }
+    if (auto fn = xinput_api().set_state) {
+        XInputVibration vib{0, 0};
+        fn(static_cast<uint32_t>(idx), &vib);
+    }
     return 0;
 }
 
@@ -76,8 +163,43 @@ static void write_safe_ps4_pad_data(ScePadData* guest_pData, const ScePadData& h
 
 // Etat courant de la manette hote (XInput / clavier) + injection ORBIS_AUTO_PAD.
 // Commun a scePadReadState et scePadRead (avant, scePadRead ignorait ORBIS_AUTO_PAD).
-static void read_host_pad(ScePadData& host_pad) {
-    DisplayManager::instance().get_pad_data(&host_pad);
+static void read_host_pad(ScePadData& host_pad, int port = 0) {
+    if (port == 0) {
+        DisplayManager::instance().get_pad_data(&host_pad);
+    } else {
+        std::memset(&host_pad, 0, sizeof(host_pad));
+        auto* bytes = reinterpret_cast<uint8_t*>(&host_pad);
+        bytes[4] = 128; bytes[5] = 128; bytes[6] = 128; bytes[7] = 128;
+        XInputState st{};
+        if (auto fn = xinput_api().get_state; fn && fn(static_cast<uint32_t>(port), &st) == 0) {
+            uint32_t btns = 0;
+            uint16_t xb = st.Gamepad.wButtons;
+            if (xb & 0x0001) btns |= 0x00000010U; // UP
+            if (xb & 0x0002) btns |= 0x00000040U; // DOWN
+            if (xb & 0x0004) btns |= 0x00000080U; // LEFT
+            if (xb & 0x0008) btns |= 0x00000020U; // RIGHT
+            if (xb & 0x0010) btns |= 0x00000008U; // OPTIONS (Start)
+            if (xb & 0x0020) btns |= 0x00100000U; // TOUCH_PAD (Back)
+            if (xb & 0x0040) btns |= 0x00000002U; // L3
+            if (xb & 0x0080) btns |= 0x00000004U; // R3
+            if (xb & 0x0100) btns |= 0x00000400U; // L1
+            if (xb & 0x0200) btns |= 0x00000800U; // R1
+            if (xb & 0x1000) btns |= 0x00004000U; // CROSS (A)
+            if (xb & 0x2000) btns |= 0x00002000U; // CIRCLE (B)
+            if (xb & 0x4000) btns |= 0x00008000U; // SQUARE (X)
+            if (xb & 0x8000) btns |= 0x00001000U; // TRIANGLE (Y)
+            if (st.Gamepad.bLeftTrigger > 30)  btns |= 0x00000100U; // L2
+            if (st.Gamepad.bRightTrigger > 30) btns |= 0x00000200U; // R2
+            std::memcpy(bytes, &btns, sizeof(uint32_t));
+            bytes[4] = static_cast<uint8_t>((static_cast<int32_t>(st.Gamepad.sThumbLX) + 32768) >> 8);
+            bytes[5] = static_cast<uint8_t>(255 - ((static_cast<int32_t>(st.Gamepad.sThumbLY) + 32768) >> 8));
+            bytes[6] = static_cast<uint8_t>((static_cast<int32_t>(st.Gamepad.sThumbRX) + 32768) >> 8);
+            bytes[7] = static_cast<uint8_t>(255 - ((static_cast<int32_t>(st.Gamepad.sThumbRY) + 32768) >> 8));
+            bytes[8] = st.Gamepad.bLeftTrigger;
+            bytes[9] = st.Gamepad.bRightTrigger;
+        }
+        return;
+    }
 
     // ORBIS_AUTO_PAD est parse UNE seule fois (getenv + parsing a chaque lecture de pad
     // etait couteux : plusieurs centaines d'appels par seconde).
@@ -131,32 +253,41 @@ static void read_host_pad(ScePadData& host_pad) {
 }
 
 static int SYSV_ABI hle_scePadReadState(int32_t handle, ScePadData* pData) {
-    (void)handle;
+    int idx = pad_index_from_handle(handle);
+    if (idx < 0) {
+        return static_cast<int>(0x80920002); // SCE_PAD_ERROR_INVALID_HANDLE
+    }
     static std::atomic<bool> s_logged{false};
     if (!s_logged.exchange(true)) std::cout << "[HLE - scePadReadState] Premier appel (handle=0x" << std::hex << handle << std::dec << ")\n";
     if (!pData) {
         return static_cast<int>(0x80920001); // SCE_PAD_ERROR_INVALID_ARG
     }
     ScePadData host_pad{};
-    read_host_pad(host_pad);
+    read_host_pad(host_pad, idx);
     write_safe_ps4_pad_data(pData, host_pad);
     return 0;
 }
 
 static int SYSV_ABI hle_scePadRead(int32_t handle, ScePadData* pData, int32_t num) {
-    (void)handle;
+    int idx = pad_index_from_handle(handle);
+    if (idx < 0) {
+        return static_cast<int>(0x80920002); // SCE_PAD_ERROR_INVALID_HANDLE
+    }
     static std::atomic<bool> s_logged{false};
     if (!s_logged.exchange(true)) std::cout << "[HLE - scePadRead] Premier appel (handle=0x" << std::hex << handle << std::dec << ")\n";
     if (!pData || num <= 0) {
         return 0;
     }
     ScePadData host_pad{};
-    read_host_pad(host_pad);
+    read_host_pad(host_pad, idx);
     write_safe_ps4_pad_data(&pData[0], host_pad);
     return 1; // 1 echantillon lu
 }
 static int SYSV_ABI hle_scePadGetControllerInformation(int32_t handle, void* info) {
-    (void)handle;
+    int idx = pad_index_from_handle(handle);
+    if (idx < 0) {
+        return static_cast<int>(0x80920002); // SCE_PAD_ERROR_INVALID_HANDLE
+    }
     if (!info) {
         return static_cast<int>(0x80920001); // SCE_PAD_ERROR_INVALID_ARG
     }
@@ -177,22 +308,33 @@ static int SYSV_ABI hle_scePadGetControllerInformation(int32_t handle, void* inf
     bytes[0x08] = 13; // deadZoneLeft
     bytes[0x09] = 13; // deadZoneRight
 
+    bool conn = (idx == 0) || is_xinput_connected(static_cast<uint32_t>(idx));
+    uint8_t count = 1;
+    for (int p = 1; p < MAX_PAD_PORTS; ++p) {
+        if (is_xinput_connected(static_cast<uint32_t>(p))) ++count;
+    }
+
     // Layout SDK : touchPadInfo (8) | stickInfo (2) | connectionType @0x0A | connectedCount @0x0B |
-    // connected @0x0C | (pad) | deviceClass @0x10. Avant, ces champs etaient decales de 2 octets :
-    // "connected" lisait 0 -> les jeux (GameMaker / Undertale...) croyaient la manette debranchee.
+    // connected @0x0C | (pad) | deviceClass @0x10.
     bytes[0x0A] = 0; // connectionType = LOCAL
-    bytes[0x0B] = 1; // connectedCount
-    bytes[0x0C] = 1; // connected = true
+    bytes[0x0B] = count; // connectedCount
+    bytes[0x0C] = conn ? 1 : 0; // connected
     // deviceClass (0x10..0x13) = 0 (STANDARD, deja a 0 via memset)
 
     return 0;
 }
 
 static int SYSV_ABI hle_scePadGetHandle(int32_t userId, int32_t type, int32_t index) {
-    (void)userId; (void)type; (void)index;
+    (void)userId; (void)type;
+    if (index < 0 || index >= MAX_PAD_PORTS) {
+        return static_cast<int>(0x80920001); // SCE_PAD_ERROR_INVALID_ARG
+    }
+    if (index > 0 && !is_xinput_connected(static_cast<uint32_t>(index))) {
+        return static_cast<int>(0x80920007); // SCE_PAD_ERROR_DEVICE_NOT_CONNECTED
+    }
     static std::atomic<bool> s_logged{false};
-    if (!s_logged.exchange(true)) std::cout << "[HLE - scePadGetHandle] userId=0x" << std::hex << userId << std::dec << " -> 0x100\n";
-    return 0x100; // Meme handle que hle_scePadOpen
+    if (!s_logged.exchange(true)) std::cout << "[HLE - scePadGetHandle] userId=0x" << std::hex << userId << std::dec << " -> 0x" << std::hex << (0x100 + index) << std::dec << "\n";
+    return 0x100 + index;
 }
 
 static int SYSV_ABI hle_scePadOpenExt(int32_t userId, int32_t type, int32_t index, const void* pParam) {
@@ -210,8 +352,44 @@ static int SYSV_ABI hle_scePadReadStateExt(int32_t handle, ScePadData* pData, vo
 }
 
 static int SYSV_ABI hle_scePadGetUserId(int32_t handle, int32_t* pUserId) {
-    (void)handle;
-    if (pUserId) *pUserId = 0x10000001;
+    int idx = pad_index_from_handle(handle);
+    if (idx < 0) return static_cast<int>(0x80920002);
+    if (!pUserId) return static_cast<int>(0x80920001);
+    std::lock_guard<std::mutex> lock(g_pad_mtx);
+    *pUserId = g_pad_user_id[idx];
+    return 0;
+}
+
+static int SYSV_ABI hle_scePadSetVibration(int32_t handle, const ScePadVibrationParam* pParam) {
+    int idx = pad_index_from_handle(handle);
+    if (idx < 0) return static_cast<int>(0x80920002); // SCE_PAD_ERROR_INVALID_HANDLE
+    if (!pParam) return static_cast<int>(0x80920001); // SCE_PAD_ERROR_INVALID_ARG
+    if (auto fn = xinput_api().set_state) {
+        XInputVibration vib{};
+        vib.wLeftMotorSpeed = static_cast<uint16_t>(pParam->largeMotor) * 257U;
+        vib.wRightMotorSpeed = static_cast<uint16_t>(pParam->smallMotor) * 257U;
+        fn(static_cast<uint32_t>(idx), &vib);
+    }
+    return 0;
+}
+
+static int SYSV_ABI hle_scePadSetLightBar(int32_t handle, const ScePadLightBarParam* pParam) {
+    int idx = pad_index_from_handle(handle);
+    if (idx < 0) return static_cast<int>(0x80920002);
+    if (!pParam) return static_cast<int>(0x80920001);
+    std::lock_guard<std::mutex> lock(g_pad_mtx);
+    g_pad_lightbar[idx] = *pParam;
+    return 0;
+}
+
+static int SYSV_ABI hle_scePadResetLightBar(int32_t handle) {
+    int idx = pad_index_from_handle(handle);
+    if (idx < 0) return static_cast<int>(0x80920002);
+    static constexpr ScePadLightBarParam defaults[MAX_PAD_PORTS] = {
+        {0, 0, 255, 0}, {255, 0, 0, 0}, {0, 255, 0, 0}, {255, 0, 255, 0}
+    };
+    std::lock_guard<std::mutex> lock(g_pad_mtx);
+    g_pad_lightbar[idx] = defaults[idx];
     return 0;
 }
 
@@ -248,12 +426,12 @@ void register_sce_pad(SyscallManager& mgr) {
     REG_HLE("scePadDeviceClassGetExtendedInformation", hle_sceCommonStubZero);
     REG_HLE("scePadDeviceClassParseData", hle_sceCommonStubZero);
     REG_HLE("scePadResetOrientation", hle_sceCommonStubZero);
-    REG_HLE("scePadResetLightBar", hle_sceCommonStubZero);
+    REG_HLE("scePadResetLightBar", hle_scePadResetLightBar);
     REG_HLE("scePadSetAngularVelocityDeadbandState", hle_sceCommonStubZero);
-    REG_HLE("scePadSetLightBar", hle_sceCommonStubZero);
+    REG_HLE("scePadSetLightBar", hle_scePadSetLightBar);
     REG_HLE("scePadSetMotionSensorState", hle_sceCommonStubZero);
     REG_HLE("scePadSetTiltCorrectionState", hle_sceCommonStubZero);
-    REG_HLE("scePadSetVibration", hle_sceCommonStubZero);
+    REG_HLE("scePadSetVibration", hle_scePadSetVibration);
     REG_HLE("scePadSetProcessFocus", hle_sceCommonStubZero);
     REG_HLE("scePadSetProcessPrivilege", hle_sceCommonStubZero);
     REG_HLE("scePadEnableAutoDetect", hle_sceCommonStubZero);

@@ -11,15 +11,18 @@ static int SYSV_ABI hle_sceSystemServiceHideSplashScreen() {
     return 0;
 }
 static int SYSV_ABI hle_sceSystemServiceGetStatus(void* status) {
-    if (status) std::memset(status, 0, 16);
+    if (!status) return -0x7F5EFFFE;
+    std::memset(status, 0, 16);
     return 0;
 }
 static int SYSV_ABI hle_sceSystemServiceReceiveEvent(void* ev) {
-    if (ev) std::memset(ev, 0, 8192);
+    if (!ev) return -0x7F5EFFFE;
+    std::memset(ev, 0, 8192);
     return -0x7F5EFFFB; // SCE_SYSTEM_SERVICE_ERROR_NO_EVENT (0x80A10005)
 }
 static int SYSV_ABI hle_sceSystemServiceGetDisplaySafeAreaInfo(float* info) {
-    if (info) *info = 1.0f;
+    if (!info) return -0x7F5EFFFE;
+    *info = 1.0f;
     return 0;
 }
 static int SYSV_ABI hle_sceSystemServiceParamGetInt(int paramId, int32_t* val) {

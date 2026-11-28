@@ -283,6 +283,11 @@ static int64_t SYSV_ABI hle_write(int fd, const void* buf, size_t count) {
     const char* str = reinterpret_cast<const char*>(buf);
     int64_t ret = 0;
 
+    if (fd < 0) {
+        t_errno = 9; // EBADF
+        restore_current_tcb_fs();
+        return -1;
+    }
     if (fd >= 0 && fd <= 2) {
         std::cout.write(str, count);
         std::cout.flush();
@@ -294,12 +299,13 @@ static int64_t SYSV_ABI hle_write(int fd, const void* buf, size_t count) {
             return static_cast<int64_t>(count);
         }
 #ifdef _WIN32
-        int res = _write(fd, buf, static_cast<unsigned int>(count));
+        const unsigned int chunk = static_cast<unsigned int>(std::min<size_t>(count, 0x7FFFFFFFu));
+        int res = _write(fd, buf, chunk);
         if (res >= 0) {
-            _commit(fd); // Force l'ecriture physique sur disque avant std::exit(0)
             ret = res;
         } else {
-            std::cerr << "[HLE - write][ERREUR] _write a echoue sur fd=" << fd << "\n";
+            t_errno = errno ? errno : 9;
+            HLE_ERR("VFS", "_write ECHEC fd=" << fd << " count=" << count << " errno=" << t_errno);
             ret = -1;
         }
 #else
@@ -318,7 +324,8 @@ static int64_t SYSV_ABI hle_write(int fd, const void* buf, size_t count) {
 }
 
 static int64_t SYSV_ABI hle_sceKernelWrite(int fd, const void* buf, size_t count) {
-    return hle_write(fd, buf, count);
+    int64_t r = hle_write(fd, buf, count);
+    return (r < 0) ? -0x7FFDFFF7 : r;
 }
 static int64_t SYSV_ABI hle_writev(int fd, const Ps4IoVec* iov, int iovcnt) {
     if (!iov || iovcnt <= 0) return 0;
@@ -363,8 +370,14 @@ static int64_t SYSV_ABI hle_read(int fd, void* buf, size_t count) {
         restore_current_tcb_fs();
         return static_cast<int64_t>(count);
     }
+    if (fd < 0) {
+        t_errno = 9; // EBADF
+        restore_current_tcb_fs();
+        return -1;
+    }
 #ifdef _WIN32
-    int64_t res = _read(fd, buf, static_cast<unsigned int>(count));
+    const unsigned int chunk = static_cast<unsigned int>(std::min<size_t>(count, 0x7FFFFFFFu));
+    int64_t res = _read(fd, buf, chunk);
 #else
     int64_t res = ::read(fd, buf, count);
 #endif
@@ -374,7 +387,8 @@ static int64_t SYSV_ABI hle_read(int fd, void* buf, size_t count) {
 }
 
 static int64_t SYSV_ABI hle_sceKernelRead(int fd, void* buf, size_t count) {
-    return hle_read(fd, buf, count);
+    int64_t r = hle_read(fd, buf, count);
+    return (r < 0) ? -0x7FFDFFF7 : r;
 }
 
 #ifdef _WIN32
@@ -488,6 +502,11 @@ static int SYSV_ABI hle_close(int fd) {
 #ifdef _WIN32
     close_positional_handle(fd);
 #endif
+    if (fd < 0) {
+        t_errno = 9; // EBADF
+        restore_current_tcb_fs();
+        return -1;
+    }
     if (fd <= 2) {
         restore_current_tcb_fs();
         return 0;
@@ -519,6 +538,11 @@ static int SYSV_ABI hle_close(int fd) {
 }
 
 static int64_t SYSV_ABI hle_lseek(int fd, int64_t offset, int whence) {
+    if (fd < 0) {
+        t_errno = 9;
+        restore_current_tcb_fs();
+        return -1;
+    }
     std::lock_guard<std::mutex> lock(g_vfs_mutex);
 #ifdef _WIN32
     int64_t res = _lseeki64(fd, offset, whence);

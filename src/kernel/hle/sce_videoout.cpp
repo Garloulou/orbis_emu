@@ -63,7 +63,15 @@ static int SYSV_ABI hle_sceVideoOutClose(int32_t handle) {
 }
 
 static int SYSV_ABI hle_sceVideoOutRegisterBuffers(int32_t handle, int32_t startIdx, void* const* addresses, int32_t numBuffers, const void* param) {
-    (void)handle; (void)startIdx; (void)param;
+    (void)startIdx; (void)param;
+    if (handle != 0x200) {
+        HLE_ERR("VideoOut", "sceVideoOutRegisterBuffers handle invalide 0x" << std::hex << handle << std::dec);
+        return static_cast<int>(0x80290001);
+    }
+    if (!addresses || numBuffers <= 0 || numBuffers > 16) {
+        HLE_ERR("VideoOut", "sceVideoOutRegisterBuffers args invalides numBuffers=" << numBuffers);
+        return static_cast<int>(0x80290002);
+    }
     std::cout << "[HLE - sceVideoOutRegisterBuffers] " << numBuffers << " tampons de rendu video enregistres.\n";
     DisplayManager::instance().initialize(1280, 720, "Orbis PS4 Emulator");
     DisplayManager::instance().register_buffers(addresses, numBuffers);
@@ -89,47 +97,44 @@ static int SYSV_ABI hle_sceVideoOutSubmitFlip(int32_t handle, int32_t bufferInde
 static int SYSV_ABI hle_sceVideoOutGetFlipStatus(int32_t handle, SceVideoOutFlipStatus* status) {
     TRACE_TICK("GetFlipStatus");
     (void)handle;
-    if (status) {
-        // Avant : tsc = horloge systeme (ns depuis le boot du PC) alors que sceKernelReadTsc part du
-        // lancement de l'emulateur -> pour le jeu, le dernier flip etait "dans le futur" ; et
-        // processTime etait une constante. Les moteurs qui cadencent leur rendu sur l'heure du
-        // dernier flip (P.T. / Fox Engine) attendaient alors plusieurs secondes par image.
-        const uint64_t tsc = g_last_flip_tsc.load();
-        status->count          = g_flip_count.load();
-        status->processTime    = g_last_flip_ptime.load();
-        status->tsc            = tsc;
-        status->flipArg        = static_cast<int64_t>(g_last_flip_arg);
-        status->submitTsc      = tsc > 1000000ULL ? tsc - 1000000ULL : 0; // soumis ~1 ms avant
-        status->gcQueueNum     = 0;
-        status->flipPendingNum = 0;
-        status->currentBuffer  = 0;
-    }
+    if (!status) return static_cast<int>(0x80290002);
+    // Avant : tsc = horloge systeme (ns depuis le boot du PC) alors que sceKernelReadTsc part du
+    // lancement de l'emulateur -> pour le jeu, le dernier flip etait "dans le futur" ; et
+    // processTime etait une constante. Les moteurs qui cadencent leur rendu sur l'heure du
+    // dernier flip (P.T. / Fox Engine) attendaient alors plusieurs secondes par image.
+    const uint64_t tsc = g_last_flip_tsc.load();
+    status->count          = g_flip_count.load();
+    status->processTime    = g_last_flip_ptime.load();
+    status->tsc            = tsc;
+    status->flipArg        = static_cast<int64_t>(g_last_flip_arg);
+    status->submitTsc      = tsc > 1000000ULL ? tsc - 1000000ULL : 0; // soumis ~1 ms avant
+    status->gcQueueNum     = 0;
+    status->flipPendingNum = 0;
+    status->currentBuffer  = 0;
     restore_current_tcb_fs();
     return 0;
 }
 
 static int SYSV_ABI hle_sceVideoOutGetVblankStatus(int32_t handle, void* status) {
     (void)handle;
-    if (status) {
-        const auto elapsed_ns = static_cast<long long>(emu_tsc_now()); // meme base que sceKernelReadTsc
-        uint64_t vb_count = static_cast<uint64_t>(elapsed_ns / 16666667LL) + 1ULL;
-        uint64_t* qw = reinterpret_cast<uint64_t*>(status);
-        qw[0] = vb_count;                                      // count (60 Hz)
-        qw[1] = static_cast<uint64_t>(elapsed_ns / 1000LL);    // processTime (us)
-        qw[2] = static_cast<uint64_t>(elapsed_ns);             // tsc
-        qw[3] = 0;                                             // flags + pad
-    }
+    if (!status) return static_cast<int>(0x80290002);
+    const auto elapsed_ns = static_cast<long long>(emu_tsc_now()); // meme base que sceKernelReadTsc
+    uint64_t vb_count = static_cast<uint64_t>(elapsed_ns / 16666667LL) + 1ULL;
+    uint64_t* qw = reinterpret_cast<uint64_t*>(status);
+    qw[0] = vb_count;                                      // count (60 Hz)
+    qw[1] = static_cast<uint64_t>(elapsed_ns / 1000LL);    // processTime (us)
+    qw[2] = static_cast<uint64_t>(elapsed_ns);             // tsc
+    qw[3] = 0;                                             // flags + pad
     return 0;
 }
 
 static int SYSV_ABI hle_sceVideoOutGetResolutionStatus(int32_t handle, SceVideoOutResolutionStatus* st) {
     (void)handle;
-    if (st) {
-        st->fullWidth  = 1920;
-        st->fullHeight = 1080;
-        st->paneWidth  = 1920;
-        st->paneHeight = 1080;
-    }
+    if (!st) return static_cast<int>(0x80290002);
+    st->fullWidth  = 1920;
+    st->fullHeight = 1080;
+    st->paneWidth  = 1920;
+    st->paneHeight = 1080;
     return 0;
 }
 

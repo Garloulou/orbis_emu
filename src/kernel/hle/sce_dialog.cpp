@@ -10,7 +10,9 @@ namespace Kernel {
 static std::atomic<int> g_msgdlg_status{0};
 static int SYSV_ABI hle_sceMsgDialogInitialize() { g_msgdlg_status = 1; return 0; }
 static int SYSV_ABI hle_sceMsgDialogOpen(const void* param) {
-    (void)param;
+    if (!param) return static_cast<int>(0x80B80002); // SCE_COMMON_DIALOG_ERROR_ARG_NULL
+    if (g_msgdlg_status.load() == 0) return static_cast<int>(0x80B80003); // NOT_INITIALIZED
+    HLE_DBG("Dialog", "sceMsgDialogOpen -> auto OK");
     g_msgdlg_status = 3; // valide immediatement
     return 0;
 }
@@ -21,12 +23,11 @@ static int SYSV_ABI hle_sceMsgDialogUpdateStatus() {
 }
 
 static int SYSV_ABI hle_sceMsgDialogGetResult(void* result) {
-    if (result) {
-        std::memset(result, 0, 16);
-        auto* r = static_cast<int32_t*>(result);
-        r[1] = 0; // SCE_COMMON_DIALOG_RESULT_OK
-        r[2] = 1; // buttonId = YES/OK
-    }
+    if (!result) return static_cast<int>(0x80B80002);
+    std::memset(result, 0, 16);
+    auto* r = static_cast<int32_t*>(result);
+    r[1] = 0; // SCE_COMMON_DIALOG_RESULT_OK
+    r[2] = 1; // buttonId = YES/OK
     return 0;
 }
 
