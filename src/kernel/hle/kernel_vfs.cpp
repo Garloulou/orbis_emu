@@ -467,6 +467,7 @@ static int64_t SYSV_ABI hle_readv(int fd, const iovec_t* iov, int iovcnt) {
 }
 
 static int SYSV_ABI hle_close(int fd) {
+    if (net_close_if_socket(fd)) { restore_current_tcb_fs(); return 0; }
 #ifdef _WIN32
     close_positional_handle(fd);
 #endif

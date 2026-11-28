@@ -244,6 +244,7 @@ void SyscallManager::register_sce_libraries() {
     register_sce_misc(*this);
     register_sce_system_ext(*this);
     register_sce_np_ext(*this);
+    register_sce_net_ext(*this);
 }
 
 uintptr_t SyscallManager::resolve(const std::string& name, bool* out_resolved) {

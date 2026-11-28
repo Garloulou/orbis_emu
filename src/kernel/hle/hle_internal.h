@@ -195,5 +195,7 @@ std::string vfs_translate_path(const char* ps4_path);
 std::string vfs_user_base();
 // Associe un prefixe PS4 (ex. "/savedata1") a un dossier hote ; host_dir vide = demontage.
 void vfs_set_mount(const std::string& ps4_prefix, const std::string& host_dir);
+// Ferme fd s'il s'agit d'un socket (sce_net_ext.cpp) ; false sinon.
+bool net_close_if_socket(int fd);
 
 } // namespace Kernel
