@@ -110,6 +110,15 @@ static int SYSV_ABI hle_sceVoiceQoSReadPacket(int32_t ep_id, void* buf, uint32_t
 // -------------------------------------------------------------------------
 // Enregistrement des symboles HLE de ce module
 // -------------------------------------------------------------------------
+static int SYSV_ABI hle_sceHttpInit(int32_t netMemId, int32_t sslCtxId, size_t poolSize) {
+    (void)netMemId; (void)sslCtxId; (void)poolSize;
+    return 1;
+}
+static int SYSV_ABI hle_sceSslInit(size_t poolSize) {
+    (void)poolSize;
+    return 1;
+}
+
 void register_sce_net(SyscallManager& mgr) {
     REG_HLE("socket", hle_socket_stub_error);
     REG_HLE("sceNetSocket", hle_sceNetSocket);
@@ -148,9 +157,9 @@ void register_sce_net(SyscallManager& mgr) {
     REG_HLE("sceNetNtohl", hle_sceNetNtohl);
     REG_HLE("sceNetCtlGetInfo", hle_sceNetCtlGetInfo);
     REG_HLE("sceNetInetPton", hle_sceNetInetPton);
-    REG_HLE("sceHttpInit", hle_sceCommonStubZero);
+    REG_HLE("sceHttpInit", hle_sceHttpInit);
     REG_HLE("sceHttpTerm", hle_sceCommonStubZero);
-    REG_HLE("sceSslInit", hle_sceCommonStubZero);
+    REG_HLE("sceSslInit", hle_sceSslInit);
     REG_HLE("sceSslTerm", hle_sceCommonStubZero);
 }
 

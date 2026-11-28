@@ -51,6 +51,24 @@ struct SysModuleIndex {
     std::unordered_set<std::string> allow;  // mode "recommended" : seulement ces modules
 };
 
+// Toujours en HLE : noyau, GPU, video, audio materiel, entrees, reseau, services systeme
+static const char* const kAlwaysHleModules[] = {
+    "libkernel", "libkernel_sys", "libkernel_web", "libkernel_exe", "libscegnmdriver",
+    "libscegnmdriver_padebug", "libscevideoout", "libsceaudioout", "libscepad", "libsceuserservice",
+    "libscesystemservice", "libscesysmodule", "libsceajm", "libscevideodec", "libscevideodec2",
+    "libsceavplayer", "libscenet", "libscenetctl", "libscehttp", "libscessl", "libscenpmanager",
+    "libscenpcommon", "libscenpwebapi", "libscenptoolkit2", "libscenpcppwebapi",
+    "libscesavedata", "libscesavedatadialog", "libscecommondialog",
+    "libscemsgdialog", "libsceerrordialog", "libsceplaygo", "libscelibcinternal",
+    "libscevrtracker", "libscecamera", "libscemove", "libsceaudioin"};
+
+static bool is_always_hle_module(const std::string& key) {
+    for (const char* d : kAlwaysHleModules) {
+        if (key == d) return true;
+    }
+    return false;
+}
+
 static const SysModuleIndex& sysmodule_index() {
     static SysModuleIndex idx = [] {
         SysModuleIndex s;
@@ -58,16 +76,7 @@ static const SysModuleIndex& sysmodule_index() {
         s.enabled = cfg.get_bool("sysmodules", false);
         s.dir = cfg.get("sysmodules_dir", (fs::path(cfg.exe_dir()) / "sys_modules").string());
         if (!s.enabled) return s;
-        // Toujours en HLE : noyau, GPU, video, audio materiel, entrees, reseau, services systeme
-        static const char* kDeny[] = {
-            "libkernel", "libkernel_sys", "libkernel_web", "libkernel_exe", "libscegnmdriver",
-            "libscegnmdriver_padebug", "libscevideoout", "libsceaudioout", "libscepad", "libsceuserservice",
-            "libscesystemservice", "libscesysmodule", "libsceajm", "libscevideodec", "libscevideodec2",
-            "libsceavplayer", "libscenet", "libscenetctl", "libscehttp", "libscessl", "libscenpmanager",
-            "libscenpcommon", "libscenpwebapi", "libscesavedata", "libscesavedatadialog", "libscecommondialog",
-            "libscemsgdialog", "libsceerrordialog", "libsceplaygo", "libscelibcinternal",
-            "libscevrtracker", "libscecamera", "libscemove", "libsceaudioin"};
-        for (const char* d : kDeny) s.deny.insert(d);
+        for (const char* d : kAlwaysHleModules) s.deny.insert(d);
         // Mode par defaut "recommended" : uniquement des librairies autonomes (calcul pur), qui ne
         // dialoguent pas avec les services systeme de la PS4 (IPC / ulobjmgr / mbus / regmgr...).
         // Teste sur le firmware 11.00 : charger tout le reste fait planter des jeux (ex : P4D).
@@ -190,6 +199,10 @@ std::string ElfLoader::resolve_prx_path(const std::string& needed_name) const {
     size_t slash = fname.find_last_of("\\/");
     if (slash != std::string::npos) {
         fname = fname.substr(slash + 1);
+    }
+
+    if (is_always_hle_module(canonical_mod_key(fname))) {
+        return "";
     }
 
     std::vector<std::string> candidates = { fname };

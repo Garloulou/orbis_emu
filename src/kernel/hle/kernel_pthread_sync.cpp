@@ -18,6 +18,9 @@ struct HostMutexObj {
     std::mutex wmtx;
     std::condition_variable wcv;
     std::atomic<int> waiters{0};
+    std::atomic<uint32_t> owner_tid{0};
+    std::atomic<int> rec_count{0};
+    int type{2}; // 1=ERRORCHECK, 2=RECURSIVE, 3=NORMAL, 4=ADAPTIVE_NP (defaut 2 si attr==nullptr)
 };
 
 static std::mutex g_sync_map_mutex;
@@ -35,13 +38,22 @@ static std::shared_ptr<HostMutexObj> get_mutex_obj(void* key) {
 // deadline par defaut = sans limite. Renvoie false a l'expiration.
 static bool mutex_lock_intr(const std::shared_ptr<HostMutexObj>& o,
                             std::chrono::steady_clock::time_point deadline = {}) {
-    if (o->mtx.try_lock()) return true;
+    if (o->mtx.try_lock()) {
+        o->owner_tid.store(GetCurrentThreadId(), std::memory_order_relaxed);
+        o->rec_count.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
     const bool timed = deadline != std::chrono::steady_clock::time_point{};
     o->waiters.fetch_add(1, std::memory_order_acq_rel);
     bool ok = false;
     std::unique_lock<std::mutex> lk(o->wmtx);
     for (;;) {
-        if (o->mtx.try_lock()) { ok = true; break; }
+        if (o->mtx.try_lock()) {
+            o->owner_tid.store(GetCurrentThreadId(), std::memory_order_relaxed);
+            o->rec_count.fetch_add(1, std::memory_order_relaxed);
+            ok = true;
+            break;
+        }
         if (has_pending_exception()) {
             lk.unlock();
             deliver_pending_exception_on_current_thread();
@@ -61,6 +73,9 @@ static bool mutex_lock_intr(const std::shared_ptr<HostMutexObj>& o,
 }
 
 static void mutex_unlock_wake(const std::shared_ptr<HostMutexObj>& o) {
+    if (o->rec_count.fetch_sub(1, std::memory_order_relaxed) <= 1) {
+        o->owner_tid.store(0, std::memory_order_relaxed);
+    }
     o->mtx.unlock();
     if (o->waiters.load(std::memory_order_acquire) > 0) {
         std::lock_guard<std::mutex> g(o->wmtx);
@@ -76,15 +91,21 @@ struct IntrLock {
     void unlock() { mutex_unlock_wake(o); }
 };
 
-static int SYSV_ABI hle_pthread_mutexattr_init(void* attr) { (void)attr; return 0; }
-static int SYSV_ABI hle_pthread_mutexattr_settype(void* attr, int type) { (void)attr; (void)type; return 0; }
+static int SYSV_ABI hle_pthread_mutexattr_init(void* attr) {
+    if (attr) *static_cast<int*>(attr) = 1; // FreeBSD PTHREAD_MUTEX_DEFAULT = ERRORCHECK
+    return 0;
+}
+static int SYSV_ABI hle_pthread_mutexattr_settype(void* attr, int type) {
+    if (attr) *static_cast<int*>(attr) = type;
+    return 0;
+}
 static int SYSV_ABI hle_pthread_mutexattr_setprotocol(void* attr, int proto) { (void)attr; (void)proto; return 0; }
 static int SYSV_ABI hle_pthread_mutexattr_destroy(void* attr) { (void)attr; return 0; }
 
 static int SYSV_ABI hle_pthread_mutex_init(void* mutex, const void* attr) {
-    (void)attr;
     if (!mutex) return 22;
     auto obj = std::make_shared<HostMutexObj>();
+    if (attr) obj->type = *static_cast<const int*>(attr);
     {
         std::lock_guard<std::mutex> lock(g_sync_map_mutex);
         g_mutex_map[mutex] = obj;
@@ -104,6 +125,10 @@ static int SYSV_ABI hle_pthread_mutex_lock(void* mutex) {
     TRACE_WAIT("pthread_mutex_lock", mutex);
     if (!mutex) return 22;
     auto obj = get_mutex_obj(mutex);
+    if (obj->type != 2 && obj->owner_tid.load(std::memory_order_relaxed) == GetCurrentThreadId()
+        && obj->rec_count.load(std::memory_order_relaxed) > 0) {
+        return 11; // EDEADLK (FreeBSD)
+    }
     mutex_lock_intr(obj);
     restore_current_tcb_fs();
     return 0;
@@ -111,13 +136,20 @@ static int SYSV_ABI hle_pthread_mutex_lock(void* mutex) {
 
 static int SYSV_ABI hle_scePthreadMutexLock(void* mutex) {
     TRACE_WAIT("scePthreadMutexLock", mutex);
-    return hle_pthread_mutex_lock(mutex) == 0 ? 0 : -0x7FFDFFEA;
+    int r = hle_pthread_mutex_lock(mutex);
+    if (r == 0) return 0;
+    if (r == 11) return -0x7FFDFFF5; // SCE_KERNEL_ERROR_EDEADLK (0x8002000b)
+    return -0x7FFDFFEA;
 }
 
 static int SYSV_ABI hle_pthread_mutex_trylock(void* mutex) {
     if (!mutex) return 22;
     auto obj = get_mutex_obj(mutex);
     bool acquired = obj->mtx.try_lock();
+    if (acquired) {
+        obj->owner_tid.store(GetCurrentThreadId(), std::memory_order_relaxed);
+        obj->rec_count.fetch_add(1, std::memory_order_relaxed);
+    }
     restore_current_tcb_fs();
     return acquired ? 0 : 16; // EBUSY
 }
