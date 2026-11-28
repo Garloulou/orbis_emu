@@ -21,12 +21,16 @@ struct SceFiberState {
     void*            caller_win_fiber = nullptr;
     SceFiberState*   caller_fiber = nullptr;
     bool             finished = false;
+    char             name[32] = {};
+    void*            addr_context = nullptr;
+    size_t           size_context = 0;
 };
 
 static std::mutex g_fiber_mutex;
 static std::unordered_map<void*, std::unique_ptr<SceFiberState>> g_fibers;
 static thread_local SceFiberState* t_current_fiber = nullptr;
 static thread_local uint64_t t_fiber_yield_arg = 0;
+static bool g_fiber_size_check = false;
 
 #ifdef _WIN32
 static VOID WINAPI win_fiber_trampoline(LPVOID lpParameter) {
@@ -53,13 +57,16 @@ static int SYSV_ABI hle_sceFiberOptParamInitialize(void* optParam) {
 static int SYSV_ABI hle_sceFiberInitialize(void* fiber, const char* name, SceFiberEntryFn entry,
                                            uint64_t argOnInitialize, void* addrContext, size_t sizeContext,
                                            const void* optParam) {
-    (void)name; (void)addrContext; (void)optParam;
+    (void)optParam;
     if (!fiber || !entry) return -1;
 
     auto st = std::make_unique<SceFiberState>();
     st->guest_fiber = fiber;
     st->entry = entry;
     st->arg_on_init = argOnInitialize;
+    if (name) std::strncpy(st->name, name, sizeof(st->name) - 1);
+    st->addr_context = addrContext;
+    st->size_context = sizeContext;
 #ifdef _WIN32
     // Les contextes invites sont souvent petits : la pile Windows reste >= 512 Ko (code HLE/VEH inclus)
     SIZE_T stack_sz = std::max<SIZE_T>(static_cast<SIZE_T>(sizeContext), 512 * 1024);
@@ -191,6 +198,36 @@ static int SYSV_ABI hle_sceFiberFinalize(void* fiber) {
 // -------------------------------------------------------------------------
 // Enregistrement des symboles HLE de ce module
 // -------------------------------------------------------------------------
+// SceFiberInfo : { u64 size; entry; argOnInitialize; addrContext; sizeContext; char name[32]; u64 sizeContextMargin }
+static int SYSV_ABI hle_sceFiberGetInfo(void* fiber, uint8_t* info) {
+    if (!fiber || !info) return static_cast<int>(0x80590001);
+    std::lock_guard<std::mutex> lock(g_fiber_mutex);
+    auto it = g_fibers.find(fiber);
+    if (it == g_fibers.end()) return static_cast<int>(0x80590004); // SCE_FIBER_ERROR_INVALID
+    const auto& st = *it->second;
+    uint64_t sz; std::memcpy(&sz, info, 8);
+    std::memset(info + 8, 0, (sz > 8 && sz <= 0x58) ? sz - 8 : 0x58 - 8);
+    const uint64_t entry = reinterpret_cast<uint64_t>(st.entry), ctx = reinterpret_cast<uint64_t>(st.addr_context), csz = st.size_context;
+    std::memcpy(info + 0x08, &entry, 8);
+    std::memcpy(info + 0x10, &st.arg_on_init, 8);
+    std::memcpy(info + 0x18, &ctx, 8);
+    std::memcpy(info + 0x20, &csz, 8);
+    std::memcpy(info + 0x28, st.name, 32);
+    const uint64_t margin = g_fiber_size_check ? csz / 2 : static_cast<uint64_t>(-1); // inconnu si la mesure est desactivee
+    std::memcpy(info + 0x48, &margin, 8);
+    return 0;
+}
+static int SYSV_ABI hle_sceFiberRename(void* fiber, const char* name) {
+    if (!fiber || !name) return static_cast<int>(0x80590001);
+    std::lock_guard<std::mutex> lock(g_fiber_mutex);
+    auto it = g_fibers.find(fiber);
+    if (it == g_fibers.end()) return static_cast<int>(0x80590004);
+    std::memset(it->second->name, 0, sizeof(it->second->name));
+    std::strncpy(it->second->name, name, sizeof(it->second->name) - 1);
+    return 0;
+}
+static int SYSV_ABI hle_sceFiberStartContextSizeCheck(uint32_t flags) { (void)flags; if (g_fiber_size_check) return static_cast<int>(0x80590005); g_fiber_size_check = true; return 0; }
+static int SYSV_ABI hle_sceFiberStopContextSizeCheck() { if (!g_fiber_size_check) return static_cast<int>(0x80590005); g_fiber_size_check = false; return 0; }
 void register_sce_fiber(SyscallManager& mgr) {
     REG_HLE("sceFiberOptParamInitialize", hle_sceFiberOptParamInitialize);
     REG_HLE("_sceFiberInitializeImpl", hle_sceFiberInitialize);
@@ -200,10 +237,10 @@ void register_sce_fiber(SyscallManager& mgr) {
     REG_HLE("sceFiberReturnToThread", hle_sceFiberReturnToThread);
     REG_HLE("sceFiberGetSelf", hle_sceFiberGetSelf);
     REG_HLE("sceFiberFinalize", hle_sceFiberFinalize);
-    REG_HLE("sceFiberGetInfo", hle_sceCommonStubZero);
-    REG_HLE("sceFiberRename", hle_sceCommonStubZero);
-    REG_HLE("sceFiberStartContextSizeCheck", hle_sceCommonStubZero);
-    REG_HLE("sceFiberStopContextSizeCheck", hle_sceCommonStubZero);
+    REG_HLE("sceFiberGetInfo", hle_sceFiberGetInfo);
+    REG_HLE("sceFiberRename", hle_sceFiberRename);
+    REG_HLE("sceFiberStartContextSizeCheck", hle_sceFiberStartContextSizeCheck);
+    REG_HLE("sceFiberStopContextSizeCheck", hle_sceFiberStopContextSizeCheck);
 }
 
 } // namespace Kernel

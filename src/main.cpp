@@ -164,6 +164,24 @@ static LONG crash_handler_impl(EXCEPTION_POINTERS* ep, bool from_veh) {
     // etre geree normalement par le SEH de la DLL. On la laisse passer ; si personne ne la gere,
     // le filtre non gere (from_veh=false) l'affichera. Evite les faux crashs et les boucles du VEH.
     if (from_veh && rip_in_host_module(ep->ContextRecord->Rip)) {
+        // Diagnostic : ORBIS_CRASH_HOST=1 journalise les violations d'acces dans l'emulateur
+        // (pile hote, offsets dans orbis_emu.exe a passer a addr2line).
+        static const bool s_host = std::getenv("ORBIS_CRASH_HOST") != nullptr;
+        if (s_host && code == EXCEPTION_ACCESS_VIOLATION) {
+            const uintptr_t exe = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+            CONTEXT uc = *ep->ContextRecord;
+            std::cerr << "[CRASH HOTE] acces 0x" << std::hex << ep->ExceptionRecord->ExceptionInformation[1] << " pile :";
+            for (int fr = 0; fr < 16 && uc.Rip; ++fr) {
+                DWORD64 img = 0;
+                PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(uc.Rip, &img, nullptr);
+                std::cerr << " " << (img == exe ? "exe+0x" : "0x") << (img == exe ? uc.Rip - exe : uc.Rip);
+                if (!rf) break;
+                PVOID hd = nullptr; DWORD64 ef = 0;
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, img, uc.Rip, rf, &uc, &hd, &ef, nullptr);
+            }
+            std::cerr << std::dec << "\n";
+            std::cerr.flush();
+        }
         return EXCEPTION_CONTINUE_SEARCH;
     }
     // Anti-reentrance : un crash pendant le dump (tas corrompu, ex: 0xc0000374) bouclait a l'infini.

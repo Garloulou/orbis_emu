@@ -92,6 +92,23 @@ static std::string translate_ps4_path(const char* path) {
         return rest.empty() ? base.string() : (base / rest).string();
     };
 
+    // Bibliotheques systeme de la console : dossier des sysmodules (.sprx dechiffres)
+    for (const char* sys : {"/system/common/lib", "/system/priv/lib", "/system_ex/common_ex/lib", "/system_ex/priv_ex/lib"}) {
+        const std::string pre(sys);
+        if (p == pre || p.rfind(pre + "/", 0) == 0) {
+            static const std::string sysdir = [] {
+                std::string d = EmuConfig::instance().get("sysmodules_dir");
+                if (d.empty() || !fs::is_directory(d)) {
+                    const fs::path exe_dir = fs::path(EmuConfig::instance().exe_dir()) / "sys_modules";
+                    if (fs::is_directory(exe_dir)) d = exe_dir.string();
+                    else if (const char* up = std::getenv("USERPROFILE")) d = (fs::path(up) / "Documents" / "OrbisEmu" / "sys_modules").string();
+                }
+                return d;
+            }();
+            const std::string rest = p.size() > pre.size() ? p.substr(pre.size() + 1) : "";
+            return rest.empty() ? sysdir : (fs::path(sysdir) / rest).string();
+        }
+    }
     if (p == "/app0" || p.rfind("/app0/", 0) == 0)         return map_sub("/app0", "");
     if (p == "/download0" || p.rfind("/download0/", 0) == 0) return map_sub("/download0", "download0");
     if (p == "/temp0" || p.rfind("/temp0/", 0) == 0)         return map_sub("/temp0", "temp0");

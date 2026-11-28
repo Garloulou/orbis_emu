@@ -247,6 +247,7 @@ void SyscallManager::register_sce_libraries() {
     register_sce_net_ext(*this);
     register_sce_media_ext(*this);
     register_sce_nptoolkit(*this);
+    register_sce_stubfix(*this); // en dernier : remplace les anciens stubs
 }
 
 uintptr_t SyscallManager::resolve(const std::string& name, bool* out_resolved) {

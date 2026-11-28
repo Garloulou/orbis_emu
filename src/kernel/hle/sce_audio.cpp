@@ -3,6 +3,7 @@
 // =========================================================================
 
 #include "kernel/hle/hle_internal.h"
+#include <unordered_set>
 
 namespace Kernel {
 
@@ -19,6 +20,7 @@ struct AudioPort {
     bool is_float = false;
     int32_t vol_l = 32768;
     int32_t vol_r = 32768;
+    int32_t mix_level = 32768; // sceAudioOutSetMixLevel (0..32768)
     bool std_order = false;    // *_8CH_STD : ordre FL FR FC LFE BL BR SL SR (sinon FL FR FC LFE SL SR BL BR)
 #ifdef _WIN32
     static constexpr int NUM_BUFS = 6;
@@ -30,6 +32,7 @@ struct AudioPort {
 };
 
 static constexpr int MAX_AUDIO_PORTS = 8;
+static std::atomic<int32_t> g_master_volume{32768}; // sceAudioOutSetMasterVolume (0..32768)
 static AudioPort g_audio_ports[MAX_AUDIO_PORTS];
 static std::mutex g_audio_alloc_mutex;
 
@@ -62,6 +65,7 @@ static int SYSV_ABI hle_sceAudioOutOpen(int32_t userId, int32_t type, int32_t in
     p.grain = (len == 0) ? 256U : len;
     p.vol_l = 32768;
     p.vol_r = 32768;
+    p.mix_level = 32768;
     p.active = true;
 
 #ifdef _WIN32
@@ -119,8 +123,9 @@ static int SYSV_ABI hle_sceAudioOutOutput(int32_t handle, const void* ptr) {
     int16_t* dst = p.bufs[bi].data();
     const uint32_t n = p.grain;
     const uint32_t ch = p.src_channels;
-    const float gl = static_cast<float>(p.vol_l) / 32768.0f;
-    const float gr = static_cast<float>(p.vol_r) / 32768.0f;
+    const float gmix = (static_cast<float>(p.mix_level) / 32768.0f) * (static_cast<float>(g_master_volume.load()) / 32768.0f);
+    const float gl = static_cast<float>(p.vol_l) / 32768.0f * gmix;
+    const float gr = static_cast<float>(p.vol_r) / 32768.0f * gmix;
 
     // Lecture d'un echantillon (float ou s16) normalise en [-1, 1]
     const float* srcf = static_cast<const float*>(ptr);
@@ -299,11 +304,13 @@ static int SYSV_ABI hle_sceAjmBatchJobRunBufferRa(void* batch, uint32_t instance
     return 0;
 }
 
-[[maybe_unused]] static int SYSV_ABI hle_sceAjmBatchJobControlBufferRa(void* batch, uint32_t instance, uint64_t flags,
+static int SYSV_ABI hle_sceAjmBatchJobControlBufferRa(void* batch, uint32_t instance, uint64_t flags,
                                                       void* in, uint64_t in_size, void* sideband,
                                                       uint64_t sideband_size, void** ret_addr) {
     (void)batch; (void)instance; (void)flags; (void)in; (void)in_size;
-    if (sideband && sideband_size >= 8 && sideband_size <= 4096) std::memset(sideband, 0, sideband_size);
+    // Seul l'en-tete AjmSidebandResult { result, internal_result } est ecrit (OK) : remettre
+    // tout le tampon a zero faisait planter P4D (le reste appartient au jeu).
+    if (sideband && sideband_size >= 8 && sideband_size <= 4096) std::memset(sideband, 0, 8);
     if (ret_addr) *ret_addr = sideband ? sideband : ajm_dummy();
     return 0;
 }
@@ -322,6 +329,79 @@ static int SYSV_ABI hle_sceAjmBatchWait(uint32_t ctx, uint32_t batch_id, uint32_
     return 0;
 }
 
+static int SYSV_ABI hle_sceAudioOutSetMixLevel(int32_t handle, int32_t level) {
+    const int slot = handle - 0x300;
+    if (slot < 0 || slot >= MAX_AUDIO_PORTS || !g_audio_ports[slot].active) return -0x7FD9FFFD; // INVALID_PORT
+    std::lock_guard<std::mutex> lk(g_audio_ports[slot].mtx);
+    g_audio_ports[slot].mix_level = std::clamp(level, 0, 32768);
+    return 0;
+}
+static int SYSV_ABI hle_sceAudioOutSetMasterVolume(int32_t volume) { g_master_volume.store(std::clamp(volume, 0, 32768)); return 0; }
+static std::atomic<int32_t> g_app_module_state{0};
+static int SYSV_ABI hle_sceAudioOutChangeAppModuleState(int32_t state) { g_app_module_state.store(state); return 0; }
+
+// Audio3d : ports et objets identifies (les sorties passent par AudioOut, cf. sce_system_ext)
+static std::atomic<uint32_t> g_a3d_next_port{1}, g_a3d_next_obj{1};
+static std::atomic<bool> g_a3d_init{false};
+static int SYSV_ABI hle_sceAudio3dInitialize(int64_t reserved) { (void)reserved; g_a3d_init = true; return 0; }
+static int SYSV_ABI hle_sceAudio3dTerminate() { g_a3d_init = false; return 0; }
+static int SYSV_ABI hle_sceAudio3dPortOpen(int32_t userId, const void* params, uint32_t* port) {
+    (void)userId; (void)params;
+    if (!port) return static_cast<int>(0x80EA0003); // INVALID_PARAMETER
+    if (!g_a3d_init) return static_cast<int>(0x80EA0006); // NOT_READY
+    *port = g_a3d_next_port.fetch_add(1);
+    return 0;
+}
+static int SYSV_ABI hle_sceAudio3dPortClose(uint32_t port) { (void)port; return 0; }
+static int SYSV_ABI hle_sceAudio3dObjectReserve(uint32_t port, uint32_t* obj) {
+    (void)port;
+    if (!obj) return static_cast<int>(0x80EA0003);
+    *obj = g_a3d_next_obj.fetch_add(1);
+    return 0;
+}
+static int SYSV_ABI hle_sceAudio3dObjectSetAttributes(uint32_t port, uint32_t obj, size_t num, const void* attrs) {
+    (void)port; (void)obj;
+    return (num && !attrs) ? static_cast<int>(0x80EA0003) : 0;
+}
+
+// Micro : aucun peripherique d'entree audio
+static constexpr int AUDIO_IN_ERR_NOT_OPENED = static_cast<int>(0x80260109);
+static int SYSV_ABI hle_sceAudioInOpen(int32_t userId, uint32_t type, uint32_t index, uint32_t len, uint32_t freq, uint32_t param) {
+    (void)userId; (void)type; (void)index; (void)len; (void)freq; (void)param;
+    return AUDIO_IN_ERR_NOT_OPENED;
+}
+static int SYSV_ABI hle_sceAudioInClose(int32_t handle) { (void)handle; return AUDIO_IN_ERR_NOT_OPENED; }
+static int SYSV_ABI hle_sceAudioInInput(int32_t handle, void* dest) { (void)handle; (void)dest; return AUDIO_IN_ERR_NOT_OPENED; }
+
+// AJM : contexte, modules (codecs) enregistres, lots
+static std::atomic<uint32_t> g_ajm_next_ctx{1};
+static std::mutex g_ajm_mtx;
+static std::unordered_set<uint32_t> g_ajm_codecs;
+static int SYSV_ABI hle_sceAjmInitialize(int64_t reserved, uint32_t* ctx) {
+    (void)reserved;
+    if (!ctx) return static_cast<int>(0x80930005);
+    *ctx = g_ajm_next_ctx.fetch_add(1);
+    return 0;
+}
+static int SYSV_ABI hle_sceAjmFinalize(uint32_t ctx) { (void)ctx; std::lock_guard<std::mutex> lk(g_ajm_mtx); g_ajm_codecs.clear(); return 0; }
+static int SYSV_ABI hle_sceAjmModuleRegister(uint32_t ctx, uint32_t codec, int64_t reserved) {
+    (void)ctx; (void)reserved;
+    std::lock_guard<std::mutex> lk(g_ajm_mtx);
+    if (!g_ajm_codecs.insert(codec).second) return static_cast<int>(0x80930010); // ALREADY_REGISTERED
+    return 0;
+}
+static int SYSV_ABI hle_sceAjmModuleUnregister(uint32_t ctx, uint32_t codec) {
+    (void)ctx;
+    std::lock_guard<std::mutex> lk(g_ajm_mtx);
+    return g_ajm_codecs.erase(codec) ? 0 : static_cast<int>(0x80930011); // NOT_REGISTERED
+}
+static int SYSV_ABI hle_sceAjmInstanceDestroy(uint32_t ctx, uint32_t inst) { (void)ctx; (void)inst; return 0; }
+// BatchStartBuffer(ctx, batchBuffer, size, priority, error*, batchId*) : lot pre-construit
+static int SYSV_ABI hle_sceAjmBatchStartBuffer(uint32_t ctx, const void* buf, size_t size, int32_t prio, void* err, uint32_t* batch_id) {
+    (void)size;
+    return hle_sceAjmBatchStart(ctx, const_cast<void*>(buf), static_cast<uint32_t>(prio), err, batch_id);
+}
+static int SYSV_ABI hle_sceAjmBatchCancel(uint32_t ctx, uint32_t batch_id) { (void)ctx; (void)batch_id; return 0; } // lots deja termines
 // -------------------------------------------------------------------------
 // Enregistrement des symboles HLE de ce module
 // -------------------------------------------------------------------------
@@ -334,33 +414,33 @@ void register_sce_audio(SyscallManager& mgr) {
     REG_HLE("sceAudioOutClose", hle_sceAudioOutClose);
     REG_HLE("sceAudioOutGetPortState", hle_sceAudioOutGetPortState);
     REG_HLE("sceAudioOutSetVolume", hle_sceAudioOutSetVolume);
-    REG_HLE("sceAudioOutSetMixLevel", hle_sceCommonStubZero);
-    REG_HLE("sceAudioOutSetMasterVolume", hle_sceCommonStubZero);
-    REG_HLE("sceAudioOutChangeAppModuleState", hle_sceCommonStubZero);
+    REG_HLE("sceAudioOutSetMixLevel", hle_sceAudioOutSetMixLevel);
+    REG_HLE("sceAudioOutSetMasterVolume", hle_sceAudioOutSetMasterVolume);
+    REG_HLE("sceAudioOutChangeAppModuleState", hle_sceAudioOutChangeAppModuleState);
     REG_HLE("sceAudioOutGetSystemState", hle_sceAudioOutGetSystemState);
     REG_HLE("sceAudioOutGetLastOutputTime", hle_sceAudioOutGetLastOutputTime);
-    REG_HLE("sceAudio3dInitialize", hle_sceCommonStubZero);
-    REG_HLE("sceAudio3dTerminate", hle_sceCommonStubZero);
-    REG_HLE("sceAudio3dPortOpen", hle_sceCommonStubZero);
-    REG_HLE("sceAudio3dPortClose", hle_sceCommonStubZero);
-    REG_HLE("sceAudio3dObjectReserve", hle_sceCommonStubZero);
-    REG_HLE("sceAudio3dObjectSetAttributes", hle_sceCommonStubZero);
-    REG_HLE("sceAudioInOpen", hle_sceCommonStubMinusOne);
-    REG_HLE("sceAudioInClose", hle_sceCommonStubZero);
-    REG_HLE("sceAudioInInput", hle_sceCommonStubZero);
-    REG_HLE("sceAjmInitialize", hle_sceCommonStubZero);
-    REG_HLE("sceAjmFinalize", hle_sceCommonStubZero);
-    REG_HLE("sceAjmModuleRegister", hle_sceCommonStubZero);
-    REG_HLE("sceAjmModuleUnregister", hle_sceCommonStubZero);
+    REG_HLE("sceAudio3dInitialize", hle_sceAudio3dInitialize);
+    REG_HLE("sceAudio3dTerminate", hle_sceAudio3dTerminate);
+    REG_HLE("sceAudio3dPortOpen", hle_sceAudio3dPortOpen);
+    REG_HLE("sceAudio3dPortClose", hle_sceAudio3dPortClose);
+    REG_HLE("sceAudio3dObjectReserve", hle_sceAudio3dObjectReserve);
+    REG_HLE("sceAudio3dObjectSetAttributes", hle_sceAudio3dObjectSetAttributes);
+    REG_HLE("sceAudioInOpen", hle_sceAudioInOpen);
+    REG_HLE("sceAudioInClose", hle_sceAudioInClose);
+    REG_HLE("sceAudioInInput", hle_sceAudioInInput);
+    REG_HLE("sceAjmInitialize", hle_sceAjmInitialize);
+    REG_HLE("sceAjmFinalize", hle_sceAjmFinalize);
+    REG_HLE("sceAjmModuleRegister", hle_sceAjmModuleRegister);
+    REG_HLE("sceAjmModuleUnregister", hle_sceAjmModuleUnregister);
     REG_HLE("sceAjmInstanceCreate", hle_sceAjmInstanceCreate);
-    REG_HLE("sceAjmInstanceDestroy", hle_sceCommonStubZero);
-    REG_HLE("sceAjmBatchStartBuffer", hle_sceCommonStubZero);
+    REG_HLE("sceAjmInstanceDestroy", hle_sceAjmInstanceDestroy);
+    REG_HLE("sceAjmBatchStartBuffer", hle_sceAjmBatchStartBuffer);
     REG_HLE("sceAjmBatchStart", hle_sceAjmBatchStart);
     REG_HLE("sceAjmBatchJobRunBufferRa", hle_sceAjmBatchJobRunBufferRa);
     // REG_HLE("sceAjmBatchJobRunSplitBufferRa", ...) : a tester
     REG_HLE("sceAjmBatchWait", hle_sceAjmBatchWait);
-    REG_HLE("sceAjmBatchCancel", hle_sceCommonStubZero);
-    REG_HLE("sceAjmBatchJobControlBufferRa", hle_sceCommonStubZero); // (zero-fill du sideband : plante P4D)
+    REG_HLE("sceAjmBatchCancel", hle_sceAjmBatchCancel);
+    REG_HLE("sceAjmBatchJobControlBufferRa", hle_sceAjmBatchJobControlBufferRa);
 }
 
 } // namespace Kernel
