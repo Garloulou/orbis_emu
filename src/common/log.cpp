@@ -1,5 +1,5 @@
 #include "common/log.h"
-#include "kernel/emu_config.h"
+#include "common/emu_config.h"
 
 #include <algorithm>
 #include <array>

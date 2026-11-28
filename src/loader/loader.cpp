@@ -2,8 +2,8 @@
 #include "loader/nid.h"
 #include "common/log.h"
 #include "common/names.h"
-#include "kernel/syscalls.h"
-#include "kernel/emu_config.h"
+#include "core/syscalls.h"
+#include "common/emu_config.h"
 #include <fstream>
 #include <mutex>
 #include <unordered_map>

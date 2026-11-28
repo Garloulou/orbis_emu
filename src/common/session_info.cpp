@@ -1,6 +1,6 @@
 #include "common/session_info.h"
 #include "common/log.h"
-#include "kernel/emu_config.h"
+#include "common/emu_config.h"
 
 #include <cstdio>
 #include <cstring>
