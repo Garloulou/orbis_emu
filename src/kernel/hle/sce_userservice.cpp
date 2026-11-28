@@ -13,7 +13,11 @@ static int SYSV_ABI hle_sceUserServiceInitialize(void* params) {
 }
 static int SYSV_ABI hle_sceUserServiceTerminate() { return 0; }
 static int SYSV_ABI hle_sceUserServiceGetInitialUser(int32_t* outUserId) {
-    if (outUserId) *outUserId = 0x10000001;
+    if (!outUserId) {
+        HLE_ERR("UserService", "sceUserServiceGetInitialUser outUserId == nullptr");
+        return static_cast<int>(0x80960002);
+    }
+    *outUserId = 0x10000001;
     std::cout << "[HLE - sceUserServiceGetInitialUser] ID utilisateur initial (0x10000001).\n";
     return 0;
 }
@@ -23,38 +27,36 @@ static int SYSV_ABI hle_sceUserServiceGetForegroundUser(int32_t* outUserId) {
     return 0;
 }
 static int SYSV_ABI hle_sceUserServiceGetLoginUserIdList(int32_t* userIdList) {
-    if (userIdList) {
-        userIdList[0] = 0x10000001;
-        userIdList[1] = -1;
-        userIdList[2] = -1;
-        userIdList[3] = -1;
-    }
+    if (!userIdList) return static_cast<int>(0x80960002);
+    userIdList[0] = 0x10000001;
+    userIdList[1] = -1;
+    userIdList[2] = -1;
+    userIdList[3] = -1;
     return 0;
 }
 static int SYSV_ABI hle_sceUserServiceGetUserName(int32_t userId, char* userName, size_t size) {
     (void)userId;
-    if (userName && size > 0) {
-        std::strncpy(userName, "OrbisPlayer", size - 1);
-        userName[size - 1] = '\0';
-    }
+    if (!userName || size == 0) return static_cast<int>(0x80960002);
+    std::strncpy(userName, "OrbisPlayer", size - 1);
+    userName[size - 1] = '\0';
     return 0;
 }
 static int SYSV_ABI hle_sceUserServiceGetUserColor(int32_t userId, int32_t* color) {
     (void)userId;
-    if (color) *color = 0; // Blue
+    if (!color) return static_cast<int>(0x80960002);
+    *color = 0; // Blue
     return 0;
 }
 static int SYSV_ABI hle_sceUserServiceGetEvent(void* ev) {
+    if (!ev) return static_cast<int>(0x80960002);
     static std::atomic<bool> s_sent_login{false};
     if (!s_sent_login.exchange(true)) {
-        if (ev) {
-            uint32_t* p = reinterpret_cast<uint32_t*>(ev);
-            p[0] = 0;          // SCE_USER_SERVICE_EVENT_TYPE_LOGIN
-            p[1] = 0x10000001; // Initial user ID
-        }
+        uint32_t* p = reinterpret_cast<uint32_t*>(ev);
+        p[0] = 0;          // SCE_USER_SERVICE_EVENT_TYPE_LOGIN
+        p[1] = 0x10000001; // Initial user ID
         return 0; // SCE_OK
     }
-    if (ev) std::memset(ev, 0, 8);
+    std::memset(ev, 0, 8);
     return -0x7F69FFF9; // SCE_USER_SERVICE_ERROR_NO_EVENT (0x80960007)
 }
 

@@ -36,6 +36,7 @@ struct Walker {
     std::vector<GcnPsTexBinding> tex;
     uint32_t num_attrs = 0;
     bool has_mrt0 = false;
+    uint32_t max_mrt = 0;
     bool has_mrtz = false;     // profondeur exportee par le shader (SV_Depth)
     bool has_any_exp = false;  // au moins un export (couleur, profondeur ou nul)
     std::string fail;
@@ -279,9 +280,9 @@ static std::string vop2_expr(uint32_t op, const std::string& a, const std::strin
         case 0x25: return "(" + a + " + " + b + ")";
         case 0x26: return "(" + a + " - " + b + ")";
         case 0x27: return "(" + b + " - " + a + ")";
-        case 0x28: return "(" + a + " + " + b + " + ((" + mask + " != 0u) ? 1u : 0u))";
-        case 0x29: return "(" + a + " - " + b + " - ((" + mask + " != 0u) ? 1u : 0u))";
-        case 0x2A: return "(" + b + " - " + a + " - ((" + mask + " != 0u) ? 1u : 0u))";
+        case 0x28: return "(" + a + " + " + b + " + (" + mask + " ? 1u : 0u))";
+        case 0x29: return "(" + a + " - " + b + " - (" + mask + " ? 1u : 0u))";
+        case 0x2A: return "(" + b + " - " + a + " - (" + mask + " ? 1u : 0u))";
         case 0x2B: return U("ldexp(" + fa + ", asint(" + b + "))");
         case 0x2F: return "(f32tof16(" + fa + ") | (f32tof16(" + fb + ") << 16))"; // CVT_PKRTZ_F16_F32
         case 0x2E: return "((uint(saturate(" + fa + ") * 65535.0f + 0.5f)) | (uint(saturate(" + fb + ") * 65535.0f + 0.5f) << 16))";
@@ -675,14 +676,18 @@ static bool walk(uint64_t pc, Walker& w) {
                 if (!w.emit && op >= 256) { pc += 8; continue; }
                 // Operandes avec modificateurs abs / neg (operations flottantes)
                 auto fop = [&](uint32_t s, int i) -> std::string {
-                    std::string e = "asfloat(" + w.vsrc(s, 0) + ")";
+                    std::string raw = w.vsrc(s, 0);
+                    if (!((abs_m >> i) & 1) && !((neg_m >> i) & 1)) return raw;
+                    std::string e = "asfloat(" + raw + ")";
                     if ((abs_m >> i) & 1) e = "abs(" + e + ")";
                     if ((neg_m >> i) & 1) e = "(-" + e + ")";
                     return "asuint(" + e + ")";
                 };
                 if (op < 256) {                                      // VOPC en VOP3 : resultat -> SGPR (masque)
                     bool is_x = false;
-                    const std::string c = cmp_expr(op, fop(s0, 0), fop(s1, 1), is_x);
+                    const bool is_int_cmp = (op >= 0x80 && op != 0x88 && op != 0x98);
+                    const std::string c = cmp_expr(op, is_int_cmp ? w.vsrc(s0, 0) : fop(s0, 0),
+                                                   is_int_cmp ? w.vsrc(s1, 0) : fop(s1, 1), is_x);
                     if (c.empty()) { w.fail = "VOP3/VOPC op " + std::to_string(op); return false; }
                     const uint32_t sd = vdst & 0x7F;
                     w.used_mask.insert(sd);
@@ -861,34 +866,41 @@ static bool walk(uint64_t pc, Walker& w) {
                     else w.line("xp = true;");
                     w.has_any_exp = true;
                 }
-                if (w.emit && target == 0) {
+                if (w.emit && target <= 3) {
                     w.has_any_exp = true;
-                    w.line("float4 mprev" + std::to_string(step) + " = mrt0;");
+                    const std::string mvar = "mrt" + std::to_string(target);
+                    if (target > w.max_mrt) w.max_mrt = target;
+                    w.line("float4 mprev" + std::to_string(step) + " = " + mvar + ";");
                     const uint32_t v0 = inst1 & 0xFFU, v1 = (inst1 >> 8) & 0xFFU, v2 = (inst1 >> 16) & 0xFFU, v3 = (inst1 >> 24) & 0xFFU;
                     if (compr) {
                         const std::string a = w.vreg(v0), b = w.vreg(v1);
                         const uint32_t fmt = w.cfg.col_format & 0xF;
+                        std::string rg = "0.0f, 0.0f", ba = "0.0f, 1.0f";
                         if (fmt == 5) {        // UNORM16
-                            w.line("mrt0 = float4(float(" + a + " & 0xFFFFu), float(" + a + " >> 16), float(" + b + " & 0xFFFFu), float(" + b + " >> 16)) / 65535.0f;");
+                            if (en & 0x3u) rg = "float(" + a + " & 0xFFFFu) / 65535.0f, float(" + a + " >> 16) / 65535.0f";
+                            if (en & 0xCu) ba = "float(" + b + " & 0xFFFFu) / 65535.0f, float(" + b + " >> 16) / 65535.0f";
                         } else if (fmt == 6) { // SNORM16
-                            w.line("mrt0 = clamp(float4(float(asint(" + a + " << 16) >> 16), float(asint(" + a + ") >> 16), float(asint(" + b + " << 16) >> 16), float(asint(" + b + ") >> 16)) / 32767.0f, -1.0f, 1.0f);");
+                            if (en & 0x3u) rg = "clamp(float(asint(" + a + " << 16) >> 16) / 32767.0f, -1.0f, 1.0f), clamp(float(asint(" + a + ") >> 16) / 32767.0f, -1.0f, 1.0f)";
+                            if (en & 0xCu) ba = "clamp(float(asint(" + b + " << 16) >> 16) / 32767.0f, -1.0f, 1.0f), clamp(float(asint(" + b + ") >> 16) / 32767.0f, -1.0f, 1.0f)";
                         } else {               // FP16
-                            w.line("mrt0 = float4(f16tof32(" + a + "), f16tof32(" + a + " >> 16), f16tof32(" + b + "), f16tof32(" + b + " >> 16));");
+                            if (en & 0x3u) rg = "f16tof32(" + a + "), f16tof32(" + a + " >> 16)";
+                            if (en & 0xCu) ba = "f16tof32(" + b + "), f16tof32(" + b + " >> 16)";
                         }
+                        w.line(mvar + " = float4(" + rg + ", " + ba + ");");
                     } else {
                         std::string comps[4] = {"0.0f", "0.0f", "0.0f", "1.0f"};
                         const uint32_t vs[4] = {v0, v1, v2, v3};
                         for (int c = 0; c < 4; ++c) if (en & (1u << c)) comps[c] = "asfloat(" + w.vreg(vs[c]) + ")";
-                        w.line("mrt0 = float4(" + comps[0] + ", " + comps[1] + ", " + comps[2] + ", " + comps[3] + ");");
+                        w.line(mvar + " = float4(" + comps[0] + ", " + comps[1] + ", " + comps[2] + ", " + comps[3] + ");");
                     }
                     if (!w.exec_expr.empty()) {
                         w.exp_masked = true;
-                        w.line("mrt0 = " + w.exec_expr + " ? mrt0 : mprev" + std::to_string(step) + ";");
+                        w.line(mvar + " = " + w.exec_expr + " ? " + mvar + " : mprev" + std::to_string(step) + ";");
                         w.line("xp = xp || " + w.exec_expr + ";");
                     } else {
                         w.line("xp = true;");
                     }
-                    w.has_mrt0 = true;
+                    if (target == 0) w.has_mrt0 = true;
                 }
             } else if (enc6 == 0x38U || enc6 == 0x3AU || enc6 == 0x36U) { // MUBUF / MTBUF / DS
                 w.fail = (enc6 == 0x36U) ? "LDS (DS)" : "lecture/ecriture buffer vectorielle";
@@ -976,12 +988,24 @@ const GcnPsProgram* gcn_get_ps_program(uint64_t pc, const GcnPsConfig& cfg, cons
              "  else if (f == 0.0f) r = r || ((m & ((v >> 31) != 0u ? 32u : 64u)) != 0u);\n"
              "  else r = r || ((m & (f < 0 ? 8u : 256u)) != 0u);\n"
              "  return r; }\n";
-        if (w.has_mrtz) s << "struct PSOut { float4 c : SV_Target0; float z : SV_Depth; };\nPSOut PSMain(PSIn IN) {\n";
-        else s << "float4 PSMain(PSIn IN) : SV_Target {\n";
+        const bool multi_out = w.has_mrtz || w.max_mrt > 0;
+        if (multi_out) {
+            s << "struct PSOut {\n";
+            for (uint32_t m = 0; m <= w.max_mrt; ++m) {
+                s << "    float4 c" << m << " : SV_Target" << m << ";\n";
+            }
+            if (w.has_mrtz) s << "    float z : SV_Depth;\n";
+            s << "};\nPSOut PSMain(PSIn IN) {\n";
+        } else {
+            s << "float4 PSMain(PSIn IN) : SV_Target {\n";
+        }
         for (uint32_t v : w.used_vgpr) s << "    uint r" << v << " = 0u;\n";
         for (uint32_t m : w.used_mask) s << "    bool m" << m << " = false;\n";
         for (int e = 0; e < w.evar; ++e) s << "    bool e" << e << " = true;\n";
-        s << "    float4 mrt0 = float4(0.0f, 0.0f, 0.0f, 1.0f);\n    bool xp = false;\n    float oz = IN.pos.z;\n";
+        for (uint32_t m = 0; m <= w.max_mrt; ++m) {
+            s << "    float4 mrt" << m << " = float4(0.0f, 0.0f, 0.0f, 1.0f);\n";
+        }
+        s << "    bool xp = false;\n    float oz = IN.pos.z;\n";
         // VGPR d'entree (SPI_PS_INPUT_ADDR) : barycentriques (inutiles : on lit les attributs
         // interpoles par le materiel) puis position ecran
         {
@@ -1000,8 +1024,14 @@ const GcnPsProgram* gcn_get_ps_program(uint64_t pc, const GcnPsConfig& cfg, cons
         }
         s << w.body.str();
         if (w.exp_masked) s << "    if (!xp) discard;\n";
-        if (w.has_mrtz) s << "    PSOut o; o.c = mrt0; o.z = saturate(oz); return o;\n}\n";
-        else s << "    return mrt0;\n}\n";
+        if (multi_out) {
+            s << "    PSOut o;\n";
+            for (uint32_t m = 0; m <= w.max_mrt; ++m) s << "    o.c" << m << " = mrt" << m << ";\n";
+            if (w.has_mrtz) s << "    o.z = saturate(oz);\n";
+            s << "    return o;\n}\n";
+        } else {
+            s << "    return mrt0;\n}\n";
+        }
         prog.exports_color = w.has_mrt0;
         prog.ok = true;
         prog.hlsl = s.str();

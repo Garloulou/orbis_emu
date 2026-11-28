@@ -120,7 +120,11 @@ static int SYSV_ABI hle_sceKernelWaitEventFlag(uintptr_t ef, uint64_t bitPattern
             return -0x7FFDFFC4;
         }
     }
-    if (pTimeout) *pTimeout = 0;
+    if (pTimeout) {
+        auto now = std::chrono::steady_clock::now();
+        int64_t rem = (deadline > now) ? std::chrono::duration_cast<std::chrono::microseconds>(deadline - now).count() : 0;
+        *pTimeout = static_cast<uint32_t>(std::min<int64_t>(rem, UINT32_MAX));
+    }
     if (resultPat) *resultPat = obj->bitPattern;
     if (waitMode & 0x10) obj->bitPattern = 0;                 // CLEAR_ALL
     else if (waitMode & 0x20) obj->bitPattern &= ~bitPattern; // CLEAR_PAT
@@ -156,7 +160,10 @@ static int SYSV_ABI hle_sceKernelCancelEventFlag(uintptr_t ef, uint64_t setPatte
 }
 static int SYSV_ABI hle_sceKernelDeleteEventFlag(uintptr_t ef) {
     std::lock_guard<std::mutex> lock(g_sync_map_mutex);
-    g_ef_map.erase(ef);
+    if (g_ef_map.erase(ef) == 0) {
+        HLE_ERR("EventFlag", "sceKernelDeleteEventFlag handle invalide 0x" << std::hex << ef << std::dec);
+        return -0x7FFDFFFD;
+    }
     return 0;
 }
 

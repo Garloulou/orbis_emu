@@ -56,6 +56,19 @@
 // Utilisable uniquement dans une fonction register_xxx(SyscallManager& mgr).
 #define REG_HLE(fn_name, impl) mgr.register_symbol(fn_name, 0, reinterpret_cast<uintptr_t>(&impl))
 
+// Journalisation HLE structuree :
+//  - HLE_ERR(...) : toujours affiche sur stderr pour les erreurs/parametres invalides.
+//  - HLE_DBG(...) : affiche uniquement si ORBIS_LOG_HLE=1 (diagnostic detaille sans ralentir).
+inline bool hle_debug_log_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("ORBIS_LOG_HLE");
+        return e && *e && *e != '0';
+    }();
+    return on;
+}
+#define HLE_ERR(mod, msg) do { std::cerr << "[HLE-ERR][" << (mod) << "] " << msg << "\n"; } while (0)
+#define HLE_DBG(mod, msg) do { if (hle_debug_log_enabled()) std::cout << "[HLE-DBG][" << (mod) << "] " << msg << "\n"; } while (0)
+
 namespace Kernel {
 
 namespace fs = std::filesystem;

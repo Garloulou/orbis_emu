@@ -473,10 +473,9 @@ bool VirtualMemoryManager::free(void* addr, size_t size) {
             }
 
             if (effective_size < tracked_size) {
-                // Split : on réduit la région
+                // Split : on réduit la région en conservant alloc_base intact pour le MEM_RELEASE final
                 m_region_by_start.erase(raw);
                 region.start += effective_size;
-                if (region.alloc_base == raw) region.alloc_base += effective_size;
                 m_region_by_start[region.start] = idx;
                 skip_os_free = true;
                 m_index_dirty = true;
@@ -490,6 +489,11 @@ bool VirtualMemoryManager::free(void* addr, size_t size) {
                 }
                 m_regions.pop_back();
                 m_index_dirty = true;
+                if (!skip_os_free && base_to_free != 0) {
+                    for (const auto& r : m_regions) {
+                        if (r.alloc_base == base_to_free) { skip_os_free = true; break; }
+                    }
+                }
             }
         }
     }
@@ -628,6 +632,7 @@ int VirtualMemoryManager::allocate_direct_memory(uint64_t search_start, uint64_t
 
 int VirtualMemoryManager::release_direct_memory(uint64_t start, size_t length) {
     if (length == 0) return 0;
+    if (length > UINT64_MAX - start) return -0x7FFDFFEA;
 
     uint64_t rel_start = align_down_page(start);
     uint64_t rel_end = align_up_page(start + length);
