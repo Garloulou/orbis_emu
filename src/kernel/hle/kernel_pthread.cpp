@@ -3,6 +3,7 @@
 // =========================================================================
 
 #include "kernel/hle/hle_internal.h"
+#include <unordered_set>
 #include "kernel/hle/thread_internal.h"
 
 namespace Kernel {
@@ -487,7 +488,6 @@ static int SYSV_ABI hle_pthread_create(uintptr_t* thread, const void* attr, void
     return (hle_scePthreadCreate(thread, attr, start_routine, arg, "posix_thread") == 0) ? 0 : 11;
 }
 
-static int SYSV_ABI hle_pthread_cancel(uintptr_t thread) { (void)thread; return 0; }
 static int SYSV_ABI hle_scePthreadRename(uintptr_t thread, const char* name) { (void)thread; (void)name; return 0; }
 static int SYSV_ABI hle_scePthreadGetthreadid() {
     if (t_tcb_addr) return *reinterpret_cast<int32_t*>(t_tcb_addr + 0x38);
@@ -500,6 +500,44 @@ static int SYSV_ABI hle_pthread_cleanup_pop(int execute) { (void)execute; return
 // -------------------------------------------------------------------------
 // Enregistrement des symboles HLE de ce module
 // -------------------------------------------------------------------------
+// pthread_attr_setstack(attr, addr, size) : memorise (les threads hote ont leur propre pile,
+// mais scePthreadAttrGet/Getstack renvoient les valeurs fournies par le jeu)
+static int SYSV_ABI hle_pthread_attr_setstack(void* attr, void* addr, size_t size) {
+    if (!attr || !addr || size < 16384) return 22;
+    std::lock_guard<std::mutex> lock(g_thread_mutex);
+    auto& a = g_thread_attrs[attr];
+    a.stackaddr = addr;
+    a.stacksize = size;
+    return 0;
+}
+static int SYSV_ABI hle_scePthreadAttrSetstack(void* attr, void* addr, size_t size) {
+    return hle_pthread_attr_setstack(attr, addr, size) == 0 ? 0 : -0x7FFDFFEA;
+}
+// Annulation differee : demande memorisee, executee au prochain point d'annulation
+// (pthread_testcancel) du thread cible.
+static std::mutex g_cancel_mtx;
+static std::unordered_set<uintptr_t> g_cancel_requests;
+static int SYSV_ABI hle_pthread_cancel(uintptr_t thread) {
+    std::lock_guard<std::mutex> lock(g_thread_mutex);
+    auto obj = find_thread_locked(thread);
+    if (!obj) return 3; // ESRCH
+    std::lock_guard<std::mutex> lk(g_cancel_mtx);
+    g_cancel_requests.insert(obj->id);
+    return 0;
+}
+static int SYSV_ABI hle_scePthreadCancel(uintptr_t thread) {
+    return hle_pthread_cancel(thread) == 0 ? 0 : -0x7FFDFFFD;
+}
+static void SYSV_ABI hle_pthread_exit(void* retval);
+static void SYSV_ABI hle_pthread_testcancel() {
+    if (!t_this_thread) return;
+    bool cancel = false;
+    {
+        std::lock_guard<std::mutex> lk(g_cancel_mtx);
+        cancel = g_cancel_requests.erase(t_this_thread->id) > 0;
+    }
+    if (cancel) hle_pthread_exit(reinterpret_cast<void*>(-1)); // PTHREAD_CANCELED
+}
 void register_kernel_pthread(SyscallManager& mgr) {
     // Synchronisation (POSIX + scePthread + Kernel Sema/EventFlag/Equeue)
     REG_HLE("pthread_once", hle_pthread_once);
@@ -524,6 +562,12 @@ void register_kernel_pthread(SyscallManager& mgr) {
     REG_HLE("scePthreadAttrGetdetachstate", hle_pthread_attr_getdetachstate);
     REG_HLE("pthread_attr_setstacksize", hle_pthread_attr_setstacksize);
     REG_HLE("scePthreadAttrSetstacksize", hle_pthread_attr_setstacksize);
+    REG_HLE("pthread_attr_setstack", hle_pthread_attr_setstack);
+    REG_HLE("scePthreadAttrSetstack", hle_scePthreadAttrSetstack);
+    REG_HLE("pthread_cancel", hle_pthread_cancel);
+    REG_HLE("scePthreadCancel", hle_scePthreadCancel);
+    REG_HLE("pthread_testcancel", hle_pthread_testcancel);
+    REG_HLE("scePthreadTestcancel", hle_pthread_testcancel);
     REG_HLE("pthread_attr_getstacksize", hle_pthread_attr_getstacksize);
     REG_HLE("scePthreadAttrGetstacksize", hle_pthread_attr_getstacksize);
     REG_HLE("pthread_attr_getstack", hle_pthread_attr_getstack);
@@ -553,7 +597,6 @@ void register_kernel_pthread(SyscallManager& mgr) {
     REG_HLE("scePthreadSelf", hle_pthread_self);
     REG_HLE("pthread_equal", hle_pthread_equal);
     REG_HLE("scePthreadEqual", hle_pthread_equal);
-    REG_HLE("pthread_cancel", hle_pthread_cancel);
     REG_HLE("scePthreadRename", hle_scePthreadRename);
     REG_HLE("scePthreadGetname", hle_pthread_attr_stub);
     REG_HLE("scePthreadSetaffinity", hle_scePthreadSetaffinity);

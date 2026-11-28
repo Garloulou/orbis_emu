@@ -210,6 +210,7 @@ void SyscallManager::register_prx_symbol(const std::string& name, uint64_t nid, 
 void SyscallManager::register_default_hle() {
     register_kernel_process(*this);
     register_kernel_libc(*this);
+    register_kernel_libc_ext(*this);
     register_kernel_tls(*this);
     register_kernel_vfs(*this);
     register_kernel_memory(*this);
@@ -241,6 +242,7 @@ void SyscallManager::register_sce_libraries() {
     register_sce_videodec(*this);
     register_sce_vr(*this);
     register_sce_misc(*this);
+    register_sce_system_ext(*this);
 }
 
 uintptr_t SyscallManager::resolve(const std::string& name, bool* out_resolved) {

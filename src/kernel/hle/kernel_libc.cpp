@@ -61,27 +61,20 @@ static int SYSV_ABI hle_posix_memalign(void** out, size_t align, size_t size) {
 // overflow_arg_area, reg_save_area}), incompatible avec celui de Windows. On lit
 // donc les arguments a la main, puis chaque conversion est formatee par snprintf hote.
 // -------------------------------------------------------------------------
-struct SysvVaList {
-    uint32_t gp_offset;
-    uint32_t fp_offset;
-    uint8_t* overflow_arg_area;
-    uint8_t* reg_save_area;
-};
-
-static uint64_t sysv_next_gp(SysvVaList* ap) {
+uint64_t sysv_next_gp(SysvVaList* ap) {
     uint64_t v;
     if (ap->gp_offset < 48) { std::memcpy(&v, ap->reg_save_area + ap->gp_offset, 8); ap->gp_offset += 8; }
     else { std::memcpy(&v, ap->overflow_arg_area, 8); ap->overflow_arg_area += 8; }
     return v;
 }
-static double sysv_next_fp(SysvVaList* ap) {
+double sysv_next_fp(SysvVaList* ap) {
     double v;
     if (ap->fp_offset < 176) { std::memcpy(&v, ap->reg_save_area + ap->fp_offset, 8); ap->fp_offset += 16; }
     else { std::memcpy(&v, ap->overflow_arg_area, 8); ap->overflow_arg_area += 8; }
     return v;
 }
 
-static int sysv_format(char* out, size_t n, const char* fmt, SysvVaList* ap) {
+std::string sysv_format_str(const char* fmt, SysvVaList* ap) {
     std::string res;
     if (!fmt) fmt = "";
     for (const char* p = fmt; *p; ++p) {
@@ -134,6 +127,11 @@ static int sysv_format(char* out, size_t n, const char* fmt, SysvVaList* ap) {
             res.push_back('%'); res.push_back(conv);
         }
     }
+    return res;
+}
+
+int sysv_format(char* out, size_t n, const char* fmt, SysvVaList* ap) {
+    const std::string res = sysv_format_str(fmt, ap);
     if (out && n > 0) {
         const size_t c = std::min(res.size(), n - 1);
         std::memcpy(out, res.data(), c);
@@ -153,7 +151,6 @@ static int SYSV_ABI hle_vsprintf(char* out, const char* fmt, SysvVaList* ap) {
 // tous les registres d'arguments System V (6 entiers + xmm0-7), et la va_list est
 // reconstruite a la main. Les arguments suivants sont sur la pile de l'appelant,
 // juste apres l'adresse de retour (frame + 16).
-struct SysvRegSave { uint64_t gp[6]; double fp[16]; }; // fp : 8 slots de 16 octets
 
 __attribute__((noinline)) static int SYSV_ABI
 hle_snprintf(char* out, size_t n, const char* fmt, uint64_t a3, uint64_t a4, uint64_t a5,

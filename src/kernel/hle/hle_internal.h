@@ -168,5 +168,32 @@ void register_sce_fiber(SyscallManager& mgr);
 void register_sce_videodec(SyscallManager& mgr);
 void register_sce_vr(SyscallManager& mgr);
 void register_sce_misc(SyscallManager& mgr);
+void register_kernel_libc_ext(SyscallManager& mgr);
+void register_sce_system_ext(SyscallManager& mgr);
+void register_sce_np_ext(SyscallManager& mgr);
+void register_sce_net_ext(SyscallManager& mgr);
+void register_sce_media_ext(SyscallManager& mgr);
+
+// --- va_list System V et formatage printf (kernel_libc.cpp) ---------------
+struct SysvVaList {
+    uint32_t gp_offset;
+    uint32_t fp_offset;
+    uint8_t* overflow_arg_area;
+    uint8_t* reg_save_area;
+};
+struct SysvRegSave { uint64_t gp[6]; double fp[16]; }; // fp : 8 slots de 16 octets
+uint64_t sysv_next_gp(SysvVaList* ap);
+double sysv_next_fp(SysvVaList* ap);
+// Formate fmt avec les arguments de ap ; renvoie la longueur complete (comme snprintf).
+int sysv_format(char* out, size_t n, const char* fmt, SysvVaList* ap);
+std::string sysv_format_str(const char* fmt, SysvVaList* ap);
+
+// --- VFS (kernel_vfs.cpp) ---------------------------------------------------
+// Chemin PS4 (/app0, /savedata0, /temp0...) -> chemin hote.
+std::string vfs_translate_path(const char* ps4_path);
+// Dossier hote des donnees utilisateur du jeu (sauvegardes...).
+std::string vfs_user_base();
+// Associe un prefixe PS4 (ex. "/savedata1") a un dossier hote ; host_dir vide = demontage.
+void vfs_set_mount(const std::string& ps4_prefix, const std::string& host_dir);
 
 } // namespace Kernel
