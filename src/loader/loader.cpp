@@ -77,6 +77,13 @@ static const SysModuleIndex& sysmodule_index() {
             "libscefontft", "libscefreetypeot", "libscefreetype", "libscefreetypeol", "libscefreetypeoptbm",
             "libscejpegdec", "libscejpegenc", "libscepngdec", "libscepngenc", "libscesha1", "libscemd5",
             "libscexml", "libscezlib",
+            // Codecs, parseurs d'images et polices : calcul pur, sans service systeme
+            "libsceaudiodeccpu", "libsceaudiodeccpuddp", "libsceaudiodeccpudtshdlbr",
+            "libsceaudiodeccpuhevag", "libsceaudiodeccpum4aac", "libsceat9enc", "libscem4aacenc",
+            "libsceopusceltdec", "libsceopusceltenc", "libsceopusdec", "libsceopussilkenc",
+            "libscefontgs", "libscefreetypehinter", "libscefreetypeoptol", "libscefreetypesubfunc",
+            "libscejpegparser", "libscepngparser", "libscegifparser", "libsceimageutil",
+            "libscesrcutl", "libscerandom",
             // Fournis par le jeu dans sce_module en general ; sinon (ex : Soul Hackers 2, Unity/IL2CPP)
             // le jeu compte sur ceux du firmware. La version du jeu reste prioritaire (cherchee avant).
             "libc", "libscefios2"};
