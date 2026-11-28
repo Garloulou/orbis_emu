@@ -244,6 +244,64 @@ static int SYSV_ABI hle_sceKernelMtypeprotect(const void* addr, size_t len, int 
     return hle_sceKernelMprotect(addr, len, prot);
 }
 static int SYSV_ABI hle_sceKernelMunlock(const void* addr, size_t len) { (void)addr; (void)len; return 0; } // pas de swap
+
+// sceKernelMemoryPoolExpand(searchStart, searchEnd, len, alignment, *physAddrOut)
+static int SYSV_ABI hle_sceKernelMemoryPoolExpand(uint64_t searchStart, uint64_t searchEnd, size_t len, size_t alignment, uint64_t* physAddrOut) {
+    if (!SyscallManager::instance()) return -0x7FFDFFEA;
+    uint64_t phys = 0;
+    int r = SyscallManager::instance()->vm().allocate_direct_memory(searchStart, searchEnd, len, alignment, 0, &phys);
+    if (r == 0 && physAddrOut) *physAddrOut = phys;
+    std::cout << "[HLE - sceKernelMemoryPoolExpand] len=0x" << std::hex << len << " -> phys=0x" << phys << " r=" << std::dec << r << "\n";
+    return r;
+}
+
+// sceKernelMemoryPoolReserve(addrIn, len, alignment, flags, *addrOut)
+static int SYSV_ABI hle_sceKernelMemoryPoolReserve(void* addrIn, size_t len, size_t alignment, int flags, void** addrOut) {
+    (void)alignment; (void)flags;
+    if (len == 0) return -0x7FFDFFEA;
+#ifdef _WIN32
+    void* ptr = VirtualAlloc(addrIn, len, MEM_RESERVE, PAGE_NOACCESS);
+    if (!ptr && addrIn) ptr = VirtualAlloc(nullptr, len, MEM_RESERVE, PAGE_NOACCESS);
+#else
+    void* ptr = SyscallManager::instance()
+        ? SyscallManager::instance()->vm().allocate_aligned(reinterpret_cast<uintptr_t>(addrIn), len,
+            std::max<size_t>(alignment, VirtualMemoryManager::PAGE_SIZE), MemoryProtection::ReadWriteExecute,
+            (flags & 0x10) != 0, 0, 0, false, false, "MemoryPool")
+        : nullptr;
+#endif
+    if (!ptr) {
+        std::cout << "[HLE - sceKernelMemoryPoolReserve] ECHEC addrIn=" << addrIn << " len=0x" << std::hex << len << std::dec << "\n";
+        return -0x7FFDFFF4; // ENOMEM
+    }
+    if (addrOut) *addrOut = ptr;
+    std::cout << "[HLE - sceKernelMemoryPoolReserve] addrIn=" << addrIn << " len=0x" << std::hex << len << " -> " << ptr << std::dec << "\n";
+    return 0;
+}
+
+// sceKernelMemoryPoolCommit(addr, len, memType, prot, flags)
+static int SYSV_ABI hle_sceKernelMemoryPoolCommit(void* addr, size_t len, int memType, int prot, int flags) {
+    (void)memType; (void)flags;
+    if (!addr || len == 0) return -0x7FFDFFEA;
+#ifdef _WIN32
+    DWORD win_prot = PAGE_READWRITE;
+    if (prot & 4) win_prot = (prot & 2) ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_READ;
+    else if (prot == 1) win_prot = PAGE_READONLY;
+    void* p = VirtualAlloc(addr, len, MEM_COMMIT, win_prot);
+    if (!p) return -0x7FFDFFF4; // ENOMEM
+#else
+    if (SyscallManager::instance()) {
+        SyscallManager::instance()->vm().protect(addr, len, VirtualMemoryManager::from_ps4_prot(prot));
+    }
+#endif
+    return 0;
+}
+
+// sceKernelMemoryPoolDecommit(addr, len, flags)
+static int SYSV_ABI hle_sceKernelMemoryPoolDecommit(void* addr, size_t len, int flags) {
+    (void)addr; (void)len; (void)flags;
+    return 0;
+}
+
 void register_kernel_memory(SyscallManager& mgr) {
     // Memoire virtuelle & Direct Memory
     REG_HLE("mmap", hle_mmap);
@@ -274,6 +332,10 @@ void register_kernel_memory(SyscallManager& mgr) {
     REG_HLE("sceKernelDirectMemoryQuery", hle_sceKernelDirectMemoryQuery);
     REG_HLE("sceKernelGetDirectMemoryType", hle_sceKernelGetDirectMemoryType);
     REG_HLE("sceKernelSetVirtualRangeName", hle_sceKernelSetVirtualRangeName);
+    REG_HLE("sceKernelMemoryPoolExpand", hle_sceKernelMemoryPoolExpand);
+    REG_HLE("sceKernelMemoryPoolReserve", hle_sceKernelMemoryPoolReserve);
+    REG_HLE("sceKernelMemoryPoolCommit", hle_sceKernelMemoryPoolCommit);
+    REG_HLE("sceKernelMemoryPoolDecommit", hle_sceKernelMemoryPoolDecommit);
 }
 
 } // namespace Kernel
