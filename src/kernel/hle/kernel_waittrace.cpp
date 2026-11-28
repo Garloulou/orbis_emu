@@ -110,7 +110,8 @@ void wait_trace_tick(const char* what, uint64_t ret, const uint64_t* gs) {
     {
         static const auto t_start = std::chrono::steady_clock::now();
         const char c0 = what[0];
-        if (c0 == 'S' && std::strncmp(what, "Submit", 6) == 0 || std::strcmp(what, "SetEventFlag") == 0 || std::strcmp(what, "SignalSema") == 0) {
+        static const bool s_tl = []() { const char* e = std::getenv("ORBIS_TRACE_WAIT"); return e && *e == '1'; }();
+        if (s_tl && ((c0 == 'S' && std::strncmp(what, "Submit", 6) == 0) || std::strcmp(what, "SetEventFlag") == 0 || std::strcmp(what, "SignalSema") == 0)) {
             std::cout << "[TL] " << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_start).count()
                       << " tid=" << GetCurrentThreadId() << " " << what << " ret=0x" << std::hex << ret << std::dec << "\n";
         }

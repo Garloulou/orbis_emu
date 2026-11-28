@@ -8,10 +8,14 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
-#include <unordered_set>
+#include <condition_variable>
 #include <cstring>
+#include <functional>
 #include <iostream>
+#include <mutex>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifdef _WIN32
@@ -645,7 +649,8 @@ void GnmProcessor::handle_type3(uint8_t opcode, uint32_t header, const uint32_t*
             break;
         }
 
-        case IT_DRAW_INDEX_OFFSET_2: {
+        case IT_DRAW_INDEX_OFFSET_2:
+        case 0x35: { // PKT3_DRAW_INDEX_OFFSET_2 (AMD CIK / PS4 Gnmx)
             if (count >= 3) {
                 uint32_t idx_off = payload[1];
                 uint32_t idx_cnt = payload[2];
@@ -1361,7 +1366,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
     auto try_vtable = [&](uint64_t vt) -> bool {
         if (!is_valid_gpu_ptr(vt, 16)) return false;
         const uint32_t* vdesc = reinterpret_cast<const uint32_t*>(vt);
-        uint64_t a = static_cast<uint64_t>(vdesc[0]) | (static_cast<uint64_t>(vdesc[1] & 0xFFFFU) << 32);
+        uint64_t a = static_cast<uint64_t>(vdesc[0]) | (static_cast<uint64_t>(vdesc[1] & 0xFFFU) << 32);
         uint32_t s = (vdesc[1] >> 16) & 0x3FFFU;
         uint32_t nr = vdesc[2];
         if (s >= 12 && nr > 0 && is_valid_gpu_ptr(a, s)) {
@@ -1421,7 +1426,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
         for (uint32_t k = 1; k <= 5; ++k) {
             if (!is_valid_gpu_ptr(vtable_addr + k * 16ULL, 16)) break;
             const uint32_t* vk = reinterpret_cast<const uint32_t*>(vtable_addr + k * 16ULL);
-            uint64_t a = static_cast<uint64_t>(vk[0]) | (static_cast<uint64_t>(vk[1] & 0xFFFFU) << 32);
+            uint64_t a = static_cast<uint64_t>(vk[0]) | (static_cast<uint64_t>(vk[1] & 0xFFFU) << 32);
             uint32_t s = (vk[1] >> 16) & 0x3FFFU;
             uint32_t nr = vk[2];
             uint32_t d = (vk[3] >> 15) & 0xFU;
@@ -1500,10 +1505,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
     const bool col_all_ok  = col_addr && col_nrec && range_ok(col_addr, col_stride, col_nrec, 4);
     const bool norm_all_ok = norm_addr && norm_nrec && range_ok(norm_addr, norm_stride, norm_nrec, 12);
 
-    auto transform_vert = [&](uint32_t v_idx) -> SimpleVert {
-        if (v_idx < s_vcache.size() && s_vstamp[v_idx] == s_draw_stamp) {
-            return s_vcache[v_idx];
-        }
+    auto compute_vert = [&](uint32_t v_idx, uint64_t& ok_cnt, uint64_t& fail_cnt) -> SimpleVert {
         SimpleVert sv{0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f};
         bool vm_ok = false;
         if (use_vs_vm) {
@@ -1516,13 +1518,13 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                     sv.v = vo.params[0][1];
                 }
                 vm_ok = true;
-                ++s_rstats.vm_ok_verts;
+                ++ok_cnt;
                 if (v_idx < s_vparams.size()) {
                     std::memcpy(s_vparams[v_idx].p, vo.params, sizeof(VsParams));
                     s_vparam_stamp[v_idx] = s_draw_stamp;
                 }
             } else {
-                ++s_rstats.vm_fail_verts;
+                ++fail_cnt;
             }
         }
         if (!vm_ok && has_vb) {
@@ -1616,6 +1618,100 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
         }
         return sv;
     };
+
+    auto transform_vert = [&](uint32_t v_idx) -> SimpleVert {
+        if (v_idx < s_vcache.size() && s_vstamp[v_idx] == s_draw_stamp) {
+            return s_vcache[v_idx];
+        }
+        return compute_vert(v_idx, s_rstats.vm_ok_verts, s_rstats.vm_fail_verts);
+    };
+
+    if (use_vs_vm && index_count >= 256 && !s_vcache.empty()) {
+        static std::vector<uint32_t> s_qstamp;
+        static std::vector<uint32_t> s_uniq;
+        if (s_qstamp.size() < s_vcache.size()) s_qstamp.resize(s_vcache.size(), 0);
+        s_uniq.clear();
+        for (uint32_t i = 0; i < index_count; ++i) {
+            uint32_t vi = fetch_index(i);
+            if (vi < s_vcache.size() && s_qstamp[vi] != s_draw_stamp) {
+                s_qstamp[vi] = s_draw_stamp;
+                s_uniq.push_back(vi);
+            }
+        }
+        if (s_uniq.size() >= 128) {
+            struct VsPool {
+                uint32_t nworkers = 0;
+                std::vector<std::thread> threads;
+                std::mutex mtx;
+                std::condition_variable cv_work, cv_done;
+                std::function<void(uint32_t)> task;
+                uint32_t gen = 0;
+                uint32_t active = 0;
+                bool stop = false;
+                VsPool() {
+                    uint32_t hc = std::thread::hardware_concurrency();
+                    nworkers = std::min(8u, std::max(2u, hc ? hc : 4u));
+                    threads.reserve(nworkers);
+                    for (uint32_t w = 0; w < nworkers; ++w) {
+                        threads.emplace_back([this, w]() {
+                            uint32_t my_gen = 0;
+                            for (;;) {
+                                std::function<void(uint32_t)> fn;
+                                {
+                                    std::unique_lock<std::mutex> lk(mtx);
+                                    cv_work.wait(lk, [&]() { return stop || gen != my_gen; });
+                                    if (stop) return;
+                                    my_gen = gen;
+                                    fn = task;
+                                }
+                                fn(w);
+                                {
+                                    std::lock_guard<std::mutex> lk(mtx);
+                                    if (--active == 0) cv_done.notify_one();
+                                }
+                            }
+                        });
+                    }
+                }
+                ~VsPool() {
+                    {
+                        std::lock_guard<std::mutex> lk(mtx);
+                        stop = true;
+                    }
+                    cv_work.notify_all();
+                    for (auto& t : threads) if (t.joinable()) t.join();
+                }
+            };
+            static VsPool s_pool;
+            const uint32_t nw = s_pool.nworkers;
+            const uint32_t total = static_cast<uint32_t>(s_uniq.size());
+            std::vector<uint64_t> wok(nw, 0), wfail(nw, 0);
+            {
+                std::lock_guard<std::mutex> lk(s_pool.mtx);
+                s_pool.task = [&](uint32_t w) {
+                    const uint32_t beg = static_cast<uint32_t>((static_cast<uint64_t>(total) * w) / nw);
+                    const uint32_t end = static_cast<uint32_t>((static_cast<uint64_t>(total) * (w + 1)) / nw);
+                    uint64_t ok = 0, fail = 0;
+                    for (uint32_t j = beg; j < end; ++j) {
+                        compute_vert(s_uniq[j], ok, fail);
+                    }
+                    wok[w] = ok;
+                    wfail[w] = fail;
+                };
+                s_pool.active = nw;
+                ++s_pool.gen;
+            }
+            s_pool.cv_work.notify_all();
+            {
+                std::unique_lock<std::mutex> lk(s_pool.mtx);
+                s_pool.cv_done.wait(lk, [&]() { return s_pool.active == 0; });
+            }
+            for (uint32_t w = 0; w < nw; ++w) {
+                s_rstats.vm_ok_verts += wok[w];
+                s_rstats.vm_fail_verts += wfail[w];
+            }
+        }
+    }
 
     uint32_t h = static_cast<uint32_t>(m_state.total_draws * 2654435761U);
     uint8_t base_r = 80 + ((h >> 0) & 0x9F);

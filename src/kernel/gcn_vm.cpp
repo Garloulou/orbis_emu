@@ -4,6 +4,7 @@
 #include <cmath>
 #include <algorithm>
 #include <unordered_map>
+#include <unordered_set>
 #include <mutex>
 #include <vector>
 #include <iostream>
@@ -1065,15 +1066,22 @@ struct GcnThread {
                     else                out_v = f32_to_u32(f16_to_f32(p[c]));
                     vgpr[(vdata + c) & 0xFF] = out_v;
                 }
-                if (count > ncomp && ncomp < 4 && nfmt != 4 && nfmt != 5) vgpr[(vdata + 3) & 0xFF] = f32_to_u32(1.0f);
+                for (uint32_t c = ncomp; c < count && c < 4; ++c) {
+                    vgpr[(vdata + c) & 0xFF] = (c == 3) ? ((nfmt == 4 || nfmt == 5) ? 1U : f32_to_u32(1.0f)) : 0U;
+                }
             }
             return;
         }
-        // Défaut : 32-bit dwords
-        if (gcn_is_valid_ptr(addr, count * 4)) {
+        // Formats 32-bit par canal : dfmt 14 = 32_32_32_32, 13 = 32_32_32, 11 = 32_32, 4 = 32
+        uint32_t ncomp = (dfmt == 13) ? 3U : ((dfmt == 11) ? 2U : ((dfmt == 4) ? 1U : 4U));
+        uint32_t nread = std::min(count, ncomp);
+        if (gcn_is_valid_ptr(addr, nread * 4)) {
             const uint32_t* p = reinterpret_cast<const uint32_t*>(addr);
-            for (uint32_t c = 0; c < count; ++c) {
+            for (uint32_t c = 0; c < nread; ++c) {
                 vgpr[(vdata + c) & 0xFF] = p[c];
+            }
+            for (uint32_t c = nread; c < count && c < 4; ++c) {
+                vgpr[(vdata + c) & 0xFF] = (c == 3) ? ((nfmt == 4 || nfmt == 5) ? 1U : f32_to_u32(1.0f)) : 0U;
             }
         }
     }
@@ -1352,27 +1360,34 @@ struct GcnThread {
                         break;
                     }
                     case 14: res = u0 & u1; scc = (res != 0); break;
-                    case 15: {
-                        uint64_t a = u0 | (static_cast<uint64_t>(read_src(ssrc0 + 1, lit)) << 32);
-                        uint64_t b = u1 | (static_cast<uint64_t>(read_src(ssrc1 + 1, lit)) << 32);
-                        uint64_t r64 = a & b;
-                        write_sgpr64(sdst, r64);
-                        scc = (r64 != 0) ? 1 : 0;
-                        pc += used_lit ? 8 : 4;
-                        continue;
-                    }
                     case 16: res = u0 | u1; scc = (res != 0); break;
-                    case 17: {
-                        uint64_t a = u0 | (static_cast<uint64_t>(read_src(ssrc0 + 1, lit)) << 32);
-                        uint64_t b = u1 | (static_cast<uint64_t>(read_src(ssrc1 + 1, lit)) << 32);
-                        uint64_t r64 = a | b;
-                        write_sgpr64(sdst, r64);
-                        scc = (r64 != 0) ? 1 : 0;
-                        pc += used_lit ? 8 : 4;
-                        continue;
-                    }
                     case 18: res = u0 ^ u1; scc = (res != 0); break;
                     case 20: res = u0 & ~u1; scc = (res != 0); break;
+                    case 22: res = u0 | ~u1; scc = (res != 0); break;
+                    case 24: res = ~(u0 & u1); scc = (res != 0); break;
+                    case 26: res = ~(u0 | u1); scc = (res != 0); break;
+                    case 28: res = ~(u0 ^ u1); scc = (res != 0); break;
+                    case 15: case 17: case 19: case 21: case 23: case 25: case 27: case 29: {
+                        auto hi32 = [&](uint32_t s) -> uint32_t {
+                            if (s < 103 || s == 106 || s == 126) return read_src(s + 1, lit);
+                            return (s >= 193 && s <= 208) ? 0xFFFFFFFFU : 0U;
+                        };
+                        uint64_t a = u0 | (static_cast<uint64_t>(hi32(ssrc0)) << 32);
+                        uint64_t b = u1 | (static_cast<uint64_t>(hi32(ssrc1)) << 32);
+                        uint64_t r64 = 0;
+                        if (op == 15) r64 = a & b;
+                        else if (op == 17) r64 = a | b;
+                        else if (op == 19) r64 = a ^ b;
+                        else if (op == 21) r64 = a & ~b;
+                        else if (op == 23) r64 = a | ~b;
+                        else if (op == 25) r64 = ~(a & b);
+                        else if (op == 27) r64 = ~(a | b);
+                        else r64 = ~(a ^ b);
+                        write_sgpr64(sdst, r64);
+                        scc = (r64 != 0) ? 1 : 0;
+                        pc += used_lit ? 8 : 4;
+                        continue;
+                    }
                     case 30: res = u0 << (u1 & 31U); break;
                     case 32: res = u0 >> (u1 & 31U); break;
                     case 34: res = static_cast<uint32_t>(static_cast<int32_t>(u0) >> (u1 & 31U)); break;
@@ -1624,7 +1639,9 @@ struct GcnThread {
                 bool is_store = false;
                 uint32_t count = 4;
                 if (enc6 == 0x3AU) {
-                    count = (op <= 3) ? (op + 1) : 4;
+                    if (op <= 3) count = op + 1;
+                    else if (op >= 4 && op <= 7) { count = op - 3; is_store = true; }
+                    else count = 4;
                 } else {
                     if (op <= 3) count = op + 1;
                     else if (op >= 4 && op <= 7) { count = op - 3; is_store = true; }
@@ -1633,7 +1650,7 @@ struct GcnThread {
                 }
 
                 uint64_t base = static_cast<uint64_t>(sgpr[srsrc]) |
-                                (static_cast<uint64_t>(sgpr[srsrc + 1] & 0xFFFFU) << 32);
+                                (static_cast<uint64_t>(sgpr[srsrc + 1] & 0xFFFU) << 32);
                 uint32_t stride = (sgpr[srsrc + 1] >> 16) & 0x3FFFU;
                 uint32_t nrec   = sgpr[srsrc + 2];
 
@@ -1858,7 +1875,7 @@ void GcnVm::run_compute_shader(const GpuState& state,
 
     uint32_t rsrc2 = state.sh_regs[0x213];
     uint32_t user_sgpr = (rsrc2 >> 1) & 0x1FU;
-    if (user_sgpr == 0 || user_sgpr > 15) user_sgpr = 14;
+    if (user_sgpr == 0 || user_sgpr > 16) user_sgpr = 16;
 
     const uint64_t total64 = static_cast<uint64_t>(tg_x) * tg_y * tg_z * ntx * nty * ntz;
     if (total64 > 262144U) return; // Garde-fou anti-boucle infinie
