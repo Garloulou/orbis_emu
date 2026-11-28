@@ -1,5 +1,6 @@
 #include "kernel/opengl_backend.h"
 #include "kernel/d3d11_backend.h"
+#include "kernel/d3d12_backend.h"
 #include "kernel/gcn_vm.h"
 #include <algorithm>
 #include <cmath>
@@ -69,6 +70,7 @@
 namespace Kernel {
 
 static std::atomic<bool> g_prefer_opengl{false};
+static std::atomic<bool> g_prefer_d3d11{false};
 
 void set_prefer_opengl_backend(bool prefer_opengl) {
     g_prefer_opengl.store(prefer_opengl, std::memory_order_release);
@@ -81,6 +83,8 @@ IRenderBackend& active_render_backend() {
         if (const char* r = std::getenv("ORBIS_RENDERER")) {
             if (std::strcmp(r, "opengl") == 0 || std::strcmp(r, "gl") == 0 || std::strcmp(r, "OpenGL") == 0) {
                 g_prefer_opengl.store(true, std::memory_order_release);
+            } else if (std::strcmp(r, "d3d11") == 0 || std::strcmp(r, "D3D11") == 0 || std::strcmp(r, "dx11") == 0) {
+                g_prefer_d3d11.store(true, std::memory_order_release);
             }
         }
         if (const char* g = std::getenv("ORBIS_OPENGL")) {
@@ -92,7 +96,10 @@ IRenderBackend& active_render_backend() {
     if (g_prefer_opengl.load(std::memory_order_acquire)) {
         return OpenGLBackend::instance();
     }
-    return D3D11Backend::instance();
+    if (g_prefer_d3d11.load(std::memory_order_acquire)) {
+        return D3D11Backend::instance();
+    }
+    return D3D12Backend::instance();
 }
 
 static constexpr uint32_t MAX_GL_TEX_DIM = 16384U;
