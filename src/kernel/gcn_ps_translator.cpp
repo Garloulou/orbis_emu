@@ -1,5 +1,6 @@
 #include "kernel/gcn_ps_translator.h"
 #include "kernel/gcn_vm.h"
+#include "common/log.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -950,7 +951,11 @@ const GcnPsProgram* gcn_get_ps_program(uint64_t pc, const GcnPsConfig& cfg, cons
                          (static_cast<uint64_t>(cfg.col_format & 0xF) << 52) ^ (static_cast<uint64_t>(cfg.flat_mask) << 40);
     std::lock_guard<std::mutex> lk(g_prog_mutex);
     auto it = g_progs.find(key);
-    if (it != g_progs.end()) return &it->second;
+    if (it != g_progs.end()) {
+        LOG_TRACE(SHADERS, "GCN PS cache hit key=0x%016llX @0x%llX",
+                  static_cast<unsigned long long>(key), static_cast<unsigned long long>(pc));
+        return &it->second;
+    }
 
     Walker w;
     w.emit = true;
@@ -1039,25 +1044,32 @@ const GcnPsProgram* gcn_get_ps_program(uint64_t pc, const GcnPsConfig& cfg, cons
         prog.num_attrs = w.num_attrs;
         prog.tex = w.tex;
     }
+    if (!prog.ok) {
+        OrbisLog::log_unimplemented("GCN_INST", prog.fail_reason.c_str(), "GCN PS translation failed");
+        LOG_WARN(SHADERS, "GCN PS refuse @0x%llX key=0x%016llX: %s",
+                 static_cast<unsigned long long>(pc),
+                 static_cast<unsigned long long>(key),
+                 prog.fail_reason.c_str());
+    } else {
+        LOG_DEBUG(SHADERS, "GCN PS traduit @0x%llX key=0x%016llX hash=0x%016llX tex=%llu attrs=%u slots=%u",
+                  static_cast<unsigned long long>(pc),
+                  static_cast<unsigned long long>(key),
+                  static_cast<unsigned long long>(h),
+                  static_cast<unsigned long long>(prog.tex.size()),
+                  prog.num_attrs, prog.num_slots);
+    }
     if (std::getenv("ORBIS_GCN_DEBUG")) {
-        std::cout << "[GCN_CODE] @0x" << std::hex << pc << ":";
+        std::ostringstream cs;
         for (uint32_t i = 0; i < 64 && gcn_is_valid_ptr(pc + i * 4ULL, 4); ++i) {
             const uint32_t wd = *reinterpret_cast<const uint32_t*>(pc + i * 4ULL);
-            std::cout << " " << wd;
+            cs << " " << std::hex << wd;
             if (wd == 0xBF810000U) break;
         }
-        std::cout << std::dec << "\n";
+        LOG_DEBUG(SHADERS, "[GCN_CODE] @0x%llX:%s", static_cast<unsigned long long>(pc), cs.str().c_str());
     }
     if (prog.ok && std::getenv("ORBIS_GCN_DEBUG")) {
         std::ofstream hf("gcn_ps_all.hlsl", std::ios::app);
         hf << "//==== key=0x" << std::hex << key << std::dec << "\n" << prog.hlsl << "\n";
-    }
-    static int s_logged = 0;
-    if (s_logged < 64) {
-        ++s_logged;
-        std::cout << "[GCN_PS] @0x" << std::hex << pc << std::dec
-                  << (prog.ok ? " traduit" : " refuse") << (prog.ok ? "" : (" (" + prog.fail_reason + ")"))
-                  << " tex=" << prog.tex.size() << " attrs=" << prog.num_attrs << " slots=" << prog.num_slots << "\n";
     }
     auto res = g_progs.emplace(key, std::move(prog));
     return &res.first->second;

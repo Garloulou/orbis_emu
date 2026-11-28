@@ -1,6 +1,7 @@
 // Trace des attentes bloquantes des threads invites (diagnostic des blocages)
 #include "kernel/hle/hle_internal.h"
 #include "kernel/gcn_vm.h"
+#include "common/log.h"
 #include <map>
 
 namespace Kernel {
@@ -15,7 +16,9 @@ struct WaitSum { uint64_t total_us = 0; uint64_t n = 0; uint64_t obj = 0; };
 std::map<std::pair<const char*, uint64_t>, WaitSum> g_wsum; // (quoi, ret) -> temps total attendu
 bool wt_enabled() {
     static const bool on = [] {
-        if (!std::getenv("ORBIS_TRACE_WAIT")) return false;
+        const bool env_on = std::getenv("ORBIS_TRACE_WAIT") != nullptr;
+        const uint32_t dl_s = OrbisLog::config().deadlock_timeout_s;
+        if (!env_on && dl_s == 0) return false;
         // ORBIS_WATCH=adresse_hex : journalise chaque changement du dword (horodatage [TL])
         if (const char* wa = std::getenv("ORBIS_WATCH")) {
             const uint64_t addr = std::strtoull(wa, nullptr, 16);
@@ -63,12 +66,23 @@ bool wt_enabled() {
                 }
                 std::lock_guard<std::mutex> lk(g_wt_mtx);
                 const auto now = std::chrono::steady_clock::now();
-                std::cout << "[WAIT_TRACE] ---- " << g_waits.size() << " attente(s)\n";
+                const int64_t dl_ms = static_cast<int64_t>(std::max<uint32_t>(2, OrbisLog::config().deadlock_timeout_s)) * 1000LL;
+                size_t stuck_count = 0;
                 for (const auto& [tid, e] : g_waits) {
                     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - e.t0).count();
-                    if (ms < 2000) continue;
-                    std::cout << "[WAIT_TRACE] tid=" << tid << " " << e.what << " obj=0x" << std::hex << e.obj
-                              << " ret=0x" << e.ret << std::dec << " depuis " << ms << " ms\n";
+                    if (ms >= dl_ms) ++stuck_count;
+                }
+                if (stuck_count > 0) {
+                    LOG_WARN(KERNEL, "Blocage potentiel detecte: %zu thread(s) en attente > %lld ms (total=%zu)",
+                             stuck_count, static_cast<long long>(dl_ms), g_waits.size());
+                    for (const auto& [tid, e] : g_waits) {
+                        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - e.t0).count();
+                        LOG_WARN(KERNEL, "  tid=%lu wait=%s obj=0x%llX ret=0x%llX duree=%lld ms",
+                                 static_cast<unsigned long>(tid), e.what,
+                                 static_cast<unsigned long long>(e.obj),
+                                 static_cast<unsigned long long>(e.ret),
+                                 static_cast<long long>(ms));
+                    }
                 }
                 for (auto& [key, e] : g_ticks) {
                     const DWORD tid = key.first;

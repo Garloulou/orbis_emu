@@ -1,5 +1,7 @@
 #include "loader/loader.h"
 #include "loader/nid.h"
+#include "common/log.h"
+#include "common/names.h"
 #include "kernel/syscalls.h"
 #include "kernel/emu_config.h"
 #include <fstream>
@@ -395,6 +397,10 @@ LoadedModule* ElfLoader::load_single_file(const std::string& filepath, bool as_p
             if (phdr.p_memsz > src_filesz) {
                 std::memset(reinterpret_cast<void*>(dest_addr + src_filesz), 0, phdr.p_memsz - src_filesz);
             }
+            LOG_DEBUG(LOADER, "%s seg[%u] type=0x%X vaddr=0x%llX filesz=0x%llX memsz=0x%llX flags=0x%X",
+                      mod->name.c_str(), i, phdr.p_type, static_cast<unsigned long long>(dest_addr),
+                      static_cast<unsigned long long>(src_filesz), static_cast<unsigned long long>(phdr.p_memsz),
+                      phdr.p_flags);
         } else if (phdr.p_type == PT_SCE_DYNLIBDATA) {
             uint64_t src_offset = phdr.p_offset;
             uint64_t src_filesz = phdr.p_filesz;
@@ -413,11 +419,19 @@ LoadedModule* ElfLoader::load_single_file(const std::string& filepath, bool as_p
                     mod->file_buffer.data() + src_offset + src_filesz
                 );
             }
+            LOG_DEBUG(LOADER, "%s dynlibdata off=0x%llX size=0x%llX",
+                      mod->name.c_str(), static_cast<unsigned long long>(src_offset),
+                      static_cast<unsigned long long>(src_filesz));
         } else if (phdr.p_type == PT_TLS) {
             mod->tls_image_addr = is_relocatable ? (mod->load_bias + phdr.p_vaddr) : phdr.p_vaddr;
             mod->tls_filesz     = phdr.p_filesz;
             mod->tls_memsz      = phdr.p_memsz;
             mod->tls_align      = phdr.p_align ? phdr.p_align : 16;
+            LOG_DEBUG(LOADER, "%s PT_TLS img=0x%llX filesz=0x%llX memsz=0x%llX align=%llu",
+                      mod->name.c_str(), static_cast<unsigned long long>(mod->tls_image_addr),
+                      static_cast<unsigned long long>(mod->tls_filesz),
+                      static_cast<unsigned long long>(mod->tls_memsz),
+                      static_cast<unsigned long long>(mod->tls_align));
         } else if (phdr.p_type == PT_SCE_PROCPARAM) {
             mod->proc_param_addr = is_relocatable ? (mod->load_bias + phdr.p_vaddr) : phdr.p_vaddr;
             const auto* proc_param = reinterpret_cast<const SceProcessParam*>(mod->proc_param_addr);
@@ -678,7 +692,11 @@ bool ElfLoader::process_rela_table(LoadedModule& mod, uintptr_t table_addr, size
                 if (symtab && sym_idx > 0) {
                     const auto& sym = symtab[sym_idx];
                     if (sym.st_shndx != 0) {
-                        *reinterpret_cast<uint64_t*>(target_patch_addr) = mod.load_bias + sym.st_value;
+                        const uintptr_t val = mod.load_bias + sym.st_value;
+                        *reinterpret_cast<uint64_t*>(target_patch_addr) = val;
+                        LOG_TRACE(LOADER, "%s rela[%zu] GLOB/JMP internal sym=%s -> 0x%llX",
+                                  mod.name.c_str(), i, strtab ? (strtab + sym.st_name) : "?",
+                                  static_cast<unsigned long long>(val));
                         resolved_count++;
                     } else if (strtab) {
                         const char* sym_name = strtab + sym.st_name;
@@ -686,9 +704,13 @@ bool ElfLoader::process_rela_table(LoadedModule& mod, uintptr_t table_addr, size
                         uintptr_t resolved_addr = syscalls.resolve(sym_name, &is_resolved);
                         *reinterpret_cast<uint64_t*>(target_patch_addr) = resolved_addr;
                         if (is_resolved) {
+                            LOG_TRACE(MODULES, "%s import %s -> 0x%llX",
+                                      mod.name.c_str(), sym_name, static_cast<unsigned long long>(resolved_addr));
                             resolved_count++;
                         } else {
-                            std::cout << "  [Stub] " << mod.name << " -> " << sym_name << "\n";
+                            OrbisLog::log_unresolved_import(mod.name.c_str(), 0, sym_name, mod.name.c_str(), rela.r_offset);
+                            LOG_WARN(IMPORTS, "Stub import %s -> %s (r_offset=0x%llX)",
+                                     mod.name.c_str(), sym_name, static_cast<unsigned long long>(rela.r_offset));
                             unresolved_count++;
                         }
                     }
@@ -709,9 +731,13 @@ bool ElfLoader::process_rela_table(LoadedModule& mod, uintptr_t table_addr, size
                         uintptr_t resolved_addr = syscalls.resolve(sym_name, &is_resolved);
                         *reinterpret_cast<uint64_t*>(target_patch_addr) = resolved_addr + rela.r_addend;
                         if (is_resolved) {
+                            LOG_TRACE(MODULES, "%s import64 %s -> 0x%llX",
+                                      mod.name.c_str(), sym_name, static_cast<unsigned long long>(resolved_addr + rela.r_addend));
                             resolved_count++;
                         } else {
-                            std::cout << "  [Stub] " << mod.name << " -> " << sym_name << "\n";
+                            OrbisLog::log_unresolved_import(mod.name.c_str(), 0, sym_name, mod.name.c_str(), rela.r_offset);
+                            LOG_WARN(IMPORTS, "Stub import64 %s -> %s (r_offset=0x%llX)",
+                                     mod.name.c_str(), sym_name, static_cast<unsigned long long>(rela.r_offset));
                             unresolved_count++;
                         }
                     }

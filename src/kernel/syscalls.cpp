@@ -8,6 +8,16 @@
 // =========================================================================
 
 #include "kernel/hle/hle_internal.h"
+#include "common/log.h"
+#include "common/names.h"
+#include "loader/loader.h"
+#include <deque>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace Kernel {
 
@@ -29,13 +39,27 @@ static std::vector<std::string> g_unresolved_names;
 static std::vector<bool> g_unresolved_logged;
 
 static int64_t SYSV_ABI hle_unresolved_logger(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+    const uint64_t caller = reinterpret_cast<uint64_t>(__builtin_return_address(0));
+    const char* caller_mod = "unknown";
+    uint64_t caller_off = caller;
+    if (SyscallManager::instance() && SyscallManager::instance()->get_module_loader()) {
+        if (const auto* m = SyscallManager::instance()->get_module_loader()->find_module_by_addr(caller)) {
+            caller_mod = m->name.c_str();
+            caller_off = caller - m->base_address;
+        }
+    }
     std::lock_guard<std::mutex> lock(g_unresolved_mutex);
-    if (a0 < g_unresolved_names.size() && !g_unresolved_logged[a0]) {
-        g_unresolved_logged[a0] = true;
-        std::cout << "[HLE - Appel Non Resolu] " << g_unresolved_names[a0]
-                  << " | RSI=0x" << std::hex << a1
-                  << " RDX=0x" << a2
-                  << " RCX=0x" << a3 << std::dec << "\n";
+    if (a0 < g_unresolved_names.size()) {
+        const std::string& sym = g_unresolved_names[a0];
+        OrbisLog::log_unresolved_import("HLE", 0, sym.c_str(), caller_mod, caller_off);
+        OrbisLog::log_unimplemented("HLE_STUB", sym.c_str(), caller_mod);
+        if (!g_unresolved_logged[a0]) {
+            g_unresolved_logged[a0] = true;
+            LOG_WARN(IMPORTS, "Appel non resolu: %s (caller=%s+0x%llX, RSI=0x%llX, RDX=0x%llX, RCX=0x%llX)",
+                     sym.c_str(), caller_mod, static_cast<unsigned long long>(caller_off),
+                     static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2),
+                     static_cast<unsigned long long>(a3));
+        }
     }
     return 0; // SCE_OK
 }
@@ -169,15 +193,168 @@ uintptr_t SyscallManager::create_trampoline(uintptr_t host_func_ptr) {
 #endif
 }
 
-void SyscallManager::register_symbol(const std::string& name, uint64_t nid, uintptr_t host_func_ptr) {
-    uintptr_t callable_ptr = create_trampoline(host_func_ptr);
-    std::lock_guard<std::mutex> lock(m_sym_mutex);
-    m_named_symbols[name] = callable_ptr;
+struct HleTraceEntry {
+    std::string name;
+    uint64_t    nid = 0;
+};
+static std::mutex g_hle_trace_mtx;
+static std::deque<HleTraceEntry> g_hle_trace_entries;
 
+static void SYSV_ABI hle_trace_enter(const HleTraceEntry* ent, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t caller_rip) {
+    if (!ent) return;
+    OrbisLog::set_thread_last_hle("HLE", ent->name.c_str());
+    if (OrbisLog::should_log(OrbisLog::Comp::HLE, OrbisLog::Level::TRACE)) {
+        const char* cmod = "?";
+        uint64_t coff = caller_rip;
+        if (SyscallManager::instance() && SyscallManager::instance()->get_module_loader()) {
+            if (const auto* m = SyscallManager::instance()->get_module_loader()->find_module_by_addr(caller_rip)) {
+                cmod = m->name.c_str();
+                coff = caller_rip - m->base_address;
+            }
+        }
+        LOG_TRACE(HLE, "%s(0x%llX, 0x%llX, 0x%llX) [NID=0x%016llX caller=%s+0x%llX]",
+                  ent->name.c_str(),
+                  static_cast<unsigned long long>(a0),
+                  static_cast<unsigned long long>(a1),
+                  static_cast<unsigned long long>(a2),
+                  static_cast<unsigned long long>(ent->nid),
+                  cmod, static_cast<unsigned long long>(coff));
+    }
+}
+
+uintptr_t SyscallManager::create_hle_trace_trampoline(const std::string& name, uint64_t nid, uintptr_t host_func_ptr) {
+    uintptr_t base_target = create_trampoline(host_func_ptr);
+    if (!OrbisLog::should_log(OrbisLog::Comp::HLE, OrbisLog::Level::TRACE) &&
+        !OrbisLog::config().log_everything) {
+        return base_target;
+    }
+    std::lock_guard<std::mutex> lk(g_hle_trace_mtx);
+    if (!m_trampoline_page || (m_trampoline_offset + 96) > TRAMPOLINE_POOL_SIZE) {
+        return base_target;
+    }
+    g_hle_trace_entries.push_back({name, nid});
+    const uintptr_t ent_addr = reinterpret_cast<uintptr_t>(&g_hle_trace_entries.back());
+    const uintptr_t hook_addr = reinterpret_cast<uintptr_t>(&hle_trace_enter);
+
+    uint8_t* code = m_trampoline_page + m_trampoline_offset;
+    m_trampoline_offset += 96;
+
+    uint8_t thunk[96];
+    std::memset(thunk, 0x90, sizeof(thunk));
+    size_t i = 0;
+    thunk[i++] = 0x57; // push rdi
+    thunk[i++] = 0x56; // push rsi
+    thunk[i++] = 0x52; // push rdx
+    thunk[i++] = 0x51; // push rcx
+    thunk[i++] = 0x41; thunk[i++] = 0x50; // push r8
+    thunk[i++] = 0x41; thunk[i++] = 0x51; // push r9
+    thunk[i++] = 0x41; thunk[i++] = 0x52; // push r10
+    thunk[i++] = 0x41; thunk[i++] = 0x53; // push r11
+    thunk[i++] = 0x48; thunk[i++] = 0x83; thunk[i++] = 0xEC; thunk[i++] = 0x08; // sub rsp, 8
+
+    // mov rdi, ent_addr
+    thunk[i++] = 0x48; thunk[i++] = 0xBF;
+    std::memcpy(&thunk[i], &ent_addr, 8); i += 8;
+    // mov rsi, [rsp+64] (orig rdi)
+    thunk[i++] = 0x48; thunk[i++] = 0x8B; thunk[i++] = 0x74; thunk[i++] = 0x24; thunk[i++] = 0x40;
+    // mov rdx, [rsp+56] (orig rsi)
+    thunk[i++] = 0x48; thunk[i++] = 0x8B; thunk[i++] = 0x54; thunk[i++] = 0x24; thunk[i++] = 0x38;
+    // mov rcx, [rsp+48] (orig rdx)
+    thunk[i++] = 0x48; thunk[i++] = 0x8B; thunk[i++] = 0x4C; thunk[i++] = 0x24; thunk[i++] = 0x30;
+    // mov r8, [rsp+72] (caller retaddr)
+    thunk[i++] = 0x4C; thunk[i++] = 0x8B; thunk[i++] = 0x44; thunk[i++] = 0x24; thunk[i++] = 0x48;
+    // mov rax, hook_addr
+    thunk[i++] = 0x48; thunk[i++] = 0xB8;
+    std::memcpy(&thunk[i], &hook_addr, 8); i += 8;
+    // call rax
+    thunk[i++] = 0xFF; thunk[i++] = 0xD0;
+
+    thunk[i++] = 0x48; thunk[i++] = 0x83; thunk[i++] = 0xC4; thunk[i++] = 0x08; // add rsp, 8
+    thunk[i++] = 0x41; thunk[i++] = 0x5B; // pop r11
+    thunk[i++] = 0x41; thunk[i++] = 0x5A; // pop r10
+    thunk[i++] = 0x41; thunk[i++] = 0x59; // pop r9
+    thunk[i++] = 0x41; thunk[i++] = 0x58; // pop r8
+    thunk[i++] = 0x59; // pop rcx
+    thunk[i++] = 0x5A; // pop rdx
+    thunk[i++] = 0x5E; // pop rsi
+    thunk[i++] = 0x5F; // pop rdi
+    // mov rax, base_target; jmp rax
+    thunk[i++] = 0x48; thunk[i++] = 0xB8;
+    std::memcpy(&thunk[i], &base_target, 8); i += 8;
+    thunk[i++] = 0xFF; thunk[i++] = 0xE0;
+
+    std::memcpy(code, thunk, sizeof(thunk));
+    return reinterpret_cast<uintptr_t>(code);
+}
+
+std::string SyscallManager::format_guest_callstack(uint64_t rip, uint64_t rbp, uint64_t rsp, int max_frames) {
+    std::string out;
+    auto fmt_addr = [&](uint64_t addr, int idx) {
+        char line[256];
+        const char* mname = "unknown";
+        uint64_t moff = addr;
+        if (s_instance && s_instance->get_module_loader()) {
+            if (const auto* m = s_instance->get_module_loader()->find_module_by_addr(addr)) {
+                mname = m->name.c_str();
+                moff = addr - m->base_address;
+            }
+        }
+        std::snprintf(line, sizeof(line), "  #%02d 0x%016llX (%s+0x%llX)\n",
+                      idx, static_cast<unsigned long long>(addr), mname, static_cast<unsigned long long>(moff));
+        out += line;
+    };
+
+    fmt_addr(rip, 0);
+    int frame = 1;
+#ifdef _WIN32
+    auto readable_qword = [](uint64_t addr, uint64_t& val) -> bool {
+        if (addr < 0x10000 || (addr & 7)) return false;
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi))) return false;
+        if (mbi.State != MEM_COMMIT) return false;
+        if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) return false;
+        val = *reinterpret_cast<const uint64_t*>(addr);
+        return true;
+    };
+
+    // Unwind RBP chain
+    uint64_t cur_rbp = rbp;
+    while (frame < max_frames && cur_rbp != 0) {
+        uint64_t next_rbp = 0, ret_addr = 0;
+        if (!readable_qword(cur_rbp, next_rbp) || !readable_qword(cur_rbp + 8, ret_addr)) break;
+        if (ret_addr < 0x10000) break;
+        fmt_addr(ret_addr, frame++);
+        if (next_rbp <= cur_rbp) break;
+        cur_rbp = next_rbp;
+    }
+
+    // Fallback scan de pile si RBP chain courte
+    if (frame <= 2 && rsp >= 0x10000 && s_instance && s_instance->get_module_loader()) {
+        for (int i = 0; i < 64 && frame < max_frames; ++i) {
+            uint64_t val = 0;
+            if (!readable_qword(rsp + static_cast<uint64_t>(i) * 8, val)) break;
+            if (s_instance->get_module_loader()->find_module_by_addr(val)) {
+                fmt_addr(val, frame++);
+            }
+        }
+    }
+#else
+    (void)rbp; (void)rsp; (void)max_frames;
+#endif
+    return out;
+}
+
+void SyscallManager::register_symbol(const std::string& name, uint64_t nid, uintptr_t host_func_ptr) {
     uint64_t effective_nid = nid;
     if (effective_nid == 0 && name.find('#') == std::string::npos) {
         effective_nid = Loader::compute_ps4_nid(name);
     }
+    if (effective_nid != 0) {
+        OrbisNames::register_nid_name(effective_nid, name.c_str());
+    }
+    uintptr_t callable_ptr = create_hle_trace_trampoline(name, effective_nid, host_func_ptr);
+    std::lock_guard<std::mutex> lock(m_sym_mutex);
+    m_named_symbols[name] = callable_ptr;
     if (effective_nid != 0) {
         m_nid_symbols[effective_nid] = callable_ptr;
     }

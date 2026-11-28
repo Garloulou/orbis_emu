@@ -73,10 +73,14 @@ public:
     // Helpers pour le sous-systeme d'evenements (Equeue)
     static void trigger_equeue_event(int32_t eq_handle, uint64_t ident, int16_t filter, int64_t data, void* udata);
 
+    // Unwind call stack guest (RBP chain + stack scan) pour les logs/crash
+    static std::string format_guest_callstack(uint64_t rip, uint64_t rbp, uint64_t rsp, int max_frames = 16);
+
 private:
     void register_default_hle();
     void register_sce_libraries();
     uintptr_t create_trampoline(uintptr_t host_func_ptr);
+    uintptr_t create_hle_trace_trampoline(const std::string& name, uint64_t nid, uintptr_t host_func_ptr);
     uintptr_t create_unresolved_stub(const std::string& name);
 
     static SyscallManager* s_instance;
@@ -89,8 +93,8 @@ private:
     std::unordered_map<uint64_t, uintptr_t>    m_nid_symbols;
     std::unordered_map<uint64_t, uintptr_t>    m_prx_symbols;
 
-    // Pool de trampolines / stubs (256 Ko = ~4096 emplacements)
-    static constexpr size_t TRAMPOLINE_POOL_SIZE = 256 * 1024;
+    // Pool de trampolines / stubs (512 Ko)
+    static constexpr size_t TRAMPOLINE_POOL_SIZE = 512 * 1024;
     uint8_t* m_trampoline_page   = nullptr;
     size_t   m_trampoline_offset = 0;
 };

@@ -1,6 +1,9 @@
 #include "kernel/memory.h"
+#include "common/log.h"
+#include "common/names.h"
 #include "loader/elf.h"
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 #ifdef _WIN32
@@ -298,6 +301,14 @@ void* VirtualMemoryManager::allocate_aligned(uintptr_t preferred_addr, size_t si
         m_flexible_used += aligned_size;
     }
 
+    LOG_DEBUG(MEMORY, "alloc_aligned ptr=0x%llX size=0x%llX align=0x%llX prot=%s type=%d direct=%d flex=%d name=\"%s\"",
+              static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ptr)),
+              static_cast<unsigned long long>(aligned_size),
+              static_cast<unsigned long long>(align),
+              OrbisNames::decode_prot_flags(static_cast<uint32_t>(to_ps4_prot(prot))).c_str(),
+              mem_type, is_direct ? 1 : 0, is_flexible ? 1 : 0,
+              (name && *name) ? name : "");
+
     return ptr;
 }
 
@@ -383,6 +394,10 @@ bool VirtualMemoryManager::reserve_virtual_range(uintptr_t* in_out_addr, size_t 
     if (alloc_base != 0) m_reserved_alloc_bases.insert(alloc_base);
 
     *in_out_addr = reinterpret_cast<uintptr_t>(ptr);
+    LOG_DEBUG(MEMORY, "reserve_virtual ptr=0x%llX size=0x%llX align=0x%llX",
+              static_cast<unsigned long long>(*in_out_addr),
+              static_cast<unsigned long long>(aligned_size),
+              static_cast<unsigned long long>(align));
     return true;
 }
 
@@ -421,6 +436,10 @@ bool VirtualMemoryManager::protect(void* addr, size_t size, MemoryProtection pro
         if (!entry.is_reserved) entry.protection = to_ps4_prot(prot);
         ++it;
     }
+    LOG_DEBUG(MEMORY, "protect addr=0x%llX size=0x%llX prot=%s",
+              static_cast<unsigned long long>(aligned_addr),
+              static_cast<unsigned long long>(aligned_size),
+              OrbisNames::decode_prot_flags(static_cast<uint32_t>(to_ps4_prot(prot))).c_str());
     return true;
 }
 
@@ -528,6 +547,8 @@ void VirtualMemoryManager::set_region_name(uintptr_t addr, size_t size, const ch
         }
         ++it;
     }
+    LOG_DEBUG(MEMORY, "set_region_name addr=0x%llX size=0x%llX name=\"%s\"",
+              static_cast<unsigned long long>(addr), static_cast<unsigned long long>(size), name);
 }
 
 bool VirtualMemoryManager::query_virtual(uintptr_t addr, int flags, SceKernelVirtualQueryInfo* out_info) {
@@ -627,6 +648,10 @@ int VirtualMemoryManager::allocate_direct_memory(uint64_t search_start, uint64_t
     m_direct_blocks.insert(ins_it, {candidate, candidate + len_aligned, type});
 
     *out_addr = candidate;
+    LOG_DEBUG(MEMORY, "alloc_direct phys=0x%llX size=0x%llX align=0x%llX type=%d",
+              static_cast<unsigned long long>(candidate),
+              static_cast<unsigned long long>(len_aligned),
+              static_cast<unsigned long long>(align), type);
     return 0;
 }
 
@@ -652,6 +677,9 @@ int VirtualMemoryManager::release_direct_memory(uint64_t start, size_t length) {
     }
 
     m_direct_blocks = std::move(updated);
+    LOG_DEBUG(MEMORY, "release_direct start=0x%llX size=0x%llX",
+              static_cast<unsigned long long>(rel_start),
+              static_cast<unsigned long long>(rel_end - rel_start));
     return 0;
 }
 
@@ -726,6 +754,77 @@ size_t VirtualMemoryManager::get_available_direct_memory(uint64_t search_start, 
 
     if (out_phys_start) *out_phys_start = best_start;
     return static_cast<size_t>(max_contiguous);
+}
+
+std::vector<VirtualRegion> VirtualMemoryManager::snapshot_regions() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    rebuild_index_if_needed();
+    std::vector<VirtualRegion> out;
+    out.reserve(m_regions.size());
+    for (size_t idx : m_region_index_by_start) {
+        out.push_back(m_regions[idx]);
+    }
+    return out;
+}
+
+std::string VirtualMemoryManager::dump_maps_text() const {
+    const auto regs = snapshot_regions();
+    std::string out;
+    out.reserve(regs.size() * 96);
+    char line[256];
+    for (const auto& r : regs) {
+        const std::string pstr = OrbisNames::decode_prot_flags(static_cast<uint32_t>(r.protection));
+        std::snprintf(line, sizeof(line),
+                      "0x%016llX-0x%016llX  size=0x%08llX  prot=%-12s  type=%d  %s%s%s  %s\n",
+                      static_cast<unsigned long long>(r.start),
+                      static_cast<unsigned long long>(r.end),
+                      static_cast<unsigned long long>(r.end - r.start),
+                      pstr.c_str(),
+                      r.memory_type,
+                      r.is_direct ? "DIRECT " : "",
+                      r.is_flexible ? "FLEX " : "",
+                      r.is_reserved ? "RESV " : "",
+                      r.name[0] ? r.name : "<unnamed>");
+        out += line;
+    }
+    return out;
+}
+
+bool VirtualMemoryManager::dump_maps_to_file(const std::string& path) const {
+    FILE* fp = std::fopen(path.c_str(), "wb");
+    if (!fp) return false;
+    const std::string txt = dump_maps_text();
+    std::fwrite(txt.data(), 1, txt.size(), fp);
+    std::fclose(fp);
+    return true;
+}
+
+bool VirtualMemoryManager::add_watchpoint(uintptr_t addr, size_t size) {
+    if (addr == 0 || size == 0) return false;
+    const uintptr_t a = align_down_page(addr);
+    const size_t sz = align_up_page((addr + size) - a);
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_watchpoints.emplace_back(a, a + sz);
+    }
+#ifdef _WIN32
+    DWORD oldp = 0;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<void*>(a), &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT) {
+        VirtualProtect(reinterpret_cast<void*>(a), sz, mbi.Protect | PAGE_GUARD, &oldp);
+    }
+#endif
+    LOG_INFO(MEMORY, "Watchpoint installe sur 0x%llX-0x%llX",
+             static_cast<unsigned long long>(a), static_cast<unsigned long long>(a + sz));
+    return true;
+}
+
+bool VirtualMemoryManager::is_watchpoint_addr(uintptr_t addr) const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (const auto& wp : m_watchpoints) {
+        if (addr >= wp.first && addr < wp.second) return true;
+    }
+    return false;
 }
 
 } // namespace Kernel
