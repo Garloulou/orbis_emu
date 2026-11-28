@@ -1875,7 +1875,7 @@ void GcnVm::run_compute_shader(const GpuState& state,
 
     uint32_t rsrc2 = state.sh_regs[0x213];
     uint32_t user_sgpr = (rsrc2 >> 1) & 0x1FU;
-    if (user_sgpr == 0 || user_sgpr > 15) user_sgpr = 14;
+    if (user_sgpr == 0 || user_sgpr > 16) user_sgpr = 16;
 
     const uint64_t total64 = static_cast<uint64_t>(tg_x) * tg_y * tg_z * ntx * nty * ntz;
     if (total64 > 262144U) return; // Garde-fou anti-boucle infinie
