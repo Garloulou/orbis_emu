@@ -291,7 +291,7 @@ static int SYSV_ABI hle_sceAjmBatchJobRunBufferRa(void* batch, uint32_t instance
     return 0;
 }
 
-[[maybe_unused]] static int SYSV_ABI hle_sceAjmBatchJobRunSplitBufferRa(void* batch, uint32_t instance, uint64_t flags,
+static int SYSV_ABI hle_sceAjmBatchJobRunSplitBufferRa(void* batch, uint32_t instance, uint64_t flags,
                                                        const AjmBuffer* ins, uint64_t num_in,
                                                        const AjmBuffer* outs, uint64_t num_out,
                                                        void* sideband, uint64_t sideband_size, void** ret_addr) {
@@ -437,7 +437,7 @@ void register_sce_audio(SyscallManager& mgr) {
     REG_HLE("sceAjmBatchStartBuffer", hle_sceAjmBatchStartBuffer);
     REG_HLE("sceAjmBatchStart", hle_sceAjmBatchStart);
     REG_HLE("sceAjmBatchJobRunBufferRa", hle_sceAjmBatchJobRunBufferRa);
-    // REG_HLE("sceAjmBatchJobRunSplitBufferRa", ...) : a tester
+    REG_HLE("sceAjmBatchJobRunSplitBufferRa", hle_sceAjmBatchJobRunSplitBufferRa);
     REG_HLE("sceAjmBatchWait", hle_sceAjmBatchWait);
     REG_HLE("sceAjmBatchCancel", hle_sceAjmBatchCancel);
     REG_HLE("sceAjmBatchJobControlBufferRa", hle_sceAjmBatchJobControlBufferRa);
