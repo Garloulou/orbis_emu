@@ -75,6 +75,13 @@ public:
     void set_region_name(uintptr_t addr, size_t size, const char* name);
     bool query_virtual(uintptr_t addr, int flags, SceKernelVirtualQueryInfo* out_info);
 
+    // Inspection / Dumps / Watchpoints
+    std::string dump_maps_text() const;
+    bool dump_maps_to_file(const std::string& path) const;
+    std::vector<VirtualRegion> snapshot_regions() const;
+    bool add_watchpoint(uintptr_t addr, size_t size);
+    bool is_watchpoint_addr(uintptr_t addr) const;
+
     // Direct memory management (PS4 Onion / Garlic)
     int allocate_direct_memory(uint64_t search_start, uint64_t search_end, size_t length, size_t alignment, int32_t type, uint64_t* out_addr);
     int release_direct_memory(uint64_t start, size_t length);
@@ -112,6 +119,7 @@ private:
 
     // FIX #3 : set O(1) des alloc_base réservés
     std::unordered_set<uintptr_t> m_reserved_alloc_bases;
+    std::vector<std::pair<uintptr_t, uintptr_t>> m_watchpoints;
 };
 
 } // namespace Kernel

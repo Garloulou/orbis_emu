@@ -4,6 +4,8 @@
 #include "kernel/gcn_shader_compiler.h"
 #include "kernel/render_backend.h"
 #include "kernel/videodec.h"
+#include "common/log.h"
+#include "common/names.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -436,6 +438,11 @@ void GnmProcessor::submit_command_buffers(uint32_t count,
     static std::atomic<uint64_t> s_submit_count{0};
     uint64_t sub_idx = ++s_submit_count;
 
+    LOG_DEBUG(GPU, "submit_command_buffers #%llu count=%u dcb0=0x%llX size0=%u",
+              static_cast<unsigned long long>(sub_idx), count,
+              dcb_addrs[0] ? reinterpret_cast<unsigned long long>(dcb_addrs[0]) : 0ULL,
+              dcb_sizes[0]);
+
     uint64_t draws_before = m_state.total_draws;
     uint64_t dma_before   = m_state.total_dma;
     m_cleared_rts_this_submit.clear();
@@ -450,20 +457,28 @@ void GnmProcessor::submit_command_buffers(uint32_t count,
         process_dcb(static_cast<const uint32_t*>(dcb_addrs[i]), dcb_sizes[i] / 4U, 0);
     }
 
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    uint64_t cb0_base = static_cast<uint64_t>(m_state.context_regs[CTX_CB_COLOR0_BASE]) << 8;
+    uint64_t vs_addr  = (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_HI_VS] & 0xFFU) << 40) |
+                        (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_LO_VS]) << 8);
+    uint64_t ps_addr  = (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_HI_PS] & 0xFFU) << 40) |
+                        (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_LO_PS]) << 8);
     if (sub_idx == 2 || sub_idx == 60) {
-        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
-        uint64_t cb0_base = static_cast<uint64_t>(m_state.context_regs[CTX_CB_COLOR0_BASE]) << 8;
-        uint64_t vs_addr  = (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_HI_VS] & 0xFFU) << 40) |
-                            (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_LO_VS]) << 8);
-        uint64_t ps_addr  = (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_HI_PS] & 0xFFU) << 40) |
-                            (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_LO_PS]) << 8);
-        std::cout << "[GNM] Submit #" << sub_idx << " (" << ms << " ms)"
-                  << " | draws=" << (m_state.total_draws - draws_before)
-                  << " dma=" << (m_state.total_dma - dma_before)
-                  << " | CB_COLOR0_BASE=0x" << std::hex << cb0_base
-                  << " VS=0x" << vs_addr
-                  << " PS=0x" << ps_addr
-                  << std::dec << "\n";
+        LOG_INFO(GPU, "Submit #%llu (%lld ms) | draws=%llu dma=%llu | CB_COLOR0_BASE=0x%llX VS=0x%llX PS=0x%llX",
+                 static_cast<unsigned long long>(sub_idx), static_cast<long long>(ms),
+                 static_cast<unsigned long long>(m_state.total_draws - draws_before),
+                 static_cast<unsigned long long>(m_state.total_dma - dma_before),
+                 static_cast<unsigned long long>(cb0_base),
+                 static_cast<unsigned long long>(vs_addr),
+                 static_cast<unsigned long long>(ps_addr));
+    } else {
+        LOG_TRACE(GPU, "Submit #%llu (%lld ms) | draws=%llu dma=%llu | CB0=0x%llX VS=0x%llX PS=0x%llX",
+                  static_cast<unsigned long long>(sub_idx), static_cast<long long>(ms),
+                  static_cast<unsigned long long>(m_state.total_draws - draws_before),
+                  static_cast<unsigned long long>(m_state.total_dma - dma_before),
+                  static_cast<unsigned long long>(cb0_base),
+                  static_cast<unsigned long long>(vs_addr),
+                  static_cast<unsigned long long>(ps_addr));
     }
 }
 
@@ -512,9 +527,14 @@ void GnmProcessor::handle_type3(uint8_t opcode, uint32_t header, const uint32_t*
     (void)header;
     switch (opcode) {
         case IT_NOP: {
+            if (count >= 1) {
+                LOG_TRACE(PM4, "IT_NOP count=%u marker=0x%08X", count, payload[0]);
+            }
             if (count >= 4 && payload[0] == 0x68750778U) {
                 uint64_t addr = static_cast<uint64_t>(payload[1]) |
                                 (static_cast<uint64_t>(payload[2] & 0xFFFFU) << 32);
+                LOG_TRACE(PM4, "IT_NOP label write addr=0x%llX val=0x%08X",
+                          static_cast<unsigned long long>(addr), payload[3]);
                 if (addr != 0 && is_writable_gpu_ptr(addr, 4)) {
                     std::memcpy(reinterpret_cast<void*>(addr), &payload[3], 4);
                 }
@@ -530,6 +550,9 @@ void GnmProcessor::handle_type3(uint8_t opcode, uint32_t header, const uint32_t*
                     if (reg < 1024) {
                         m_state.context_regs[reg] = payload[k];
                     }
+                    const char* rname = OrbisNames::gcn_reg_name(0x28000U + reg * 4U);
+                    LOG_TRACE(PM4, "SET_CONTEXT %s (0x%04X)=0x%08X",
+                              rname ? rname : "CTX_REG", reg, payload[k]);
                 }
             }
             break;
@@ -543,6 +566,9 @@ void GnmProcessor::handle_type3(uint8_t opcode, uint32_t header, const uint32_t*
                     if (reg < 1024) {
                         m_state.sh_regs[reg] = payload[k];
                     }
+                    const char* rname = OrbisNames::gcn_reg_name(0x2C000U + reg * 4U);
+                    LOG_TRACE(PM4, "SET_SH %s (0x%04X)=0x%08X",
+                              rname ? rname : "SH_REG", reg, payload[k]);
                 }
             }
             break;
@@ -559,6 +585,9 @@ void GnmProcessor::handle_type3(uint8_t opcode, uint32_t header, const uint32_t*
                     if (reg == CTX_VGT_PRIMITIVE_TYPE) {
                         m_state.primitive_type = payload[k] & 0x3FU;
                     }
+                    const char* rname = OrbisNames::gcn_reg_name(0x30000U + reg * 4U);
+                    LOG_TRACE(PM4, "SET_UCONFIG %s (0x%04X)=0x%08X",
+                              rname ? rname : "UCONFIG_REG", reg, payload[k]);
                 }
             }
             break;
@@ -567,6 +596,7 @@ void GnmProcessor::handle_type3(uint8_t opcode, uint32_t header, const uint32_t*
         case IT_NUM_INSTANCES: {
             if (count >= 1) {
                 m_state.num_instances = payload[0] ? payload[0] : 1;
+                LOG_DEBUG(PM4, "NUM_INSTANCES %u", m_state.num_instances);
             }
             break;
         }
@@ -574,6 +604,8 @@ void GnmProcessor::handle_type3(uint8_t opcode, uint32_t header, const uint32_t*
         case IT_INDEX_TYPE: {
             if (count >= 1) {
                 m_state.index_type = payload[0] & 0x3U;
+                LOG_TRACE(PM4, "INDEX_TYPE %u (%s)", m_state.index_type,
+                          m_state.index_type == 1 ? "UINT32" : "UINT16");
             }
             break;
         }
@@ -582,16 +614,19 @@ void GnmProcessor::handle_type3(uint8_t opcode, uint32_t header, const uint32_t*
             if (count >= 2) {
                 m_state.index_base = static_cast<uint64_t>(payload[0] & ~1U) |
                                      (static_cast<uint64_t>(payload[1] & 0xFFFFU) << 32);
+                LOG_TRACE(PM4, "INDEX_BASE 0x%llX", static_cast<unsigned long long>(m_state.index_base));
             }
             break;
         }
 
         case IT_DMA_DATA: {
+            LOG_TRACE(PM4, "DMA_DATA count=%u", count);
             exec_dma_data(payload, count);
             break;
         }
 
         case IT_EVENT_WRITE_EOP: {
+            LOG_TRACE(PM4, "EVENT_WRITE_EOP count=%u", count);
             exec_event_write_eop(payload, count);
             break;
         }
@@ -601,6 +636,8 @@ void GnmProcessor::handle_type3(uint8_t opcode, uint32_t header, const uint32_t*
                 const uint64_t addr = static_cast<uint64_t>(payload[1] & ~3U) |
                                       (static_cast<uint64_t>(payload[2] & 0xFFFFU) << 32);
                 const uint32_t cmd = (payload[2] >> 29) & 0x7U; // 2 = ecrire la donnee
+                LOG_TRACE(PM4, "EVENT_WRITE_EOS cmd=%u addr=0x%llX data=0x%08X",
+                          cmd, static_cast<unsigned long long>(addr), payload[3]);
                 if (cmd == 2 && addr && is_writable_gpu_ptr(addr, 4)) {
                     std::memcpy(reinterpret_cast<void*>(addr), &payload[3], 4);
                 }
@@ -613,6 +650,8 @@ void GnmProcessor::handle_type3(uint8_t opcode, uint32_t header, const uint32_t*
                 const uint32_t data_sel = (payload[1] >> 29) & 0x7U;
                 const uint64_t addr = static_cast<uint64_t>(payload[2] & ~3U) |
                                       (static_cast<uint64_t>(payload[3] & 0xFFFFU) << 32);
+                LOG_TRACE(PM4, "RELEASE_MEM data_sel=%u addr=0x%llX",
+                          data_sel, static_cast<unsigned long long>(addr));
                 if (addr && data_sel == 1 && is_writable_gpu_ptr(addr, 4)) {
                     std::memcpy(reinterpret_cast<void*>(addr), &payload[4], 4);
                 } else if (addr && data_sel == 2 && is_writable_gpu_ptr(addr, 8)) {
@@ -630,6 +669,7 @@ void GnmProcessor::handle_type3(uint8_t opcode, uint32_t header, const uint32_t*
         case 0x46:   // EVENT_WRITE (flush de caches, statistiques) : sans effet ici
         case 0x58:   // ACQUIRE_MEM (synchronisation de caches) : sans effet ici
         case 0x3C:   // WAIT_REG_MEM : l'execution est sequentielle, rien a attendre
+            LOG_TRACE(PM4, "%s count=%u", OrbisNames::pm4_opcode_name(opcode), count);
             break;
 
         case IT_DRAW_INDEX_2: {
@@ -637,6 +677,8 @@ void GnmProcessor::handle_type3(uint8_t opcode, uint32_t header, const uint32_t*
                 uint64_t idx_addr = static_cast<uint64_t>(payload[1]) |
                                     (static_cast<uint64_t>(payload[2] & 0xFFFFU) << 32);
                 uint32_t idx_cnt  = payload[3];
+                LOG_DEBUG(PM4, "DRAW_INDEX_2 count=%u idx_addr=0x%llX",
+                          idx_cnt, static_cast<unsigned long long>(idx_addr));
                 exec_draw_index(idx_cnt, idx_addr, false);
             }
             break;
@@ -644,6 +686,7 @@ void GnmProcessor::handle_type3(uint8_t opcode, uint32_t header, const uint32_t*
 
         case IT_DRAW_INDEX_AUTO: {
             if (count >= 1) {
+                LOG_DEBUG(PM4, "DRAW_INDEX_AUTO count=%u", payload[0]);
                 exec_draw_index(payload[0], 0, true);
             }
             break;
@@ -658,6 +701,8 @@ void GnmProcessor::handle_type3(uint8_t opcode, uint32_t header, const uint32_t*
                 uint64_t idx_addr = (m_state.index_base != 0)
                                         ? (m_state.index_base + static_cast<uint64_t>(idx_off) * elem_sz)
                                         : 0ULL;
+                LOG_DEBUG(PM4, "DRAW_INDEX_OFFSET_2 off=%u count=%u idx_addr=0x%llX",
+                          idx_off, idx_cnt, static_cast<unsigned long long>(idx_addr));
                 exec_draw_index(idx_cnt, idx_addr, false);
             }
             break;
@@ -668,6 +713,8 @@ void GnmProcessor::handle_type3(uint8_t opcode, uint32_t header, const uint32_t*
             if (count >= 3) {
                 uint64_t cs_pc = (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_HI_CS] & 0xFFU) << 40) |
                                  (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_LO_CS]) << 8);
+                LOG_DEBUG(PM4, "DISPATCH_DIRECT (%u, %u, %u) cs_pc=0x%llX",
+                          payload[0], payload[1], payload[2], static_cast<unsigned long long>(cs_pc));
                 if (cs_pc != 0) {
                     GcnVm::run_compute_shader(m_state, cs_pc, payload[0], payload[1], payload[2]);
                 }
@@ -678,10 +725,12 @@ void GnmProcessor::handle_type3(uint8_t opcode, uint32_t header, const uint32_t*
         case IT_WRITE_DATA: {
             if (count >= 4) {
                 uint32_t dst_sel = (payload[0] >> 8) & 0xFU;
+                uint64_t addr = static_cast<uint64_t>(payload[1] & ~3U) |
+                                (static_cast<uint64_t>(payload[2] & 0xFFFFU) << 32);
+                uint32_t ndw = count - 3;
+                LOG_TRACE(PM4, "WRITE_DATA dst_sel=%u addr=0x%llX ndw=%u",
+                          dst_sel, static_cast<unsigned long long>(addr), ndw);
                 if (dst_sel == 2 || dst_sel == 5) {
-                    uint64_t addr = static_cast<uint64_t>(payload[1] & ~3U) |
-                                    (static_cast<uint64_t>(payload[2] & 0xFFFFU) << 32);
-                    uint32_t ndw = count - 3;
                     if (addr != 0 && ndw > 0 && is_writable_gpu_ptr(addr, static_cast<size_t>(ndw) * 4U)) {
                         std::memcpy(reinterpret_cast<void*>(addr), &payload[3], static_cast<size_t>(ndw) * 4U);
                     }
@@ -691,14 +740,10 @@ void GnmProcessor::handle_type3(uint8_t opcode, uint32_t header, const uint32_t*
         }
 
         default: {
-            static const uint64_t s_log_frame_op = []() -> uint64_t {
-                const char* lf = std::getenv("ORBIS_LOG_FRAME");
-                return lf ? std::strtoull(lf, nullptr, 10) : 0ULL;
-            }();
-            if (s_log_frame_op && active_render_backend().frame_count() + 1 == s_log_frame_op) {
-                std::cout << "[PM4_UNHANDLED] op=0x" << std::hex << static_cast<int>(opcode) << std::dec
-                          << " count=" << count << "\n";
-            }
+            const char* opname = OrbisNames::pm4_opcode_name(opcode);
+            OrbisLog::log_unimplemented("PM4", opname ? opname : "UNKNOWN", "opcode PM4 inconnu");
+            LOG_WARN(PM4, "PM4 opcode non gere: 0x%02X (%s) count=%u",
+                     static_cast<unsigned>(opcode), opname ? opname : "?", count);
             break;
         }
     }
@@ -926,18 +971,19 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
         if (cur_frame != s_rstats.last_frame) {
             if (s_rstats.last_frame == 0 || (cur_frame % 120 == 0) || s_log_3d) {
                 if (s_rstats.draws_total > 0) {
-                    std::cout << "[RENDER_STATS frame=" << s_rstats.last_frame
-                              << " backend=" << active_render_backend().name()
-                              << "] draws=" << s_rstats.draws_total
-                              << " 3d=" << s_rstats.draws_3d
-                              << " sub=" << s_rstats.draws_submitted
-                              << " verts=" << s_rstats.verts_submitted
-                              << " vm_ok=" << s_rstats.vm_ok_verts
-                              << " vm_fail=" << s_rstats.vm_fail_verts
-                              << " skip(cb0=" << s_rstats.skipped_cb0
-                              << ",prim=" << s_rstats.skipped_prim
-                              << ",vb=" << s_rstats.skipped_vb
-                              << ",idx=" << s_rstats.skipped_idx << ")\n";
+                    LOG_INFO(GPU, "RENDER_STATS frame=%llu backend=%s draws=%llu 3d=%llu sub=%llu verts=%llu vm_ok=%llu vm_fail=%llu skip(cb0=%llu,prim=%llu,vb=%llu,idx=%llu)",
+                             static_cast<unsigned long long>(s_rstats.last_frame),
+                             active_render_backend().name(),
+                             static_cast<unsigned long long>(s_rstats.draws_total),
+                             static_cast<unsigned long long>(s_rstats.draws_3d),
+                             static_cast<unsigned long long>(s_rstats.draws_submitted),
+                             static_cast<unsigned long long>(s_rstats.verts_submitted),
+                             static_cast<unsigned long long>(s_rstats.vm_ok_verts),
+                             static_cast<unsigned long long>(s_rstats.vm_fail_verts),
+                             static_cast<unsigned long long>(s_rstats.skipped_cb0),
+                             static_cast<unsigned long long>(s_rstats.skipped_prim),
+                             static_cast<unsigned long long>(s_rstats.skipped_vb),
+                             static_cast<unsigned long long>(s_rstats.skipped_idx));
                 }
             }
             s_rstats.last_frame = cur_frame;
@@ -960,11 +1006,11 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
         }
     }
 
-    if (log_this_frame) {
-        std::cout << "[DRAW_ENTER] idx=" << index_count << " prim=" << m_state.primitive_type
-                  << " cb0=0x" << std::hex << cb0_base << " cbinfo=0x" << m_state.context_regs[CTX_CB_COLOR_CONTROL]
-                  << std::dec << " auto=" << auto_index << "\n";
-    }
+    LOG_DEBUG(GPU, "DRAW_INDEX idx=%u inst=%u prim=%u cb0=0x%llX cbinfo=0x%08X auto=%d",
+              index_count, m_state.num_instances, m_state.primitive_type,
+              static_cast<unsigned long long>(cb0_base),
+              m_state.context_regs[CTX_CB_COLOR_CONTROL],
+              auto_index ? 1 : 0);
 
     // Vérifier si le Render Target actif est l'un des Display Buffers enregistrés
     bool is_disp = false;

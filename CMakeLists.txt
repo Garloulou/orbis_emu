@@ -43,6 +43,10 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # Executable autonome : runtime GCC/libstdc++/winpthread lie en statique, pour qu'il
 # se lance sur un autre PC sans les DLL de MSYS2 (libstdc++-6.dll, libwinpthread-1.dll...).
 option(ORBIS_STATIC_RUNTIME "Lier le runtime C++ en statique (MinGW)" ON)
+option(ORBIS_STRIP_TRACE_LOGS "Compiler sans LOG_TRACE / LOG_DEBUG" OFF)
+if(ORBIS_STRIP_TRACE_LOGS)
+    add_compile_definitions(ORBIS_STRIP_TRACE_LOGS=1)
+endif()
 
 if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
     # clang-cl (interface MSVC)
@@ -66,6 +70,9 @@ file(GLOB ORBIS_HLE_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/ke
 
 add_executable(orbis_emu
     src/main.cpp
+    src/common/log.cpp
+    src/common/names.cpp
+    src/common/session_info.cpp
     src/kernel/memory.cpp
     src/kernel/display.cpp
     src/kernel/d3d11_backend.cpp
@@ -87,7 +94,7 @@ add_executable(orbis_emu
 target_include_directories(orbis_emu PRIVATE src)
 
 target_link_libraries(orbis_emu PRIVATE
-    user32 gdi32 winmm winhttp ws2_32 d3d11 d3d12 dxgi d3dcompiler opengl32 mfplat mfuuid mfreadwrite ole32 windowscodecs shlwapi)
+    user32 gdi32 winmm winhttp ws2_32 d3d11 d3d12 dxgi d3dcompiler opengl32 mfplat mfuuid mfreadwrite ole32 windowscodecs shlwapi bcrypt dbghelp)
 
 if(MINGW AND ORBIS_STATIC_RUNTIME)
     target_link_options(orbis_emu PRIVATE -static -static-libgcc -static-libstdc++)

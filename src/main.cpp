@@ -1,8 +1,11 @@
+#include "common/log.h"
+#include "common/session_info.h"
 #include "kernel/memory.h"
 #include "kernel/syscalls.h"
 #include "kernel/profiler.h"
 #include "kernel/discord_rpc.h"
 #include "kernel/emu_config.h"
+#include "kernel/render_backend.h"
 #include "loader/loader.h"
 #include <iostream>
 #include <fstream>
@@ -59,6 +62,16 @@ private:
         return s_lines[slot_ & 1];
     }
     void emit(std::string& line) {
+        if (OrbisLog::g_initialized.load(std::memory_order_acquire)) {
+            while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+            if (!line.empty()) {
+                OrbisLog::write_raw(OrbisLog::Comp::EMU,
+                                    slot_ == 1 ? OrbisLog::Level::ERR : OrbisLog::Level::INFO,
+                                    line.data(), line.size());
+            }
+            line.clear();
+            return;
+        }
         std::lock_guard<std::mutex> lk(g_log_mutex);
         if (console_buf_) {
             console_buf_->sputn(line.data(), static_cast<std::streamsize>(line.size()));
@@ -76,13 +89,13 @@ private:
     int slot_;
 };
 
-#define LOG_INFO(tag, msg) \
+#define MAIN_LOG_INFO(tag, msg) \
     std::cout << "[" << tag << "] " << msg << "\n"
 
-#define LOG_HEX(tag, label, val) \
+#define MAIN_LOG_HEX(tag, label, val) \
     std::cout << "[" << tag << "] " << label << " : 0x" << std::hex << (val) << std::dec << "\n"
 
-#define LOG_ERR(tag, msg) \
+#define MAIN_LOG_ERR(tag, msg) \
     std::cerr << "[" << tag << "][ERREUR] " << msg << "\n"
 
 #ifdef _WIN32
@@ -155,9 +168,24 @@ static LONG crash_handler_impl(EXCEPTION_POINTERS* ep, bool from_veh) {
                 uint64_t dst_lo = xmms[src_reg].Low;
                 xmms[src_reg].Low = (dst_lo >> idx) & mask;
             }
+            LOG_TRACE(CPU, "Emulated %s RIP=0x%llX dst=xmm%u src=xmm%u len=%u idx=%u",
+                      (ip[0] == 0xF2) ? "INSERTQ" : "EXTRQ",
+                      static_cast<unsigned long long>(ep->ContextRecord->Rip),
+                      dst_reg, src_reg, len, idx);
             ep->ContextRecord->Rip += 6;
             return EXCEPTION_CONTINUE_EXECUTION;
         }
+    }
+
+    // Watchpoint PAGE_GUARD
+    if (code == STATUS_GUARD_PAGE_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2) {
+        const uint64_t fault_addr = ep->ExceptionRecord->ExceptionInformation[1];
+        const bool is_write = ep->ExceptionRecord->ExceptionInformation[0] == 1;
+        LOG_WARN(MEMORY, "Watchpoint %s a 0x%llX depuis RIP=0x%llX",
+                 is_write ? "WRITE" : "READ",
+                 static_cast<unsigned long long>(fault_addr),
+                 static_cast<unsigned long long>(ep->ContextRecord->Rip));
+        return EXCEPTION_CONTINUE_EXECUTION;
     }
 
     // Exception dans le code hote (ntdll, d3d11, emulateur...) vue en "first chance" : elle peut
@@ -299,6 +327,8 @@ static LONG crash_handler_impl(EXCEPTION_POINTERS* ep, bool from_veh) {
         g_log_file.flush();
         g_log_file.close();
     }
+    OrbisLog::flush();
+    OrbisLog::shutdown();
     // Pas de std::exit : il relance les destructeurs / atexit dans un etat corrompu (nouveau crash).
     TerminateProcess(GetCurrentProcess(), 1);
     return EXCEPTION_CONTINUE_SEARCH;
@@ -318,14 +348,14 @@ static void print_banner() {
 }
 
 static int run_ps4_binary(Kernel::VirtualMemoryManager& vm, uintptr_t entry_point, uintptr_t stack_top, uintptr_t args_ptr) {
-    LOG_INFO("Execution", "Preparation du pont d'appel (ABI Bridge)...");
+    MAIN_LOG_INFO("Execution", "Preparation du pont d'appel (ABI Bridge)...");
     Kernel::install_guest_debug_hooks();
-    LOG_HEX("Execution", "Point d'entree guest (_start)", entry_point);
-    LOG_HEX("Execution", "Stack Pointer initial (RSP)", stack_top);
-    LOG_HEX("Execution", "Structure arguments/auxv (RDI)", args_ptr);
+    MAIN_LOG_HEX("Execution", "Point d'entree guest (_start)", entry_point);
+    MAIN_LOG_HEX("Execution", "Stack Pointer initial (RSP)", stack_top);
+    MAIN_LOG_HEX("Execution", "Structure arguments/auxv (RDI)", args_ptr);
 
 #ifdef _WIN32
-    LOG_INFO("ABI-Bridge", "Branche active : WINDOWS x64 (RCX/RDX/R8) -> PS4 SysV AMD64 (RDI/RSI=0/RDX=0)");
+    MAIN_LOG_INFO("ABI-Bridge", "Branche active : WINDOWS x64 (RCX/RDX/R8) -> PS4 SysV AMD64 (RDI/RSI=0/RDX=0)");
     const uint8_t thunk[] = {
         0x55,                                           // push rbp
         0x41, 0x57,                                     // push r15
@@ -357,7 +387,7 @@ static int run_ps4_binary(Kernel::VirtualMemoryManager& vm, uintptr_t entry_poin
         0xC3                                            // ret
     };
 #else
-    LOG_INFO("ABI-Bridge", "Branche active : LINUX/POSIX x64 (RDI/RSI/RDX) -> PS4 SysV AMD64 (RDI/RSI=0/RDX=0)");
+    MAIN_LOG_INFO("ABI-Bridge", "Branche active : LINUX/POSIX x64 (RDI/RSI/RDX) -> PS4 SysV AMD64 (RDI/RSI=0/RDX=0)");
     const uint8_t thunk[] = {
         0x55,                                           // push rbp
         0x41, 0x57,                                     // push r15
@@ -387,31 +417,31 @@ static int run_ps4_binary(Kernel::VirtualMemoryManager& vm, uintptr_t entry_poin
 
     void* exec_page = vm.allocate(0, Kernel::VirtualMemoryManager::PAGE_SIZE, Kernel::MemoryProtection::ReadWriteExecute);
     if (!exec_page) {
-        LOG_ERR("ABI-Bridge", "Impossible d'allouer le trampoline d'execution.");
+        MAIN_LOG_ERR("ABI-Bridge", "Impossible d'allouer le trampoline d'execution.");
         return -1;
     }
 
-    LOG_HEX("ABI-Bridge", "Page trampoline RWX allouee a", reinterpret_cast<uintptr_t>(exec_page));
-    LOG_INFO("ABI-Bridge", "Copie du shellcode bridge (" + std::to_string(sizeof(thunk)) + " octets)...");
+    MAIN_LOG_HEX("ABI-Bridge", "Page trampoline RWX allouee a", reinterpret_cast<uintptr_t>(exec_page));
+    MAIN_LOG_INFO("ABI-Bridge", "Copie du shellcode bridge (" + std::to_string(sizeof(thunk)) + " octets)...");
     std::memcpy(exec_page, thunk, sizeof(thunk));
 
     using BridgeFunc = int (*)(uintptr_t entry, uintptr_t stack, uintptr_t args);
     auto bridge = reinterpret_cast<BridgeFunc>(exec_page);
 
-    LOG_INFO("Execution", ">>> SAUT DANS LE CODE GUEST PS4 (_start) <<<\n");
+    MAIN_LOG_INFO("Execution", ">>> SAUT DANS LE CODE GUEST PS4 (_start) <<<\n");
     auto t_start = std::chrono::steady_clock::now();
     int return_code = bridge(entry_point, stack_top, args_ptr);
     auto t_end = std::chrono::steady_clock::now();
     auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t_end - t_start).count();
 
-    LOG_INFO("Execution", "<<< RETOUR DU CODE GUEST PS4 (duree: " + std::to_string(elapsed_ms) + " ms) >>>");
+    MAIN_LOG_INFO("Execution", "<<< RETOUR DU CODE GUEST PS4 (duree: " + std::to_string(elapsed_ms) + " ms) >>>");
 #ifdef _WIN32
-    LOG_INFO("VEH", "Restaurations automatiques de FS_BASE effectuees : " +
+    MAIN_LOG_INFO("VEH", "Restaurations automatiques de FS_BASE effectuees : " +
              std::to_string(g_veh_fs_restore_count.load(std::memory_order_relaxed)));
 #endif
 
     vm.free(exec_page, Kernel::VirtualMemoryManager::PAGE_SIZE);
-    LOG_INFO("ABI-Bridge", "Page trampoline RWX liberee.");
+    MAIN_LOG_INFO("ABI-Bridge", "Page trampoline RWX liberee.");
     return return_code;
 }
 
@@ -589,115 +619,139 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Ouverture du fichier de log directement dans le dossier de la ROM chargee (ex: eboot.bin.log)
-    const std::string log_path = elf_path + ".log";
-    g_log_file.open(log_path, std::ios::out | std::ios::trunc);
+    std::string game_root = ".";
+    {
+        size_t last_slash = elf_path.find_last_of("\\/");
+        if (last_slash != std::string::npos) {
+            game_root = elf_path.substr(0, last_slash);
+        }
+    }
+
+    OrbisLog::LogConfig log_cfg;
+    OrbisLog::apply_cli_and_env(argc, argv, log_cfg);
+    const OrbisLog::ParamSfoData sfo = OrbisLog::parse_param_sfo(game_root);
+    const std::string eboot_sha256 = OrbisLog::compute_file_sha256(elf_path);
+    OrbisLog::init_session(sfo.title_id, elf_path, log_cfg);
+    OrbisLog::set_thread_name("main");
 
     std::streambuf* orig_cout = std::cout.rdbuf();
     std::streambuf* orig_cerr = std::cerr.rdbuf();
-    TeeStreambuf tee_cout(orig_cout, g_log_file.is_open() ? g_log_file.rdbuf() : nullptr, 0);
-    TeeStreambuf tee_cerr(orig_cerr, g_log_file.is_open() ? g_log_file.rdbuf() : nullptr, 1);
+    TeeStreambuf tee_cout(orig_cout, nullptr, 0);
+    TeeStreambuf tee_cerr(orig_cerr, nullptr, 1);
 
-    // Toujours installe (meme sans fichier de log) pour serialiser les lignes entre threads
+    // Toujours installe pour serialiser std::cout/std::cerr vers OrbisLog
     std::cout.rdbuf(&tee_cout);
     std::cerr.rdbuf(&tee_cerr);
 
     print_banner();
 
-    if (g_log_file.is_open()) {
-        LOG_INFO("Log", "Fichier de log actif : " + log_path);
-    } else {
-        std::cerr << "[Log][AVERTISSEMENT] Impossible de creer le fichier : " << log_path << "\n";
-    }
+    OrbisLog::write_session_info_json(OrbisLog::session_dir(), elf_path, game_root, sfo, eboot_sha256,
+                                      Kernel::active_render_backend().name(), {});
+    LOG_INFO(EMU, "Session de logs initialisee : %s (TITLE_ID=%s, SHA256=%.12s)",
+             OrbisLog::session_dir().c_str(),
+             sfo.title_id.empty() ? "UNKNOWN" : sfo.title_id.c_str(),
+             eboot_sha256.c_str());
 
 #ifdef _WIN32
     timeBeginPeriod(1);
-    LOG_INFO("Platform", "Systeme hote detecte : Windows (_WIN32, Timer 1ms actif)");
+    MAIN_LOG_INFO("Platform", "Systeme hote detecte : Windows (_WIN32, Timer 1ms actif)");
     AddVectoredExceptionHandler(1, veh_handler);
     SetUnhandledExceptionFilter(unhandled_filter);
-    LOG_INFO("VEH", "Vectored Exception Handler (crash + auto-fix FS_BASE silencieux) enregistre.");
+    MAIN_LOG_INFO("VEH", "Vectored Exception Handler (crash + auto-fix FS_BASE silencieux) enregistre.");
 #else
-    LOG_INFO("Platform", "Systeme hote detecte : Linux / Unix (non-_WIN32)");
+    MAIN_LOG_INFO("Platform", "Systeme hote detecte : Linux / Unix (non-_WIN32)");
 #endif
 
-    LOG_INFO("Args", "Cible demandee : " + elf_path);
+    MAIN_LOG_INFO("Args", "Cible demandee : " + elf_path);
 
-    LOG_INFO("Kernel", "Initialisation du gestionnaire de memoire virtuelle...");
+    MAIN_LOG_INFO("Kernel", "Initialisation du gestionnaire de memoire virtuelle...");
     Kernel::VirtualMemoryManager vm;
 
-    LOG_INFO("Kernel", "Initialisation des tables HLE et NID PS4...");
+    MAIN_LOG_INFO("Kernel", "Initialisation des tables HLE et NID PS4...");
     Kernel::SyscallManager syscalls(vm);
 
-    std::string game_root = ".";
-    size_t last_slash = elf_path.find_last_of("\\/");
-    if (last_slash != std::string::npos) {
-        game_root = elf_path.substr(0, last_slash);
-    }
-    LOG_INFO("VFS", "Racine du jeu (/app0) resolue vers : " + game_root);
+    MAIN_LOG_INFO("VFS", "Racine du jeu (/app0) resolue vers : " + game_root);
     syscalls.set_game_root(game_root);
     Kernel::DiscordRichPresence::start(game_root, elf_path);
 
-    LOG_INFO("Loader", "Chargement du binaire : " + elf_path);
+    MAIN_LOG_INFO("Loader", "Chargement du binaire : " + elf_path);
     Loader::ElfLoader loader(vm);
     loader.set_game_root(game_root);
 
     auto t0 = std::chrono::steady_clock::now();
     if (!loader.load(elf_path)) {
-        LOG_ERR("Loader", "Echec du chargement du fichier.");
+        MAIN_LOG_ERR("Loader", "Echec du chargement du fichier.");
         std::cout.rdbuf(orig_cout);
         std::cerr.rdbuf(orig_cerr);
+        OrbisLog::shutdown();
         return 1;
     }
     auto t1 = std::chrono::steady_clock::now();
-    LOG_INFO("Loader", "Binaire charge avec succes (" +
+    MAIN_LOG_INFO("Loader", "Binaire charge avec succes (" +
              std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count()) + " ms).");
 
-    LOG_INFO("Loader", "Application des relocations dynamiques et resolution des NID...");
+    // Mise a jour de session_info.json avec les modules charges
+    {
+        std::vector<OrbisLog::ModuleInfoEntry> mods;
+        for (int mid : loader.get_module_ids()) {
+            if (const auto* m = loader.get_module(mid)) {
+                mods.push_back({m->name, static_cast<uint64_t>(m->base_address),
+                                static_cast<uint64_t>(m->total_size),
+                                OrbisLog::compute_file_sha256(m->filepath)});
+            }
+        }
+        OrbisLog::write_session_info_json(OrbisLog::session_dir(), elf_path, game_root, sfo, eboot_sha256,
+                                          Kernel::active_render_backend().name(), mods);
+    }
+
+    MAIN_LOG_INFO("Loader", "Application des relocations dynamiques et resolution des NID...");
     if (!loader.apply_relocations(syscalls)) {
-        LOG_ERR("Loader", "Echec lors de l'application des relocations.");
+        MAIN_LOG_ERR("Loader", "Echec lors de l'application des relocations.");
         std::cout.rdbuf(orig_cout);
         std::cerr.rdbuf(orig_cerr);
+        OrbisLog::shutdown();
         return 1;
     }
     auto t2 = std::chrono::steady_clock::now();
-    LOG_INFO("Loader", "Relocations appliquees avec succes (" +
+    MAIN_LOG_INFO("Loader", "Relocations appliquees avec succes (" +
              std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(t2 - t1).count()) + " ms).");
 
-    LOG_INFO("Loader", "Resume des segments et metadonnees du module :");
+    MAIN_LOG_INFO("Loader", "Resume des segments et metadonnees du module :");
     loader.print_info();
 
     constexpr size_t STACK_SIZE = 8 * 1024 * 1024;
-    LOG_INFO("Memory", "Allocation de la pile du thread principal (" + std::to_string(STACK_SIZE / (1024 * 1024)) + " Mo)...");
+    MAIN_LOG_INFO("Memory", "Allocation de la pile du thread principal (" + std::to_string(STACK_SIZE / (1024 * 1024)) + " Mo)...");
     void* stack_base = vm.allocate(0, STACK_SIZE, Kernel::MemoryProtection::ReadWrite);
     if (!stack_base) {
-        LOG_ERR("Memory", "Impossible d'allouer la pile de 8 Mo.");
+        MAIN_LOG_ERR("Memory", "Impossible d'allouer la pile de 8 Mo.");
         std::cout.rdbuf(orig_cout);
         std::cerr.rdbuf(orig_cerr);
+        OrbisLog::shutdown();
         return 1;
     }
     uintptr_t stack_top = reinterpret_cast<uintptr_t>(stack_base) + STACK_SIZE;
-    LOG_HEX("Memory", "Pile allouee - Base", reinterpret_cast<uintptr_t>(stack_base));
-    LOG_HEX("Memory", "Pile allouee - Top ", stack_top);
+    MAIN_LOG_HEX("Memory", "Pile allouee - Base", reinterpret_cast<uintptr_t>(stack_base));
+    MAIN_LOG_HEX("Memory", "Pile allouee - Top ", stack_top);
 
 #ifdef _WIN32
     uintptr_t old_fs = Kernel::get_current_fs_base();
-    LOG_HEX("TLS", "FS_BASE Windows d'origine sauvegarde", old_fs);
+    MAIN_LOG_HEX("TLS", "FS_BASE Windows d'origine sauvegarde", old_fs);
 #endif
 
     // Initialisation du bloc TCB / TLS principal (avec copie PT_TLS de l'executable)
-    LOG_INFO("TLS", "Allocation du bloc TCB / TLS principal (PT_TLS)...");
+    MAIN_LOG_INFO("TLS", "Allocation du bloc TCB / TLS principal (PT_TLS)...");
     uintptr_t tcb_addr = Kernel::SyscallManager::allocate_thread_tcb(vm);
     if (tcb_addr) {
-        LOG_HEX("TLS", "Bloc TLS / TCB alloue et configure a", tcb_addr);
+        MAIN_LOG_HEX("TLS", "Bloc TLS / TCB alloue et configure a", tcb_addr);
     } else {
-        LOG_INFO("TLS", "Aucun bloc TCB/TLS alloue (tcb_addr == 0).");
+        MAIN_LOG_INFO("TLS", "Aucun bloc TCB/TLS alloue (tcb_addr == 0).");
     }
 
     // Reservation d'une zone au sommet de la pile pour arguments / environnement / auxv
     constexpr size_t ARGS_SPACE = 8192;
     uintptr_t ps4_sp = Kernel::VirtualMemoryManager::align_down(stack_top - ARGS_SPACE, 16);
     std::memset(reinterpret_cast<void*>(ps4_sp), 0, ARGS_SPACE);
-    LOG_HEX("Stack/Auxv", "Zone arguments/auxv alignee sur 16 octets a", ps4_sp);
+    MAIN_LOG_HEX("Stack/Auxv", "Zone arguments/auxv alignee sur 16 octets a", ps4_sp);
 
     char* str_space = reinterpret_cast<char*>(ps4_sp + 1024);
     std::string app_name = "/app0/eboot.bin";
@@ -712,10 +766,10 @@ int main(int argc, char** argv) {
     size_t phdrs_bytes = loader.get_phnum() * sizeof(Elf64_Phdr);
     if (loader.get_phdr_table() && phdrs_bytes > 0) {
         std::memcpy(phdr_space, loader.get_phdr_table(), phdrs_bytes);
-        LOG_INFO("Stack/Auxv", "Table PHDR copiee sur la pile (" + std::to_string(loader.get_phnum()) +
+        MAIN_LOG_INFO("Stack/Auxv", "Table PHDR copiee sur la pile (" + std::to_string(loader.get_phnum()) +
                  " entrees, " + std::to_string(phdrs_bytes) + " octets).");
     } else {
-        LOG_INFO("Stack/Auxv", "Aucune table PHDR disponible a copier.");
+        MAIN_LOG_INFO("Stack/Auxv", "Aucune table PHDR disponible a copier.");
     }
     uintptr_t phdr_ptr = reinterpret_cast<uintptr_t>(phdr_space);
 
@@ -748,22 +802,22 @@ int main(int argc, char** argv) {
     add_auxv(AT_NULL, 0);
 
     uintptr_t args_ptr = reinterpret_cast<uintptr_t>(args_block);
-    LOG_INFO("Stack/Auxv", "Vecteur auxiliaire (auxv) construit (" + std::to_string(idx) + " qwords) :");
-    LOG_HEX("Stack/Auxv", "  AT_BASE ", loader.get_base_address());
-    LOG_HEX("Stack/Auxv", "  AT_ENTRY", loader.get_entry_point());
-    LOG_HEX("Stack/Auxv", "  AT_PHDR ", phdr_ptr);
+    MAIN_LOG_INFO("Stack/Auxv", "Vecteur auxiliaire (auxv) construit (" + std::to_string(idx) + " qwords) :");
+    MAIN_LOG_HEX("Stack/Auxv", "  AT_BASE ", loader.get_base_address());
+    MAIN_LOG_HEX("Stack/Auxv", "  AT_ENTRY", loader.get_entry_point());
+    MAIN_LOG_HEX("Stack/Auxv", "  AT_PHDR ", phdr_ptr);
 
     // Initialisation des modules PRX dependants (libc.prx, libSceFios2.prx, mono-ps4.prx, etc.)
-    LOG_INFO("Modules", "Lancement de initialize_modules() (init des PRX dependants)...");
+    MAIN_LOG_INFO("Modules", "Lancement de initialize_modules() (init des PRX dependants)...");
     char* init_argv[] = { str_space, nullptr };
     char* init_envp[] = { nullptr };
     auto t_mod0 = std::chrono::steady_clock::now();
     loader.initialize_modules(syscalls, 1, init_argv, init_envp);
     auto t_mod1 = std::chrono::steady_clock::now();
-    LOG_INFO("Modules", "initialize_modules() termine (" +
+    MAIN_LOG_INFO("Modules", "initialize_modules() termine (" +
              std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(t_mod1 - t_mod0).count()) + " ms).");
 
-    LOG_INFO("Kernel", "Enregistrement de la pile principale et restauration du registre FS du TCB...");
+    MAIN_LOG_INFO("Kernel", "Enregistrement de la pile principale et restauration du registre FS du TCB...");
     Kernel::SyscallManager::set_main_thread_stack(stack_base, STACK_SIZE);
     Kernel::restore_current_tcb_fs();
 
@@ -773,25 +827,26 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
     timeEndPeriod(1);
     if (tcb_addr) {
-        LOG_HEX("TLS", "Restauration du FS_BASE Windows d'origine", old_fs);
+        MAIN_LOG_HEX("TLS", "Restauration du FS_BASE Windows d'origine", old_fs);
         Kernel::set_current_fs_base(old_fs);
     }
 #endif
 
-    LOG_INFO("Cleanup", "Fin de l'execution du binaire PS4. Code de sortie : " + std::to_string(exit_code));
+    MAIN_LOG_INFO("Cleanup", "Fin de l'execution du binaire PS4. Code de sortie : " + std::to_string(exit_code));
 
     if (tcb_addr) {
-        LOG_INFO("Cleanup", "Liberation du bloc TCB / TLS...");
+        MAIN_LOG_INFO("Cleanup", "Liberation du bloc TCB / TLS...");
         Kernel::SyscallManager::free_thread_tcb(vm, tcb_addr);
     }
-    LOG_INFO("Cleanup", "Liberation de la pile principale...");
+    MAIN_LOG_INFO("Cleanup", "Liberation de la pile principale...");
     vm.free(stack_base, STACK_SIZE);
 
     Kernel::DiscordRichPresence::stop();
-    LOG_INFO("Cleanup", "Arret propre de l'emulateur.");
+    MAIN_LOG_INFO("Cleanup", "Arret propre de l'emulateur.");
 
     std::cout.rdbuf(orig_cout);
     std::cerr.rdbuf(orig_cerr);
+    OrbisLog::shutdown();
     if (g_log_file.is_open()) {
         g_log_file.close();
     }

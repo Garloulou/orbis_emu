@@ -3,6 +3,7 @@
 // =========================================================================
 
 #include "kernel/hle/hle_internal.h"
+#include "common/log.h"
 #include <unordered_set>
 #include "kernel/hle/thread_internal.h"
 
@@ -417,11 +418,14 @@ static int SYSV_ABI hle_scePthreadCreate(uintptr_t* thread, const void* attr, vo
 
     std::string tname = name ? name : "ps4_thread";
     std::strncpy(obj->thread_name, tname.c_str(), sizeof(obj->thread_name) - 1);
-    std::cout << "[HLE - pthread_create] Lancement thread '" << tname << "' (ID=" << tid
-              << ", fn=0x" << std::hex << reinterpret_cast<uintptr_t>(start_routine) << std::dec << ").\n";
+    LOG_INFO(KERNEL, "pthread_create '%s' ID=%llu fn=0x%llX arg=0x%llX",
+             tname.c_str(), static_cast<unsigned long long>(tid),
+             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(start_routine)),
+             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(arg)));
 
     auto thread_body = [obj, start_routine, arg]() {
         t_this_thread = obj;
+        OrbisLog::set_thread_name(obj->thread_name);
 #ifdef _WIN32
         ULONG guarantee = 65536;
         SetThreadStackGuarantee(&guarantee);
@@ -442,6 +446,9 @@ static int SYSV_ABI hle_scePthreadCreate(uintptr_t* thread, const void* attr, vo
         obj->sleep_cv.notify_all();
 
         void* ret = start_routine(arg);
+        LOG_DEBUG(KERNEL, "pthread_exit '%s' ID=%llu ret=0x%llX",
+                  obj->thread_name, static_cast<unsigned long long>(obj->id),
+                  static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ret)));
 
         run_tls_destructors();
         if (obj->tcb_addr && SyscallManager::instance()) {
