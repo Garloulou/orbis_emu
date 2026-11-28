@@ -173,6 +173,7 @@ void register_sce_system_ext(SyscallManager& mgr);
 void register_sce_np_ext(SyscallManager& mgr);
 void register_sce_net_ext(SyscallManager& mgr);
 void register_sce_media_ext(SyscallManager& mgr);
+void register_sce_nptoolkit(SyscallManager& mgr);
 
 // --- va_list System V et formatage printf (kernel_libc.cpp) ---------------
 struct SysvVaList {
