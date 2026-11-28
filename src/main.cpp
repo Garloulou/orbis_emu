@@ -337,10 +337,13 @@ static int run_ps4_binary(Kernel::VirtualMemoryManager& vm, uintptr_t entry_poin
         0x53,                                           // push rbx
         0x49, 0x89, 0xE7,                               // mov r15, rsp
         0x48, 0x89, 0xD4,                               // mov rsp, rdx (stack_top)
+        0x48, 0x31, 0xC0,                               // xor rax, rax
+        0x48, 0x89, 0x04, 0x24,                         // mov [rsp], rax
+        0x48, 0x89, 0x44, 0x24, 0x08,                   // mov [rsp+8], rax
+        0x48, 0x89, 0xE5,                               // mov rbp, rsp (sentinel frame [0, 0])
         0x4C, 0x89, 0xC7,                               // mov rdi, r8  (args_ptr)
         0x48, 0x31, 0xF6,                               // xor rsi, rsi (cleanup = NULL)
         0x48, 0x31, 0xD2,                               // xor rdx, rdx (envp)
-        0x48, 0x31, 0xC0,                               // xor rax, rax
         0xFF, 0xD1,                                     // call rcx     (entry_point)
         0x4C, 0x89, 0xFC,                               // mov rsp, r15
         0x5B,                                           // pop rbx

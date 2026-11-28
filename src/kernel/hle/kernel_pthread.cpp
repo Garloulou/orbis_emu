@@ -675,6 +675,7 @@ void register_kernel_pthread(SyscallManager& mgr) {
 
     REG_HLE("pthread_create", hle_pthread_create);
     REG_HLE("scePthreadCreate", hle_scePthreadCreate);
+    mgr.register_symbol("Jmi+9w9u0E4", Loader::decode_ps4_b64_nid("Jmi+9w9u0E4"), reinterpret_cast<uintptr_t>(&hle_scePthreadCreate));
     REG_HLE("pthread_exit", hle_pthread_exit);
     REG_HLE("scePthreadExit", hle_pthread_exit);
     REG_HLE("pthread_join", hle_pthread_join);
