@@ -13,6 +13,8 @@ struct HostEventFlagObj {
     std::mutex mtx;
     std::condition_variable cv;
     uint64_t bitPattern = 0;
+    int waiters = 0;          // threads en attente (sceKernelCancelEventFlag)
+    uint64_t cancel_gen = 0;  // incremente a chaque annulation
 };
 static std::unordered_map<uintptr_t, std::shared_ptr<HostEventFlagObj>> g_ef_map;
 static std::atomic<uintptr_t> g_next_ef_id{0x7000};
@@ -82,7 +84,10 @@ static int SYSV_ABI hle_sceKernelWaitEventFlag(uintptr_t ef, uint64_t bitPattern
         ? (std::chrono::steady_clock::now() + std::chrono::microseconds(*pTimeout))
         : std::chrono::steady_clock::time_point::max();
     std::unique_lock<std::mutex> lk(obj->mtx);
+    const uint64_t my_gen = obj->cancel_gen;
+    struct WaiterCount { HostEventFlagObj* o; WaiterCount(HostEventFlagObj* x) : o(x) { ++o->waiters; } ~WaiterCount() { --o->waiters; } } wc(obj.get());
     for (;;) {
+        if (obj->cancel_gen != my_gen) { restore_current_tcb_fs(); return static_cast<int>(0x80020055); } // ECANCELED
         if (has_pending_exception()) {
             lk.unlock();
             deliver_pending_exception_on_current_thread();
@@ -96,9 +101,9 @@ static int SYSV_ABI hle_sceKernelWaitEventFlag(uintptr_t ef, uint64_t bitPattern
         {
             ScopedWaitGuard wg([obj]() { obj->cv.notify_all(); });
             if (pTimeout) {
-                ok = obj->cv.wait_until(lk, deadline, [&]() { return matches(obj->bitPattern) || has_pending_exception(); });
+                ok = obj->cv.wait_until(lk, deadline, [&]() { return matches(obj->bitPattern) || has_pending_exception() || obj->cancel_gen != my_gen; });
             } else {
-                obj->cv.wait(lk, [&]() { return matches(obj->bitPattern) || has_pending_exception(); });
+                obj->cv.wait(lk, [&]() { return matches(obj->bitPattern) || has_pending_exception() || obj->cancel_gen != my_gen; });
             }
         }
         if (has_pending_exception()) {
@@ -130,6 +135,25 @@ static int SYSV_ABI hle_sceKernelPollEventFlag(uintptr_t ef, uint64_t bitPattern
     return (r == -0x7FFDFFC4) ? -0x7FFDFFF0 : r;
 }
 
+// sceKernelCancelEventFlag(ef, setPattern, numWaitThreads*) : reveille toutes les attentes
+// avec SCE_KERNEL_ERROR_ECANCELED et fixe le nouveau motif
+static int SYSV_ABI hle_sceKernelCancelEventFlag(uintptr_t ef, uint64_t setPattern, int* numWaitThreads) {
+    std::shared_ptr<HostEventFlagObj> obj;
+    {
+        std::lock_guard<std::mutex> lock(g_sync_map_mutex);
+        auto it = g_ef_map.find(ef);
+        if (it == g_ef_map.end()) return -0x7FFDFFFD;
+        obj = it->second;
+    }
+    {
+        std::lock_guard<std::mutex> lk(obj->mtx);
+        if (numWaitThreads) *numWaitThreads = obj->waiters;
+        obj->bitPattern = setPattern;
+        ++obj->cancel_gen;
+    }
+    obj->cv.notify_all();
+    return 0;
+}
 static int SYSV_ABI hle_sceKernelDeleteEventFlag(uintptr_t ef) {
     std::lock_guard<std::mutex> lock(g_sync_map_mutex);
     g_ef_map.erase(ef);
@@ -146,6 +170,7 @@ void register_kernel_eventflag(SyscallManager& mgr) {
     REG_HLE("sceKernelWaitEventFlag", hle_sceKernelWaitEventFlag);
     REG_HLE("sceKernelPollEventFlag", hle_sceKernelPollEventFlag);
     REG_HLE("sceKernelDeleteEventFlag", hle_sceKernelDeleteEventFlag);
+    REG_HLE("sceKernelCancelEventFlag", hle_sceKernelCancelEventFlag);
 }
 
 } // namespace Kernel

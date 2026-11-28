@@ -34,19 +34,10 @@ static int SYSV_ABI hle_sceMsgDialogGetResult(void* result) {
 // Enregistrement des symboles HLE de ce module
 // -------------------------------------------------------------------------
 // Dialogue de sauvegarde : aucun dialogue systeme n'est affiche -> statut NONE, resultat OK
-static int SYSV_ABI hle_sceSaveDataDialogGetStatus() { return 0; } // SCE_COMMON_DIALOG_STATUS_NONE
-static int SYSV_ABI hle_sceSaveDataDialogGetResult(void* result) {
-    if (result) std::memset(result, 0, 16);
-    return 0;
-}
 
 void register_sce_dialog(SyscallManager& mgr) {
-    REG_HLE("sceSaveDataDialogGetStatus", hle_sceSaveDataDialogGetStatus);
     REG_HLE("sceCommonDialogIsUsed", hle_sceCommonStubZero); // aucun dialogue systeme ouvert
-    REG_HLE("sceSaveDataDialogGetResult", hle_sceSaveDataDialogGetResult);
     REG_HLE("sceCommonDialogInitialize", hle_sceCommonStubZero);
-    REG_HLE("sceSaveDataDialogUpdateStatus", hle_sceCommonStubZero);
-    REG_HLE("sceSaveDataDialogProgressBarSetValue", hle_sceCommonStubZero);
     REG_HLE("sceImeKeyboardOpen", hle_sceCommonStubZero);
     REG_HLE("sceMsgDialogInitialize", hle_sceMsgDialogInitialize);
     REG_HLE("sceMsgDialogOpen", hle_sceMsgDialogOpen);

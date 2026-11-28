@@ -14,6 +14,9 @@ struct HostThreadAttr {
     size_t stacksize = 2 * 1024 * 1024;
     std::string name;
     uint64_t affinity = 0x7F; // coeurs autorises (PS4 : 7 coeurs pour les jeux)
+    int32_t prio = 700;       // SCE_KERNEL_PRIO_FIFO_DEFAULT
+    int32_t policy = 1;       // SCHED_FIFO
+    int32_t inherit = 0;      // PTHREAD_EXPLICIT_SCHED
 };
 
 struct HostThreadObj {
@@ -41,6 +44,9 @@ struct HostThreadObj {
     std::atomic<bool> in_hle_wait{false};
     std::atomic<bool> ready{false};
     std::atomic<uint64_t> affinity{0x7F}; // scePthreadSetaffinity / attribut a la creation
+    std::atomic<int32_t> prio{700};
+    std::atomic<int32_t> policy{1};
+    char thread_name[32] = "main";
 
     ~HostThreadObj() {
 #ifdef _WIN32

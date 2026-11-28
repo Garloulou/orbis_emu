@@ -3,6 +3,7 @@
 // =========================================================================
 
 #include "kernel/hle/hle_internal.h"
+#include <unordered_set>
 #include "kernel/hle/thread_internal.h"
 
 namespace Kernel {
@@ -240,7 +241,7 @@ static int SYSV_ABI hle_scePthreadAttrGet(uintptr_t thread, void* attr) {
     }
     return 0;
 }
-static int SYSV_ABI hle_pthread_attr_stub() { return 0; }
+
 // Annulation de threads : non emulee ; on renvoie l'etat precedent "active" (0) / "differee" (0)
 static int SYSV_ABI hle_pthread_setcancel(int state, int* old) { (void)state; if (old) *old = 0; return 0; }
 
@@ -415,6 +416,7 @@ static int SYSV_ABI hle_scePthreadCreate(uintptr_t* thread, const void* attr, vo
     if (thread) *thread = tid;
 
     std::string tname = name ? name : "ps4_thread";
+    std::strncpy(obj->thread_name, tname.c_str(), sizeof(obj->thread_name) - 1);
     std::cout << "[HLE - pthread_create] Lancement thread '" << tname << "' (ID=" << tid
               << ", fn=0x" << std::hex << reinterpret_cast<uintptr_t>(start_routine) << std::dec << ").\n";
 
@@ -487,7 +489,6 @@ static int SYSV_ABI hle_pthread_create(uintptr_t* thread, const void* attr, void
     return (hle_scePthreadCreate(thread, attr, start_routine, arg, "posix_thread") == 0) ? 0 : 11;
 }
 
-static int SYSV_ABI hle_pthread_cancel(uintptr_t thread) { (void)thread; return 0; }
 static int SYSV_ABI hle_scePthreadRename(uintptr_t thread, const char* name) { (void)thread; (void)name; return 0; }
 static int SYSV_ABI hle_scePthreadGetthreadid() {
     if (t_tcb_addr) return *reinterpret_cast<int32_t*>(t_tcb_addr + 0x38);
@@ -500,6 +501,131 @@ static int SYSV_ABI hle_pthread_cleanup_pop(int execute) { (void)execute; return
 // -------------------------------------------------------------------------
 // Enregistrement des symboles HLE de ce module
 // -------------------------------------------------------------------------
+// pthread_attr_setstack(attr, addr, size) : memorise (les threads hote ont leur propre pile,
+// mais scePthreadAttrGet/Getstack renvoient les valeurs fournies par le jeu)
+static int SYSV_ABI hle_pthread_attr_setstack(void* attr, void* addr, size_t size) {
+    if (!attr || !addr || size < 16384) return 22;
+    std::lock_guard<std::mutex> lock(g_thread_mutex);
+    auto& a = g_thread_attrs[attr];
+    a.stackaddr = addr;
+    a.stacksize = size;
+    return 0;
+}
+static int SYSV_ABI hle_scePthreadAttrSetstack(void* attr, void* addr, size_t size) {
+    return hle_pthread_attr_setstack(attr, addr, size) == 0 ? 0 : -0x7FFDFFEA;
+}
+// Annulation differee : demande memorisee, executee au prochain point d'annulation
+// (pthread_testcancel) du thread cible.
+static std::mutex g_cancel_mtx;
+static std::unordered_set<uintptr_t> g_cancel_requests;
+static int SYSV_ABI hle_pthread_cancel(uintptr_t thread) {
+    std::lock_guard<std::mutex> lock(g_thread_mutex);
+    auto obj = find_thread_locked(thread);
+    if (!obj) return 3; // ESRCH
+    std::lock_guard<std::mutex> lk(g_cancel_mtx);
+    g_cancel_requests.insert(obj->id);
+    return 0;
+}
+static int SYSV_ABI hle_scePthreadCancel(uintptr_t thread) {
+    return hle_pthread_cancel(thread) == 0 ? 0 : -0x7FFDFFFD;
+}
+static void SYSV_ABI hle_pthread_exit(void* retval);
+static void SYSV_ABI hle_pthread_testcancel() {
+    if (!t_this_thread) return;
+    bool cancel = false;
+    {
+        std::lock_guard<std::mutex> lk(g_cancel_mtx);
+        cancel = g_cancel_requests.erase(t_this_thread->id) > 0;
+    }
+    if (cancel) hle_pthread_exit(reinterpret_cast<void*>(-1)); // PTHREAD_CANCELED
+}
+// ---- Priorites et ordonnancement : memorises et traduits en priorites Windows ----
+// PS4 : 256 (la plus haute) .. 767 (la plus basse), 700 par defaut.
+static void apply_host_priority(const std::shared_ptr<HostThreadObj>& t, int32_t prio) {
+#ifdef _WIN32
+    if (!t || !t->native_handle) return;
+    int wp = THREAD_PRIORITY_NORMAL;
+    if (prio < 400) wp = THREAD_PRIORITY_ABOVE_NORMAL;
+    else if (prio > 730) wp = THREAD_PRIORITY_BELOW_NORMAL;
+    SetThreadPriority(t->native_handle, wp);
+#else
+    (void)t; (void)prio;
+#endif
+}
+static int SYSV_ABI hle_attr_setschedparam(void* attr, const int32_t* param) {
+    if (!attr || !param) return 22;
+    std::lock_guard<std::mutex> lock(g_thread_mutex);
+    g_thread_attrs[attr].prio = *param;
+    return 0;
+}
+static int SYSV_ABI hle_attr_getschedparam(const void* attr, int32_t* param) {
+    if (!attr || !param) return 22;
+    std::lock_guard<std::mutex> lock(g_thread_mutex);
+    auto it = g_thread_attrs.find(attr);
+    *param = (it != g_thread_attrs.end()) ? it->second.prio : 700;
+    return 0;
+}
+static int SYSV_ABI hle_attr_setschedpolicy(void* attr, int32_t policy) {
+    if (!attr) return 22;
+    std::lock_guard<std::mutex> lock(g_thread_mutex);
+    g_thread_attrs[attr].policy = policy;
+    return 0;
+}
+static int SYSV_ABI hle_attr_setinheritsched(void* attr, int32_t inherit) {
+    if (!attr) return 22;
+    std::lock_guard<std::mutex> lock(g_thread_mutex);
+    g_thread_attrs[attr].inherit = inherit;
+    return 0;
+}
+static std::shared_ptr<HostThreadObj> thread_lookup(uintptr_t thread) {
+    std::lock_guard<std::mutex> lock(g_thread_mutex);
+    auto t = find_thread_locked(thread);
+    if (!t && t_this_thread && reinterpret_cast<uintptr_t>(t_this_thread.get()) == thread) t = t_this_thread;
+    return t;
+}
+static int SYSV_ABI hle_scePthreadSetprio(uintptr_t thread, int32_t prio) {
+    auto t = thread_lookup(thread);
+    if (!t) return -0x7FFDFFFD; // ESRCH
+    if (prio < 256 || prio > 767) return -0x7FFDFFEA; // EINVAL
+    t->prio.store(prio);
+    apply_host_priority(t, prio);
+    return 0;
+}
+static int SYSV_ABI hle_scePthreadGetprio(uintptr_t thread, int32_t* prio) {
+    auto t = thread_lookup(thread);
+    if (!t) return -0x7FFDFFFD;
+    if (!prio) return -0x7FFDFFEA;
+    *prio = t->prio.load();
+    return 0;
+}
+static int SYSV_ABI hle_pthread_getschedparam(uintptr_t thread, int32_t* policy, int32_t* param) {
+    auto t = thread_lookup(thread);
+    if (!t) return 3;
+    if (policy) *policy = t->policy.load();
+    if (param) *param = t->prio.load();
+    return 0;
+}
+static int SYSV_ABI hle_pthread_setschedparam(uintptr_t thread, int32_t policy, const int32_t* param) {
+    auto t = thread_lookup(thread);
+    if (!t) return 3;
+    t->policy.store(policy);
+    if (param) { t->prio.store(*param); apply_host_priority(t, *param); }
+    return 0;
+}
+static int SYSV_ABI hle_scePthreadGetschedparam(uintptr_t thread, int32_t* policy, int32_t* param) {
+    return hle_pthread_getschedparam(thread, policy, param) == 0 ? 0 : -0x7FFDFFFD;
+}
+static int SYSV_ABI hle_scePthreadSetschedparam(uintptr_t thread, int32_t policy, const int32_t* param) {
+    return hle_pthread_setschedparam(thread, policy, param) == 0 ? 0 : -0x7FFDFFFD;
+}
+static int SYSV_ABI hle_scePthreadGetname(uintptr_t thread, char* name) {
+    auto t = thread_lookup(thread);
+    if (!t) return -0x7FFDFFFD;
+    if (!name) return -0x7FFDFFEA;
+    std::strncpy(name, t->thread_name, 31);
+    name[31] = '\0';
+    return 0;
+}
 void register_kernel_pthread(SyscallManager& mgr) {
     // Synchronisation (POSIX + scePthread + Kernel Sema/EventFlag/Equeue)
     REG_HLE("pthread_once", hle_pthread_once);
@@ -524,17 +650,23 @@ void register_kernel_pthread(SyscallManager& mgr) {
     REG_HLE("scePthreadAttrGetdetachstate", hle_pthread_attr_getdetachstate);
     REG_HLE("pthread_attr_setstacksize", hle_pthread_attr_setstacksize);
     REG_HLE("scePthreadAttrSetstacksize", hle_pthread_attr_setstacksize);
+    REG_HLE("pthread_attr_setstack", hle_pthread_attr_setstack);
+    REG_HLE("scePthreadAttrSetstack", hle_scePthreadAttrSetstack);
+    REG_HLE("pthread_cancel", hle_pthread_cancel);
+    REG_HLE("scePthreadCancel", hle_scePthreadCancel);
+    REG_HLE("pthread_testcancel", hle_pthread_testcancel);
+    REG_HLE("scePthreadTestcancel", hle_pthread_testcancel);
     REG_HLE("pthread_attr_getstacksize", hle_pthread_attr_getstacksize);
     REG_HLE("scePthreadAttrGetstacksize", hle_pthread_attr_getstacksize);
     REG_HLE("pthread_attr_getstack", hle_pthread_attr_getstack);
     REG_HLE("scePthreadAttrGetstack", hle_pthread_attr_getstack);
     REG_HLE("pthread_attr_getstackaddr", hle_pthread_attr_getstackaddr);
     REG_HLE("scePthreadAttrGetstackaddr", hle_pthread_attr_getstackaddr);
-    REG_HLE("pthread_attr_setschedparam", hle_pthread_attr_stub);
-    REG_HLE("scePthreadAttrSetschedparam", hle_pthread_attr_stub);
-    REG_HLE("scePthreadAttrGetschedparam", hle_pthread_attr_stub);
-    REG_HLE("scePthreadAttrSetschedpolicy", hle_pthread_attr_stub);
-    REG_HLE("scePthreadAttrSetinheritsched", hle_pthread_attr_stub);
+    REG_HLE("pthread_attr_setschedparam", hle_attr_setschedparam);
+    REG_HLE("scePthreadAttrSetschedparam", hle_attr_setschedparam);
+    REG_HLE("scePthreadAttrGetschedparam", hle_attr_getschedparam);
+    REG_HLE("scePthreadAttrSetschedpolicy", hle_attr_setschedpolicy);
+    REG_HLE("scePthreadAttrSetinheritsched", hle_attr_setinheritsched);
     REG_HLE("scePthreadAttrSetaffinity", hle_scePthreadAttrSetaffinity);
     REG_HLE("scePthreadAttrGetaffinity", hle_scePthreadAttrGetaffinity);
     REG_HLE("scePthreadAttrGet", hle_scePthreadAttrGet);
@@ -553,17 +685,16 @@ void register_kernel_pthread(SyscallManager& mgr) {
     REG_HLE("scePthreadSelf", hle_pthread_self);
     REG_HLE("pthread_equal", hle_pthread_equal);
     REG_HLE("scePthreadEqual", hle_pthread_equal);
-    REG_HLE("pthread_cancel", hle_pthread_cancel);
     REG_HLE("scePthreadRename", hle_scePthreadRename);
-    REG_HLE("scePthreadGetname", hle_pthread_attr_stub);
+    REG_HLE("scePthreadGetname", hle_scePthreadGetname);
     REG_HLE("scePthreadSetaffinity", hle_scePthreadSetaffinity);
     REG_HLE("scePthreadGetaffinity", hle_scePthreadGetaffinity);
-    REG_HLE("scePthreadSetprio", hle_pthread_attr_stub);
-    REG_HLE("scePthreadGetprio", hle_pthread_attr_stub);
-    REG_HLE("scePthreadGetschedparam", hle_pthread_attr_stub);
-    REG_HLE("scePthreadSetschedparam", hle_pthread_attr_stub);
-    REG_HLE("pthread_getschedparam", hle_pthread_attr_stub);
-    REG_HLE("pthread_setschedparam", hle_pthread_attr_stub);
+    REG_HLE("scePthreadSetprio", hle_scePthreadSetprio);
+    REG_HLE("scePthreadGetprio", hle_scePthreadGetprio);
+    REG_HLE("scePthreadGetschedparam", hle_scePthreadGetschedparam);
+    REG_HLE("scePthreadSetschedparam", hle_scePthreadSetschedparam);
+    REG_HLE("pthread_getschedparam", hle_pthread_getschedparam);
+    REG_HLE("pthread_setschedparam", hle_pthread_setschedparam);
     REG_HLE("scePthreadGetthreadid", hle_scePthreadGetthreadid);
     REG_HLE("pthread_setcancelstate", hle_pthread_setcancel);
     REG_HLE("pthread_setcanceltype", hle_pthread_setcancel);

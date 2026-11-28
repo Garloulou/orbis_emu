@@ -71,6 +71,38 @@ static int SYSV_ABI hle_sem_wait(void* sem) {
     }
 }
 
+// sem_timedwait(sem, abstime CLOCK_REALTIME) : -1 + errno ETIMEDOUT (60) a l'expiration
+static int SYSV_ABI hle_sem_timedwait(void* sem, const ps4_timespec_t* abstime) {
+    TRACE_WAIT("sem_timedwait", sem);
+    if (!sem) { t_errno = 22; return -1; }
+    if (!abstime) return hle_sem_wait(sem);
+    const auto deadline = std::chrono::system_clock::time_point(
+        std::chrono::duration_cast<std::chrono::system_clock::duration>(
+            std::chrono::seconds(abstime->tv_sec) + std::chrono::nanoseconds(abstime->tv_nsec)));
+    auto s = get_posix_sema(sem);
+    std::unique_lock<std::mutex> lk(s->mtx);
+    for (;;) {
+        if (has_pending_exception()) {
+            lk.unlock();
+            deliver_pending_exception_on_current_thread();
+            lk.lock();
+            continue;
+        }
+        if (s->count > 0) {
+            s->count--;
+            restore_current_tcb_fs();
+            return 0;
+        }
+        if (std::chrono::system_clock::now() >= deadline) {
+            t_errno = 60; // ETIMEDOUT FreeBSD
+            restore_current_tcb_fs();
+            return -1;
+        }
+        ScopedWaitGuard wg([s]() { s->cv.notify_all(); });
+        s->cv.wait_until(lk, deadline, [&]() { return s->count > 0 || has_pending_exception(); });
+    }
+}
+
 static int SYSV_ABI hle_sem_getvalue(void* sem, int* value) {
     if (!sem || !value) return -1;
     auto s = get_posix_sema(sem);
@@ -219,6 +251,7 @@ void register_kernel_sema(SyscallManager& mgr) {
     REG_HLE("sem_init", hle_sem_init);
     REG_HLE("sem_destroy", hle_sem_destroy);
     REG_HLE("sem_wait", hle_sem_wait);
+    REG_HLE("sem_timedwait", hle_sem_timedwait);
     REG_HLE("sem_trywait", hle_sem_trywait);
     REG_HLE("sem_post", hle_sem_post);
     REG_HLE("sem_getvalue", hle_sem_getvalue);

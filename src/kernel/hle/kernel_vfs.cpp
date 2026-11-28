@@ -61,9 +61,27 @@ const std::string& SyscallManager::get_game_root() const {
     return g_game_root;
 }
 
+// Points de montage dynamiques (sauvegardes : /savedata0.. -> dossier de la sauvegarde montee)
+static std::mutex g_mount_mtx;
+static std::unordered_map<std::string, std::string> g_mounts;
+void vfs_set_mount(const std::string& ps4_prefix, const std::string& host_dir) {
+    std::lock_guard<std::mutex> lk(g_mount_mtx);
+    if (host_dir.empty()) g_mounts.erase(ps4_prefix); else g_mounts[ps4_prefix] = host_dir;
+}
+
 static std::string translate_ps4_path(const char* path) {
     if (!path) return "";
     std::string p(path);
+    {
+        std::lock_guard<std::mutex> lk(g_mount_mtx);
+        for (const auto& [pre, host] : g_mounts) {
+            if (p == pre || (p.size() > pre.size() && p.compare(0, pre.size(), pre) == 0 && p[pre.size()] == '/')) {
+                std::string rest = p.substr(pre.size());
+                while (!rest.empty() && rest[0] == '/') rest.erase(rest.begin());
+                return rest.empty() ? host : (fs::path(host) / rest).string();
+            }
+        }
+    }
     std::string root = g_game_root.empty() ? "." : g_game_root;
 
     auto map_sub = [&](const std::string& prefix, const std::string& vfs_sub) -> std::string {
@@ -74,6 +92,23 @@ static std::string translate_ps4_path(const char* path) {
         return rest.empty() ? base.string() : (base / rest).string();
     };
 
+    // Bibliotheques systeme de la console : dossier des sysmodules (.sprx dechiffres)
+    for (const char* sys : {"/system/common/lib", "/system/priv/lib", "/system_ex/common_ex/lib", "/system_ex/priv_ex/lib"}) {
+        const std::string pre(sys);
+        if (p == pre || p.rfind(pre + "/", 0) == 0) {
+            static const std::string sysdir = [] {
+                std::string d = EmuConfig::instance().get("sysmodules_dir");
+                if (d.empty() || !fs::is_directory(d)) {
+                    const fs::path exe_dir = fs::path(EmuConfig::instance().exe_dir()) / "sys_modules";
+                    if (fs::is_directory(exe_dir)) d = exe_dir.string();
+                    else if (const char* up = std::getenv("USERPROFILE")) d = (fs::path(up) / "Documents" / "OrbisEmu" / "sys_modules").string();
+                }
+                return d;
+            }();
+            const std::string rest = p.size() > pre.size() ? p.substr(pre.size() + 1) : "";
+            return rest.empty() ? sysdir : (fs::path(sysdir) / rest).string();
+        }
+    }
     if (p == "/app0" || p.rfind("/app0/", 0) == 0)         return map_sub("/app0", "");
     if (p == "/download0" || p.rfind("/download0/", 0) == 0) return map_sub("/download0", "download0");
     if (p == "/temp0" || p.rfind("/temp0/", 0) == 0)         return map_sub("/temp0", "temp0");
@@ -81,6 +116,12 @@ static std::string translate_ps4_path(const char* path) {
     if (p == "/data" || p.rfind("/data/", 0) == 0)           return map_sub("/data", "data");
     if (p == "/user" || p.rfind("/user/", 0) == 0)           return map_sub("/user", "user");
     return p;
+}
+
+std::string vfs_translate_path(const char* ps4_path) { return translate_ps4_path(ps4_path); }
+std::string vfs_user_base() {
+    if (!g_user_base.empty()) return g_user_base;
+    return (fs::path(g_game_root.empty() ? "." : g_game_root) / "_emu_vfs").string();
 }
 
 // Structure exacte PS4 / FreeBSD struct stat (120 octets)
@@ -443,6 +484,7 @@ static int64_t SYSV_ABI hle_readv(int fd, const iovec_t* iov, int iovcnt) {
 }
 
 static int SYSV_ABI hle_close(int fd) {
+    if (net_close_if_socket(fd)) { restore_current_tcb_fs(); return 0; }
 #ifdef _WIN32
     close_positional_handle(fd);
 #endif
@@ -733,6 +775,29 @@ static int SYSV_ABI hle__is_signal_return(const void* pc) { (void)pc; return 0; 
 // -------------------------------------------------------------------------
 // Enregistrement des symboles HLE de ce module
 // -------------------------------------------------------------------------
+// getdents(fd, buf, n) = getdirentries sans position de base
+static int SYSV_ABI hle_getdents(int fd, char* buf, int nbytes) {
+    int64_t base = 0;
+    return hle_getdirentries(fd, buf, nbytes, &base);
+}
+static int SYSV_ABI hle_sceKernelChmod(const char* path, int mode) {
+    return hle_chmod(path, mode) == 0 ? 0 : static_cast<int>(0x80020000u + static_cast<uint32_t>(t_errno ? t_errno : 2));
+}
+// utimes(path, struct timeval[2]) : timeval FreeBSD = {int64 sec, int64 usec}
+struct ps4_timeval { int64_t tv_sec; int64_t tv_usec; };
+static int SYSV_ABI hle_utimes(const char* path, const ps4_timeval* tv) {
+    if (!path) { t_errno = 14; return -1; }
+    const std::string host = translate_ps4_path(path);
+    std::error_code ec;
+    if (!fs::exists(host, ec)) { t_errno = 2; return -1; }
+    const auto mt = tv ? std::chrono::system_clock::time_point(std::chrono::seconds(tv[1].tv_sec) + std::chrono::microseconds(tv[1].tv_usec))
+                       : std::chrono::system_clock::now();
+    fs::last_write_time(host, fs::file_time_type::clock::now() + std::chrono::duration_cast<fs::file_time_type::duration>(mt - std::chrono::system_clock::now()), ec);
+    return ec ? -1 : 0;
+}
+static int SYSV_ABI hle_sceKernelUtimes(const char* path, const ps4_timeval* tv) {
+    return hle_utimes(path, tv) == 0 ? 0 : static_cast<int>(0x80020000u + static_cast<uint32_t>(t_errno ? t_errno : 2));
+}
 void register_kernel_vfs(SyscallManager& mgr) {
     // VFS I/O (POSIX + sceKernel)
     REG_HLE("open", hle_open);
@@ -768,6 +833,8 @@ void register_kernel_vfs(SyscallManager& mgr) {
     REG_HLE("sceKernelFstat", hle_sceKernelFstat);
     REG_HLE("getdirentries", hle_getdirentries);
     REG_HLE("sceKernelGetdirentries", hle_getdirentries);
+    REG_HLE("getdents", hle_getdents);
+    REG_HLE("sceKernelGetdents", hle_getdents);
     REG_HLE("mkdir", hle_mkdir);
     REG_HLE("sceKernelMkdir", hle_sceKernelMkdir);
     REG_HLE("rmdir", hle_rmdir);
@@ -783,6 +850,9 @@ void register_kernel_vfs(SyscallManager& mgr) {
     REG_HLE("fsync", hle_fsync);
     REG_HLE("sceKernelFsync", hle_fsync);
     REG_HLE("chmod", hle_chmod);
+    REG_HLE("sceKernelChmod", hle_sceKernelChmod);
+    REG_HLE("utimes", hle_utimes);
+    REG_HLE("sceKernelUtimes", hle_sceKernelUtimes);
     REG_HLE("fcntl", hle_fcntl);
     REG_HLE("_fcntl", hle_fcntl);
     REG_HLE("ioctl", hle_ioctl);

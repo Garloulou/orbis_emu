@@ -233,6 +233,17 @@ static int SYSV_ABI hle_madvise(void* addr, size_t len, int advice) { (void)addr
 // -------------------------------------------------------------------------
 // Enregistrement des symboles HLE de ce module
 // -------------------------------------------------------------------------
+// sceKernelMapDirectMemory2(addr, len, memoryType, prot, flags, directMemoryStart, alignment)
+static int SYSV_ABI hle_sceKernelMapDirectMemory2(void** outAddr, size_t size, int memType, int prot, int flags, uint64_t dmemStart, size_t align) {
+    (void)memType;
+    return hle_sceKernelMapDirectMemory(outAddr, size, prot, flags, dmemStart, align);
+}
+// sceKernelMtypeprotect(addr, len, memoryType, prot) : seule la protection a un effet ici
+static int SYSV_ABI hle_sceKernelMtypeprotect(const void* addr, size_t len, int memType, int prot) {
+    (void)memType;
+    return hle_sceKernelMprotect(addr, len, prot);
+}
+static int SYSV_ABI hle_sceKernelMunlock(const void* addr, size_t len) { (void)addr; (void)len; return 0; } // pas de swap
 void register_kernel_memory(SyscallManager& mgr) {
     // Memoire virtuelle & Direct Memory
     REG_HLE("mmap", hle_mmap);
@@ -247,6 +258,10 @@ void register_kernel_memory(SyscallManager& mgr) {
     REG_HLE("sceKernelAllocateDirectMemory", hle_sceKernelAllocateDirectMemory);
     REG_HLE("sceKernelAllocateMainDirectMemory", hle_sceKernelAllocateMainDirectMemory);
     REG_HLE("sceKernelMapDirectMemory", hle_sceKernelMapDirectMemory);
+    REG_HLE("sceKernelMapDirectMemory2", hle_sceKernelMapDirectMemory2);
+    REG_HLE("sceKernelMtypeprotect", hle_sceKernelMtypeprotect);
+    REG_HLE("sceKernelMunlock", hle_sceKernelMunlock);
+    REG_HLE("munlock", hle_sceKernelMunlock);
     REG_HLE("sceKernelMapNamedDirectMemory", hle_sceKernelMapNamedDirectMemory);
     REG_HLE("sceKernelMapNamedFlexibleMemory", hle_sceKernelMapNamedFlexibleMemory);
     REG_HLE("sceKernelMapFlexibleMemory", hle_sceKernelMapFlexibleMemory);

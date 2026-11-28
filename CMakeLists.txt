@@ -86,7 +86,7 @@ add_executable(orbis_emu
 target_include_directories(orbis_emu PRIVATE src)
 
 target_link_libraries(orbis_emu PRIVATE
-    user32 gdi32 winmm winhttp d3d11 dxgi d3dcompiler opengl32 mfplat mfuuid ole32)
+    user32 gdi32 winmm winhttp ws2_32 d3d11 dxgi d3dcompiler opengl32 mfplat mfuuid mfreadwrite ole32 windowscodecs shlwapi)
 
 if(MINGW AND ORBIS_STATIC_RUNTIME)
     target_link_options(orbis_emu PRIVATE -static -static-libgcc -static-libstdc++)
