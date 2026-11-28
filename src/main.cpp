@@ -1,11 +1,11 @@
 #include "common/log.h"
 #include "common/session_info.h"
-#include "kernel/memory.h"
-#include "kernel/syscalls.h"
-#include "kernel/profiler.h"
-#include "kernel/discord_rpc.h"
-#include "kernel/emu_config.h"
-#include "kernel/render_backend.h"
+#include "core/memory.h"
+#include "core/syscalls.h"
+#include "common/profiler.h"
+#include "common/discord_rpc.h"
+#include "common/emu_config.h"
+#include "gpu/render_backend.h"
 #include "loader/loader.h"
 #include <iostream>
 #include <fstream>

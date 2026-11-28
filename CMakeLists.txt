@@ -65,30 +65,43 @@ else()
     endif()
 endif()
 
-# Modules HLE : un fichier par librairie PS4 (libkernel = kernel_*, Sce* = sce_*)
-file(GLOB ORBIS_HLE_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/kernel/hle/*.cpp)
+# Modules HLE : un fichier par librairie PS4 et par fonction
+# (src/hle/libkernel/*.cpp + src/hle/libs/<domaine>/*.cpp)
+file(GLOB_RECURSE ORBIS_HLE_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/hle/*.cpp)
 
 add_executable(orbis_emu
     src/main.cpp
+
+    # Infrastructure commune
     src/common/log.cpp
     src/common/names.cpp
     src/common/session_info.cpp
-    src/kernel/memory.cpp
-    src/kernel/display.cpp
-    src/kernel/d3d11_backend.cpp
-    src/kernel/d3d12_backend.cpp
-    src/kernel/opengl_backend.cpp
-    src/kernel/gnm.cpp
-    src/kernel/gcn_vm.cpp
-    src/kernel/gcn_shader_compiler.cpp
-    src/kernel/gcn_ps_translator.cpp
-    src/kernel/videodec.cpp
-    src/kernel/syscalls.cpp
-    src/kernel/profiler.cpp
-    src/kernel/discord_rpc.cpp
-    src/kernel/emu_config.cpp
-    ${ORBIS_HLE_SOURCES}
+    src/common/emu_config.cpp
+    src/common/profiler.cpp
+    src/common/discord_rpc.cpp
+
+    # Chargeur ELF / SELF / SPRX
     src/loader/loader.cpp
+
+    # Noyau bas niveau (memoire invitee & dispatch syscalls/HLE)
+    src/core/memory.cpp
+    src/core/syscalls.cpp
+
+    # GPU, GNM, traducteur GCN & backends de rendu
+    src/gpu/display.cpp
+    src/gpu/gnm.cpp
+    src/gpu/backends/d3d11_backend.cpp
+    src/gpu/backends/d3d12_backend.cpp
+    src/gpu/backends/opengl_backend.cpp
+    src/gpu/gcn/gcn_vm.cpp
+    src/gpu/gcn/gcn_shader_compiler.cpp
+    src/gpu/gcn/gcn_ps_translator.cpp
+
+    # Decodage video
+    src/video/videodec.cpp
+
+    # Librairies HLE PS4 (libkernel & Sce*)
+    ${ORBIS_HLE_SOURCES}
 )
 
 target_include_directories(orbis_emu PRIVATE src)

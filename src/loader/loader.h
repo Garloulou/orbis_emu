@@ -1,7 +1,7 @@
 #pragma once
 
 #include "loader/elf.h"
-#include "kernel/memory.h"
+#include "core/memory.h"
 #include <string>
 #include <vector>
 #include <memory>
