@@ -251,7 +251,13 @@ static int SYSV_ABI hle_gnm_cmd(uint32_t* cmd, uint32_t numdw) { return gnm_nop(
 // =========================================================================
 // Enregistrement (apres tous les autres modules)
 // =========================================================================
+// NpToolkit2 : requete asynchrone de nom inconnu (NID buMmdpEwRuM, appelee par UnityNpToolkit2 de
+// Soul Hackers 2 avec (Request&, Response*)). Un retour >= 0 laisse la reponse "en attente" pour
+// toujours (chargement infini apres l'ecran titre) ; hors ligne, la requete echoue aussitot.
+static int SYSV_ABI hle_nptk_request_signed_out() { return static_cast<int>(0x80550006); } // SCE_NP_ERROR_SIGNED_OUT
+
 void register_sce_stubfix(SyscallManager& mgr) {
+    mgr.register_symbol("buMmdpEwRuM#nptk", Loader::decode_ps4_b64_nid("buMmdpEwRuM"), reinterpret_cast<uintptr_t>(&hle_nptk_request_signed_out));
     REG_HLE("sceKernelPrintBacktraceWithModuleInfo", hle_sceKernelPrintBacktraceWithModuleInfo);
     REG_HLE("sceKernelCheckReachability", hle_sceKernelCheckReachability);
     REG_HLE("sceKernelSetProcessProperty", hle_sceKernelSetProcessProperty);
