@@ -35,6 +35,22 @@ EmuConfig& EmuConfig::instance() {
     return cfg;
 }
 
+void EmuConfig::load_file(const std::string& path) {
+    std::ifstream f(path);
+    if (!f.is_open()) return;
+    std::string line;
+    size_t count = 0;
+    while (std::getline(f, line)) {
+        const std::string t = trim(line);
+        if (t.empty() || t[0] == '#' || t[0] == ';' || t[0] == '[') continue;
+        const size_t eq = t.find('=');
+        if (eq == std::string::npos) continue;
+        m_values.emplace_back(lower(trim(t.substr(0, eq))), trim(t.substr(eq + 1)));
+        ++count;
+    }
+    std::cout << "[Config] " << path << " (" << count << " valeur(s))\n";
+}
+
 EmuConfig::EmuConfig() {
 #ifdef _WIN32
     char buf[MAX_PATH] = {};
@@ -43,19 +59,33 @@ EmuConfig::EmuConfig() {
     if (m_exe_dir.empty()) m_exe_dir = fs::current_path().string();
 
     for (const fs::path& p : {fs::path(m_exe_dir) / "orbis_emu.ini", fs::current_path() / "orbis_emu.ini"}) {
-        std::ifstream f(p);
-        if (!f.is_open()) continue;
+        std::error_code ec;
+        if (!fs::is_regular_file(p, ec)) continue;
         m_path = p.string();
-        std::string line;
-        while (std::getline(f, line)) {
-            const std::string t = trim(line);
-            if (t.empty() || t[0] == '#' || t[0] == ';' || t[0] == '[') continue;
-            const size_t eq = t.find('=');
-            if (eq == std::string::npos) continue;
-            m_values.emplace_back(lower(trim(t.substr(0, eq))), trim(t.substr(eq + 1)));
-        }
-        std::cout << "[Config] " << m_path << " (" << m_values.size() << " valeur(s))\n";
+        load_file(m_path);
         break;
+    }
+}
+
+void EmuConfig::load_game_config(const std::string& title_id) {
+    std::error_code ec;
+    std::vector<fs::path> candidates;
+    if (const char* env_cfg = std::getenv("ORBIS_GAME_CONFIG")) {
+        if (*env_cfg) candidates.emplace_back(env_cfg);
+    }
+    if (!title_id.empty() && title_id != "UNKNOWN") {
+        if (const char* udir = std::getenv("ORBIS_USER_DIR")) {
+            if (*udir) candidates.emplace_back(fs::path(udir).parent_path() / "configs" / (title_id + ".ini"));
+        }
+        candidates.emplace_back(fs::path(m_exe_dir) / "configs" / (title_id + ".ini"));
+        candidates.emplace_back(fs::current_path() / "configs" / (title_id + ".ini"));
+    }
+    for (const fs::path& p : candidates) {
+        if (fs::is_regular_file(p, ec)) {
+            m_game_path = p.string();
+            load_file(m_game_path);
+            break;
+        }
     }
 }
 

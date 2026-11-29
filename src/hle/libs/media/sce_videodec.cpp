@@ -21,11 +21,11 @@ static int SYSV_ABI hle_sceVideodecQueryResourceInfo(const void* queryInfo, void
         uint32_t h = (qi && qi->maxFrameHeight >= 64 && qi->maxFrameHeight <= 4096) ? qi->maxFrameHeight : 1080U;
         uint64_t fb_sz = static_cast<uint64_t>(w) * h * 2ULL;
         ri->cpuMemorySize        = 8ULL * 1024ULL * 1024ULL;
-        ri->cpuMemoryAlignment   = 256ULL;
-        ri->gpuMemorySize        = 16ULL * 1024ULL * 1024ULL;
-        ri->gpuMemoryAlignment   = 256ULL;
-        ri->frameBufferSize      = std::max<uint64_t>(fb_sz, 4ULL * 1024ULL * 1024ULL);
-        ri->frameBufferAlignment = 256ULL;
+        ri->pCpuMemory           = nullptr;
+        ri->cpuGpuMemorySize     = 16ULL * 1024ULL * 1024ULL;
+        ri->pCpuGpuMemory        = nullptr;
+        ri->maxFrameBufferSize   = std::max<uint64_t>(fb_sz, 4ULL * 1024ULL * 1024ULL);
+        ri->frameBufferAlignment = 256U;
     }
     return 0;
 }

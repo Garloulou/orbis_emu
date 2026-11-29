@@ -2,6 +2,7 @@
 """Orbis Emu - Interface graphique de l'emulateur PS4."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import queue
@@ -373,9 +374,13 @@ class Config:
         "discord": True,
         "gcn_pipeline": True,
         "save_logs": True,
+        "debug_hle": False,
+        "debug_wait": False,
+        "debug_pm4": False,
         "view": "grid",
         "first_run_done": False,
         "extra_pkgs": [],
+        "game_configs": {},
     }
 
     def __init__(self) -> None:
@@ -567,6 +572,10 @@ class OrbisApp:
                                       font=ctk.CTkFont("Segoe UI", 13, "bold"),
                                       state="disabled", command=self.launch_selected)
         self.btn_play.pack(side=tk.RIGHT)
+        self.btn_game_cfg = ctk.CTkButton(act, text="Paramètres du jeu", width=140, height=34, corner_radius=6,
+                                          fg_color=self.SURFACE_ALT, hover_color="#2c3342",
+                                          state="disabled", command=self.open_game_settings)
+        self.btn_game_cfg.pack(side=tk.RIGHT, padx=(0, 8))
 
         bar = ctk.CTkFrame(page, fg_color="transparent")
         bar.pack(fill=tk.X, pady=(14, 10))
@@ -813,6 +822,7 @@ class OrbisApp:
     def _select(self, g: dict) -> None:
         self.selected = g
         self.btn_play.configure(state="normal" if not (self.process and self.process.poll() is None) else "disabled")
+        self.btn_game_cfg.configure(state="normal")
         for card, gg, _ in self.card_widgets:
             sel = (gg["path"] == g["path"])
             card.configure(border_color=self.PS_BLUE if sel else self.BORDER, border_width=2 if sel else 1)
@@ -836,6 +846,7 @@ class OrbisApp:
         m = tk.Menu(self.root, tearoff=0, bg=self.SURFACE_ALT, fg=self.FG,
                     activebackground=self.PS_BLUE, activeforeground="#ffffff", relief=tk.FLAT)
         m.add_command(label="Lancer", command=self.launch_selected)
+        m.add_command(label="Paramètres du jeu…", command=lambda: self.open_game_settings(g))
         m.add_command(label="Ouvrir le dossier du jeu", command=lambda: open_in_explorer(Path(g["root"])))
         if g["title_id"]:
             m.add_command(label="Ouvrir les sauvegardes",
@@ -849,6 +860,188 @@ class OrbisApp:
         self.cfg["extra_pkgs"] = [p for p in self.cfg["extra_pkgs"] if p != g["path"]]
         self.cfg.save()
         self.scan_games()
+
+    def open_game_settings(self, g: dict | None = None) -> None:
+        g = g or self.selected
+        if not g:
+            return
+        gcfg = self._get_game_cfg(g)
+        ov: dict[str, str] = dict(gcfg.get("sysmodule_overrides") or {})
+
+        win = ctk.CTkToplevel(self.root)
+        win.title(f"Paramètres — {g['title']}")
+        win.geometry("760x600")
+        win.minsize(680, 500)
+        win.configure(fg_color=self.BG)
+        win.transient(self.root)
+        win.grab_set()
+
+        hdr = ctk.CTkFrame(win, fg_color="transparent")
+        hdr.pack(fill=tk.X, padx=18, pady=(14, 8))
+        ctk.CTkLabel(hdr, text=g["title"], text_color="#ffffff",
+                     font=ctk.CTkFont("Segoe UI", 18, "bold")).pack(anchor="w")
+        ctk.CTkLabel(hdr, text=f"{self._game_key(g)} • {self._game_ini_path(g)}",
+                     text_color=self.FG_DIM, font=ctk.CTkFont("Segoe UI", 11)).pack(anchor="w")
+
+        tabs = ctk.CTkTabview(win, fg_color=self.SURFACE, segmented_button_selected_color=self.PS_BLUE)
+        tabs.pack(fill=tk.BOTH, expand=True, padx=18, pady=(4, 10))
+        tab_gen = tabs.add("Général")
+        tab_sm = tabs.add("Sysmodules")
+
+        # --- Onglet General ---
+        tri_map = {"default": "Défaut (global)", "1": "Activé", "0": "Désactivé"}
+        tri_inv = {v: k for k, v in tri_map.items()}
+        gen_vars: dict[str, tk.StringVar] = {}
+        gen_items = (
+            ("sysmodules", "Modules système PS4 (.sprx)", "Active ou désactive les sysmodules pour ce jeu."),
+            ("gcn_pipeline", "Pipeline GPU GCN (HLSL)", "Compile les shaders PS4 en HLSL."),
+            ("discord", "Discord Rich Presence", "Affiche le jeu sur Discord."),
+            ("debug_hle", "Debug HLE (ORBIS_LOG_HLE)", "Journalise les appels HLE / VFS / SaveData."),
+            ("debug_wait", "Debug attentes (ORBIS_TRACE_WAIT)", "Trace les attentes et blocages."),
+            ("debug_pm4", "Debug PM4 GPU (ORBIS_LOG_PM4)", "Trace les paquets PM4 dans pm4.log."),
+        )
+        for key, label, hint in gen_items:
+            row = ctk.CTkFrame(tab_gen, fg_color="transparent")
+            row.pack(fill=tk.X, padx=12, pady=6)
+            left = ctk.CTkFrame(row, fg_color="transparent")
+            left.pack(side=tk.LEFT, fill=tk.X, expand=True)
+            ctk.CTkLabel(left, text=label, text_color=self.FG, font=ctk.CTkFont("Segoe UI", 13, "bold")).pack(anchor="w")
+            ctk.CTkLabel(left, text=hint, text_color=self.FG_DIM, font=ctk.CTkFont("Segoe UI", 11)).pack(anchor="w")
+            v = tk.StringVar(value=tri_map.get(gcfg.get(key, "default"), "Défaut (global)"))
+            gen_vars[key] = v
+            ctk.CTkOptionMenu(row, values=list(tri_map.values()), variable=v, width=160,
+                              fg_color=self.SURFACE_ALT, button_color=self.PS_BLUE).pack(side=tk.RIGHT)
+
+        # --- Onglet Sysmodules ---
+        sm_dir = self.cfg.storage("sysmodules_dir")
+        installed_files: dict[str, Path] = {}
+        if sm_dir.is_dir():
+            for p in sm_dir.iterdir():
+                if p.suffix.lower() in (".sprx", ".prx"):
+                    installed_files[p.stem.lower()] = p
+
+        top_sm = ctk.CTkFrame(tab_sm, fg_color="transparent")
+        top_sm.pack(fill=tk.X, padx=8, pady=(4, 6))
+        q_var = tk.StringVar()
+        ctk.CTkEntry(top_sm, textvariable=q_var, placeholder_text="Rechercher parmi tous les sysmodules (ex : libSceFont, libSceVideodec)…",
+                     height=32, fg_color=self.BG, border_color=self.BORDER).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        sm_info_lbl = ctk.CTkLabel(tab_sm, text="", text_color=self.FG_DIM, font=ctk.CTkFont("Segoe UI", 11))
+        sm_info_lbl.pack(anchor="w", padx=10, pady=(0, 2))
+
+        tree_wrap = ctk.CTkFrame(tab_sm, fg_color=self.BG, corner_radius=6, border_width=1, border_color=self.BORDER)
+        tree_wrap.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 6))
+
+        sm_tree = ttk.Treeview(tree_wrap, columns=("module", "type", "fichier", "mode"), show="headings", selectmode="extended")
+        for c, t, w in (("module", "Sysmodule", 210), ("type", "Support", 145), ("fichier", ".sprx", 110), ("mode", "Mode pour ce jeu", 190)):
+            sm_tree.heading(c, text=t)
+            sm_tree.column(c, width=w, anchor="w")
+        sm_tree.tag_configure("hle", foreground=self.YELLOW)
+        sm_tree.tag_configure("lle", foreground=self.GREEN)
+        sm_tree.tag_configure("off", foreground=self.RED)
+        sm_tree.tag_configure("def", foreground=self.FG)
+        sm_sb = ttk.Scrollbar(tree_wrap, orient=tk.VERTICAL, command=sm_tree.yview)
+        sm_tree.configure(yscrollcommand=sm_sb.set)
+        sm_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=2, pady=2)
+        sm_sb.pack(side=tk.RIGHT, fill=tk.Y)
+
+        known_map = {m[0].lower(): m for m in KNOWN_SYSMODULES}
+        all_keys = [m[0].lower() for m in KNOWN_SYSMODULES] + [
+            k for k in sorted(installed_files.keys()) if k not in known_map
+        ]
+        pending_ov: dict[str, str] = dict(ov)
+
+        def _mode_label(key: str, mode: str) -> tuple[str, str]:
+            has_hle = bool(known_map[key][3]) if key in known_map else False
+            if mode == "lle":
+                return ("Vrai sysmodule (LLE)", "lle")
+            if mode == "hle":
+                return ("Notre HLE", "hle")
+            if mode == "off":
+                return ("Désactivé", "off")
+            return ("Défaut (HLE)" if has_hle else "Défaut", "def")
+
+        def _render_sm_rows() -> None:
+            sm_tree.delete(*sm_tree.get_children())
+            q = q_var.get().strip().lower()
+            shown = [k for k in all_keys if not q or q in (known_map[k][0].lower() if k in known_map else k)]
+            sm_info_lbl.configure(text=f"{len(shown)} / {len(all_keys)} sysmodules • double-clic ou boutons ci-dessous")
+            for key in shown:
+                info = known_map.get(key)
+                disp_name = info[0] if info else installed_files[key].stem
+                has_hle = bool(info[3]) if info else False
+                has_sprx = key in installed_files
+                sup = "HLE + .sprx" if (has_hle and has_sprx) else ("HLE" if has_hle else (".sprx" if has_sprx else "Stub"))
+                sprx_st = "Installé" if has_sprx else "Absent"
+                mode_txt, tag = _mode_label(key, pending_ov.get(key, "default"))
+                sm_tree.insert("", tk.END, iid=key, values=(disp_name, sup, sprx_st, mode_txt), tags=(tag,))
+
+        def _apply_mode(mode: str) -> None:
+            sel = sm_tree.selection()
+            if not sel:
+                return
+            for key in sel:
+                if mode == "default":
+                    pending_ov.pop(key, None)
+                else:
+                    pending_ov[key] = mode
+                vals = list(sm_tree.item(key, "values"))
+                mode_txt, tag = _mode_label(key, pending_ov.get(key, "default"))
+                vals[3] = mode_txt
+                sm_tree.item(key, values=vals, tags=(tag,))
+
+        def _cycle_selected(_e=None) -> None:
+            sel = sm_tree.selection()
+            if not sel:
+                return
+            key = sel[0]
+            has_hle = bool(known_map[key][3]) if key in known_map else False
+            order = ["default", "hle", "lle", "off"] if has_hle else ["default", "lle", "off"]
+            cur = pending_ov.get(key, "default")
+            nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "default"
+            _apply_mode(nxt)
+
+        sm_tree.bind("<Double-1>", _cycle_selected)
+
+        ctrl_sm = ctk.CTkFrame(tab_sm, fg_color="transparent")
+        ctrl_sm.pack(fill=tk.X, padx=8, pady=(0, 4))
+        for label, mode, col in (
+            ("Défaut", "default", self.SURFACE_ALT),
+            ("Notre HLE", "hle", "#854d0e"),
+            ("Vrai sysmodule (LLE)", "lle", "#166534"),
+            ("Désactivé", "off", "#991b1b"),
+        ):
+            ctk.CTkButton(ctrl_sm, text=label, height=28, width=135, fg_color=col,
+                          command=lambda m=mode: _apply_mode(m)).pack(side=tk.LEFT, padx=(0, 6))
+
+        _render_sm_rows()
+        q_var.trace_add("write", lambda *_a: _render_sm_rows())
+
+        # --- Boutons bas ---
+        btns = ctk.CTkFrame(win, fg_color="transparent")
+        btns.pack(fill=tk.X, padx=18, pady=(0, 14))
+
+        def _reset() -> None:
+            self._save_game_cfg(g, {})
+            win.destroy()
+
+        def _save() -> None:
+            new_cfg: dict = {}
+            for k, v in gen_vars.items():
+                mode = tri_inv.get(v.get(), "default")
+                if mode != "default":
+                    new_cfg[k] = mode
+            if pending_ov:
+                new_cfg["sysmodule_overrides"] = pending_ov
+            self._save_game_cfg(g, new_cfg)
+            win.destroy()
+
+        ctk.CTkButton(btns, text="Réinitialiser", width=110, fg_color=self.SURFACE_ALT,
+                      hover_color="#2c3342", command=_reset).pack(side=tk.LEFT)
+        ctk.CTkButton(btns, text="Enregistrer", width=120, fg_color=self.PS_BLUE,
+                      hover_color=self.PS_BLUE_HOVER, command=_save).pack(side=tk.RIGHT)
+        ctk.CTkButton(btns, text="Annuler", width=100, fg_color=self.SURFACE_ALT,
+                      hover_color="#2c3342", command=win.destroy).pack(side=tk.RIGHT, padx=(0, 8))
 
     def add_game_files(self) -> None:
         files = filedialog.askopenfilenames(
@@ -880,17 +1073,109 @@ class OrbisApp:
             self.cfg.save()
             self.scan_games()
 
-    def emu_env(self) -> dict[str, str]:
+    def _game_key(self, g: dict) -> str:
+        tid = (g.get("title_id") or "").strip().upper()
+        if tid and tid != "UNKNOWN":
+            return tid
+        return "GAME_" + hashlib.sha1(g["path"].encode("utf-8", errors="replace")).hexdigest()[:12]
+
+    def _game_ini_path(self, g: dict) -> Path:
+        return self.cfg.storage("user_dir").parent / "configs" / f"{self._game_key(g)}.ini"
+
+    def _get_game_cfg(self, g: dict) -> dict:
+        all_cfgs = self.cfg["game_configs"] or {}
+        return dict(all_cfgs.get(self._game_key(g), {}))
+
+    def _save_game_cfg(self, g: dict, gcfg: dict) -> None:
+        all_cfgs = dict(self.cfg["game_configs"] or {})
+        key = self._game_key(g)
+        if not gcfg:
+            all_cfgs.pop(key, None)
+        else:
+            all_cfgs[key] = gcfg
+        self.cfg["game_configs"] = all_cfgs
+        self.cfg.save()
+        ini_p = self._game_ini_path(g)
+        if not gcfg:
+            ini_p.unlink(missing_ok=True)
+            return
+        ini_p.parent.mkdir(parents=True, exist_ok=True)
+        lines = [f"# Configuration personnalisee pour {g.get('title', key)} ({key})"]
+        for opt, ini_k in (("sysmodules", "sysmodules"), ("discord", "discord"),
+                           ("debug_hle", "log_hle"), ("debug_wait", "trace_wait")):
+            v = gcfg.get(opt, "default")
+            if v in ("1", "0"):
+                lines.append(f"{ini_k} = {v}")
+        if gcfg.get("gcn_pipeline", "default") == "0":
+            lines.append("no_gcn_pipeline = 1")
+        elif gcfg.get("gcn_pipeline", "default") == "1":
+            lines.append("no_gcn_pipeline = 0")
+        if gcfg.get("debug_pm4", "default") == "1":
+            lines.append("log_pm4 = trace")
+        elif gcfg.get("debug_pm4", "default") == "0":
+            lines.append("log_pm4 = ")
+        ov = gcfg.get("sysmodule_overrides") or {}
+        allow = sorted(k for k, m in ov.items() if m == "lle")
+        deny = sorted(k for k, m in ov.items() if m in ("hle", "off"))
+        if allow:
+            lines.append("sysmodules_allow = " + ",".join(allow))
+        if deny:
+            lines.append("sysmodules_deny = " + ",".join(deny))
+        ini_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def emu_env(self, g: dict | None = None) -> dict[str, str]:
         env = os.environ.copy()
         env["ORBIS_PKG_CACHE"] = str(self.cfg.storage("pkg_cache"))
         env["ORBIS_USER_DIR"] = str(self.cfg.storage("user_dir"))
         env["ORBIS_SYSMODULES_DIR"] = str(self.cfg.storage("sysmodules_dir"))
-        env["ORBIS_SYSMODULES"] = "1" if self.cfg["sysmodules"] else "0"
-        env["ORBIS_DISCORD"] = "1" if self.cfg["discord"] else "0"
-        if not self.cfg["gcn_pipeline"]:
+        gcfg = self._get_game_cfg(g) if g else {}
+
+        def _pick(key: str, global_val: bool) -> bool:
+            v = gcfg.get(key, "default")
+            if v == "1":
+                return True
+            if v == "0":
+                return False
+            return bool(global_val)
+
+        env["ORBIS_SYSMODULES"] = "1" if _pick("sysmodules", self.cfg["sysmodules"]) else "0"
+        env["ORBIS_DISCORD"] = "1" if _pick("discord", self.cfg["discord"]) else "0"
+        if not _pick("gcn_pipeline", self.cfg["gcn_pipeline"]):
             env["ORBIS_NO_GCN_PIPELINE"] = "1"
         else:
             env.pop("ORBIS_NO_GCN_PIPELINE", None)
+        if _pick("debug_hle", self.cfg["debug_hle"]):
+            env["ORBIS_LOG_HLE"] = "1"
+        else:
+            env.pop("ORBIS_LOG_HLE", None)
+        if _pick("debug_wait", self.cfg["debug_wait"]):
+            env["ORBIS_TRACE_WAIT"] = "1"
+        else:
+            env.pop("ORBIS_TRACE_WAIT", None)
+        if _pick("debug_pm4", self.cfg["debug_pm4"]):
+            env["ORBIS_LOG_PM4"] = "trace"
+        else:
+            env.pop("ORBIS_LOG_PM4", None)
+
+        ov = gcfg.get("sysmodule_overrides") or {}
+        allow = sorted(k for k, m in ov.items() if m == "lle")
+        deny = sorted(k for k, m in ov.items() if m in ("hle", "off"))
+        if allow:
+            env["ORBIS_SYSMODULES_ALLOW"] = ",".join(allow)
+        else:
+            env.pop("ORBIS_SYSMODULES_ALLOW", None)
+        if deny:
+            env["ORBIS_SYSMODULES_DENY"] = ",".join(deny)
+        else:
+            env.pop("ORBIS_SYSMODULES_DENY", None)
+        if g:
+            ini_p = self._game_ini_path(g)
+            if ini_p.is_file():
+                env["ORBIS_GAME_CONFIG"] = str(ini_p)
+            else:
+                env.pop("ORBIS_GAME_CONFIG", None)
+        else:
+            env.pop("ORBIS_GAME_CONFIG", None)
         return env
 
     def _prompt_install_pkgtool(self) -> Path | None:
@@ -1092,7 +1377,7 @@ class OrbisApp:
                     messagebox.showerror(APP_NAME, "L'extraction du fichier .pkg a échoué ou a été annulée.")
                     return
 
-        env = self.emu_env()
+        env = self.emu_env(g)
         self.clear_log()
         self.append_log(f"[{APP_NAME}] Lancement : {g['title']} ({g['path']})\n" + "=" * 72 + "\n")
         if self.cfg["save_logs"]:
@@ -1134,26 +1419,35 @@ class OrbisApp:
             self.process.terminate()
 
     def _poll_logs(self) -> None:
+        batch: list[str] = []
+        done = False
         try:
-            for _ in range(400):
+            for _ in range(2000):
                 msg = self.log_queue.get_nowait()
                 if isinstance(msg, tuple) and msg[0] == "__SCAN_DONE__":
                     self.games = msg[1]
                     self._render_library()
                     self.status_var.set(f"{len(self.games)} jeu(x) dans la bibliothèque.")
                 elif msg == "__PROCESS_DONE__":
-                    self.btn_play.configure(state="normal" if self.selected else "disabled")
-                    self.btn_stop.configure(state="disabled")
-                    self.run_var.set("")
-                    if self.log_file:
-                        self.log_file.close()
-                        self.log_file = None
+                    done = True
+                    break
                 else:
-                    self.append_log(msg)
-                    if self.log_file:
-                        self.log_file.write(msg)
+                    batch.append(msg)
         except queue.Empty:
             pass
+        if batch:
+            chunk = "".join(batch)
+            self.append_log(chunk)
+            if self.log_file:
+                self.log_file.write(chunk)
+                self.log_file.flush()
+        if done:
+            self.btn_play.configure(state="normal" if self.selected else "disabled")
+            self.btn_stop.configure(state="disabled")
+            self.run_var.set("")
+            if self.log_file:
+                self.log_file.close()
+                self.log_file = None
         if self.process and self.process.poll() is None:
             el = int(time.time() - self.run_started)
             self.run_var.set(f"En cours : {getattr(self, 'running_title', '')[:22]}\n{el // 60:02d}:{el % 60:02d}")
@@ -1440,7 +1734,10 @@ class OrbisApp:
                 ("gcn_pipeline", "Pipeline graphique GCN (shaders traduits)", "Recommandé."),
                 ("sysmodules", "Utiliser les modules système installés", "Voir la page Modules système."),
                 ("discord", "Discord Rich Presence", "Affiche le jeu en cours sur Discord."),
-                ("save_logs", "Enregistrer les journaux de jeu", "Dans le dossier Journaux.")):
+                ("save_logs", "Enregistrer les journaux de jeu", "Dans le dossier Journaux."),
+                ("debug_hle", "Debug HLE détaillé (ORBIS_LOG_HLE)", "Journalise chaque appel HLE (utile pour les chargements infinis)."),
+                ("debug_wait", "Debug attentes / blocages (ORBIS_TRACE_WAIT)", "Trace les attentes bloquantes et événements de synchro."),
+                ("debug_pm4", "Debug PM4 GPU (ORBIS_LOG_PM4)", "Trace les paquets PM4 GPU dans pm4.log.")):
             v = tk.BooleanVar(value=bool(self.cfg[key]))
             self.opt_vars[key] = v
             row = ctk.CTkFrame(opts, fg_color="transparent")

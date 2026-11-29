@@ -35,7 +35,7 @@ void notify_flip_events(int64_t flipArg) {
         entries = g_flip_eqs;
     }
     for (const auto& e : entries) {
-        SyscallManager::trigger_equeue_event(e.eq, 0, -0x09 /* SCE_VIDEO_OUT_EVENT_FLIP */, flipArg, e.udata);
+        SyscallManager::trigger_equeue_event(e.eq, 0, -0x0D /* SCE_KERNEL_EVFILT_VIDEO_OUT (FLIP) */, flipArg, e.udata);
     }
     // Approximation : chaque flip correspond a un vblank (evite les blocages des jeux
     // qui attendent un evenement VBLANK sur leur equeue).
@@ -45,7 +45,7 @@ void notify_flip_events(int64_t flipArg) {
         vb = g_vblank_eqs;
     }
     for (const auto& e : vb) {
-        SyscallManager::trigger_equeue_event(e.eq, 1, -0x09 /* SCE_VIDEO_OUT_EVENT_VBLANK */, 0, e.udata);
+        SyscallManager::trigger_equeue_event(e.eq, 1, -0x0D /* SCE_KERNEL_EVFILT_VIDEO_OUT (VBLANK) */, 0, e.udata);
     }
 }
 
@@ -139,6 +139,7 @@ static int SYSV_ABI hle_sceVideoOutGetResolutionStatus(int32_t handle, SceVideoO
 }
 
 static int SYSV_ABI hle_sceVideoOutAddFlipEvent(int32_t eq, int32_t handle, void* udata) {
+    std::cout << "[HLE - sceVideoOutAddFlipEvent] eq=0x" << std::hex << eq << " handle=0x" << handle << " udata=" << udata << std::dec << "\n";
     (void)handle;
     std::lock_guard<std::mutex> lock(g_video_eq_mutex);
     for (auto& e : g_flip_eqs) {
@@ -157,12 +158,29 @@ static int SYSV_ABI hle_sceVideoOutDeleteFlipEvent(int32_t eq, int32_t handle) {
 }
 
 static int SYSV_ABI hle_sceVideoOutAddVblankEvent(int32_t eq, int32_t handle, void* udata) {
+    std::cout << "[HLE - sceVideoOutAddVblankEvent] eq=0x" << std::hex << eq << " handle=0x" << handle << " udata=" << udata << std::dec << "\n";
     (void)handle;
     std::lock_guard<std::mutex> lock(g_video_eq_mutex);
     for (auto& e : g_vblank_eqs) {
         if (e.eq == eq) { e.udata = udata; return 0; }
     }
     g_vblank_eqs.push_back({eq, udata});
+    static std::once_flag s_vb_once;
+    std::call_once(s_vb_once, [] {
+        std::thread([] {
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::microseconds(16667));
+                std::vector<VideoEqEntry> vb;
+                {
+                    std::lock_guard<std::mutex> lk(g_video_eq_mutex);
+                    vb = g_vblank_eqs;
+                }
+                for (const auto& e : vb) {
+                    SyscallManager::trigger_equeue_event(e.eq, 1, -0x0D /* VBLANK */, 0, e.udata);
+                }
+            }
+        }).detach();
+    });
     return 0;
 }
 
@@ -213,7 +231,13 @@ static int SYSV_ABI hle_sceVideoOutGetEventData(const uint8_t* ev, int64_t* data
     return 0;
 }
 
+static int SYSV_ABI hle_sceVideoOutGetEventId(const SceKernelEvent* ev) {
+    if (!ev) return static_cast<int>(0x80290002); // INVALID_ADDRESS
+    return static_cast<int>(ev->ident);
+}
+
 void register_sce_videoout(SyscallManager& mgr) {
+    REG_HLE("sceVideoOutGetEventId", hle_sceVideoOutGetEventId);
     REG_HLE("sceVideoOutGetEventData", hle_sceVideoOutGetEventData);
     REG_HLE("sceVideoOutWaitVblank", hle_sceVideoOutWaitVblank);
     REG_HLE("sceVideoOutSetWindowModeMargins", hle_sceVideoOutSetWindowModeMargins);

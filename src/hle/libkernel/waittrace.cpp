@@ -7,7 +7,7 @@
 namespace Kernel {
 
 namespace {
-struct WaitEntry { const char* what; uint64_t obj; uint64_t ret; std::chrono::steady_clock::time_point t0; };
+struct WaitEntry { const char* what; uint64_t obj; uint64_t ret; std::chrono::steady_clock::time_point t0; uint64_t bt[8]{}; };
 std::mutex g_wt_mtx;
 std::unordered_map<DWORD, WaitEntry> g_waits;
 struct TickEntry { const char* what; uint64_t ret; uint64_t count; uint64_t bt[8]; };
@@ -77,11 +77,17 @@ bool wt_enabled() {
                              stuck_count, static_cast<long long>(dl_ms), g_waits.size());
                     for (const auto& [tid, e] : g_waits) {
                         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - e.t0).count();
-                        LOG_WARN(KERNEL, "  tid=%lu wait=%s obj=0x%llX ret=0x%llX duree=%lld ms",
+                        LOG_WARN(KERNEL, "  tid=%lu wait=%s obj=0x%llX ret=0x%llX duree=%lld ms pile=[%llX %llX %llX %llX %llX %llX]",
                                  static_cast<unsigned long>(tid), e.what,
                                  static_cast<unsigned long long>(e.obj),
                                  static_cast<unsigned long long>(e.ret),
-                                 static_cast<long long>(ms));
+                                 static_cast<long long>(ms),
+                                 static_cast<unsigned long long>(e.bt[0]),
+                                 static_cast<unsigned long long>(e.bt[1]),
+                                 static_cast<unsigned long long>(e.bt[2]),
+                                 static_cast<unsigned long long>(e.bt[3]),
+                                 static_cast<unsigned long long>(e.bt[4]),
+                                 static_cast<unsigned long long>(e.bt[5]));
                     }
                 }
                 for (auto& [key, e] : g_ticks) {
@@ -111,12 +117,25 @@ bool wt_enabled() {
 }
 } // namespace
 
-WaitTraceScope::WaitTraceScope(const char* what, uint64_t obj, uint64_t ret) : on(wt_enabled()) {
-    if (on) wait_trace_begin(what, obj, ret);
+WaitTraceScope::WaitTraceScope(const char* what, uint64_t obj, uint64_t ret, const uint64_t* guest_stack) : on(wt_enabled()) {
+    if (on) wait_trace_begin(what, obj, ret, guest_stack);
 }
-void wait_trace_begin(const char* what, uint64_t obj, uint64_t ret) {
+void wait_trace_begin(const char* what, uint64_t obj, uint64_t ret, const uint64_t* gs) {
+    WaitEntry we{what, obj, ret, std::chrono::steady_clock::now(), {}};
+    if (gs) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(gs, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT) {
+            const uint64_t end = reinterpret_cast<uint64_t>(mbi.BaseAddress) + mbi.RegionSize;
+            const int lim = static_cast<int>(std::min<uint64_t>(256, (end - reinterpret_cast<uint64_t>(gs)) / 8));
+            int n = 0;
+            for (int i = 0; i < lim && n < 8; ++i) {
+                const uint64_t v = gs[i];
+                if (v >= 0x400000 && v < 0x10000000) we.bt[n++] = v;
+            }
+        }
+    }
     std::lock_guard<std::mutex> lk(g_wt_mtx);
-    g_waits.emplace(GetCurrentThreadId(), WaitEntry{what, obj, ret, std::chrono::steady_clock::now()});
+    g_waits.emplace(GetCurrentThreadId(), we);
 }
 void wait_trace_tick(const char* what, uint64_t ret, const uint64_t* gs) {
     if (!wt_enabled()) return;

@@ -229,9 +229,13 @@ VideodecInstance::~VideodecInstance() {
 int32_t VideodecInstance::decode(const SceVideodecInputData* input,
                                  SceVideodecFrameBuffer* frame_buf,
                                  SceVideodecPictureInfo* pic_info) {
+    size_t pic_sz = sizeof(SceVideodecPictureInfo);
     if (pic_info) {
         uint64_t saved_sz = pic_info->thisSize;
-        std::memset(pic_info, 0, sizeof(SceVideodecPictureInfo));
+        if (saved_sz >= 8 && saved_sz < sizeof(SceVideodecPictureInfo)) {
+            pic_sz = static_cast<size_t>(saved_sz);
+        }
+        std::memset(pic_info, 0, pic_sz);
         pic_info->thisSize = saved_sz ? saved_sz : sizeof(SceVideodecPictureInfo);
     }
 
@@ -389,22 +393,23 @@ int32_t VideodecInstance::decode(const SceVideodecInputData* input,
                                          "Verifier frameBufferSize dans la fonction de query/resource info.\n";
                         }
 
-                        if (pic_info) {
+                        if (pic_info && pic_sz >= offsetof(SceVideodecPictureInfo, codec)) {
                             pic_info->isValid     = 1;
                             pic_info->codecType   = 0;
                             pic_info->frameWidth  = m_impl->width;
-                            pic_info->frameHeight = src_rows;   // hauteur de surface : le UV demarre a pitch * frameHeight
                             pic_info->framePitch  = src_pitch;
-                            pic_info->colorFormat = 0; // NV12
-                            pic_info->cropLeft    = m_impl->crop_left;
-                            pic_info->cropRight   = m_impl->crop_right;
-                            pic_info->cropTop     = m_impl->crop_top;
-                            pic_info->cropBottom  = m_impl->crop_bottom +
-                                (src_rows > m_impl->height ? src_rows - m_impl->height : 0u);
+                            pic_info->frameHeight = src_rows;   // hauteur de surface : le UV demarre a pitch * frameHeight
+                            pic_info->isErrorPic  = 0;
                             if (input) {
-                                pic_info->ptsData  = input->ptsData;
-                                pic_info->dtsData  = input->dtsData;
-                                pic_info->userData = input->userData;
+                                pic_info->ptsData      = input->ptsData;
+                                pic_info->attachedData = input->userData;
+                            }
+                            if (pic_sz >= sizeof(SceVideodecPictureInfo)) {
+                                pic_info->codec.avc.frameCropLeftOffset   = m_impl->crop_left;
+                                pic_info->codec.avc.frameCropRightOffset  = m_impl->crop_right;
+                                pic_info->codec.avc.frameCropTopOffset    = m_impl->crop_top;
+                                pic_info->codec.avc.frameCropBottomOffset = m_impl->crop_bottom +
+                                    (src_rows > m_impl->height ? src_rows - m_impl->height : 0u);
                             }
                         }
                     }

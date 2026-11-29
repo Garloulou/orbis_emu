@@ -34,3 +34,7 @@ pkg_cache/
 build-clang/
 build-clangcl/
 build*/
+# Copie de reference du code shadPS4 (source tierce, ~70 Mo)
+CODEShadPS4/
+# Outils binaires tiers (PkgTool/LibOrbisPkg installe par le Launcher)
+tools/PkgTool/
