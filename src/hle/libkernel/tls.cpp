@@ -3,6 +3,7 @@
 // =========================================================================
 
 #include "hle/hle_internal.h"
+#include "common/log.h"
 
 namespace Kernel {
 
@@ -127,11 +128,20 @@ static void* SYSV_ABI hle___tls_get_addr(TlsIndex* ti) {
 uintptr_t SyscallManager::allocate_thread_tcb(VirtualMemoryManager& vm) {
     constexpr size_t TLS_TOTAL = 128 * 1024;
     void* raw = vm.allocate(0, TLS_TOTAL, MemoryProtection::ReadWrite);
-    if (!raw) return 0;
+    if (!raw) {
+        LOG_ERROR(MEMORY, "allocate_thread_tcb: echec allocation TLS_TOTAL=0x%llX",
+                  static_cast<unsigned long long>(TLS_TOTAL));
+        return 0;
+    }
 
     uintptr_t base_addr = reinterpret_cast<uintptr_t>(raw);
     std::memset(raw, 0, TLS_TOTAL);
     uintptr_t tcb_addr = base_addr + (TLS_TOTAL / 2);
+
+    LOG_DEBUG(MEMORY, "allocate_thread_tcb: base=0x%llX tcb=0x%llX size=0x%llX",
+              static_cast<unsigned long long>(base_addr),
+              static_cast<unsigned long long>(tcb_addr),
+              static_cast<unsigned long long>(TLS_TOTAL));
 
     // Copier l'image PT_TLS statique du binaire principal (Variant II : en dessous de tcb_addr)
     {
@@ -143,6 +153,10 @@ uintptr_t SyscallManager::allocate_thread_tcb(VirtualMemoryManager& vm) {
                 std::memcpy(reinterpret_cast<void*>(tcb_addr - aligned_sz),
                             reinterpret_cast<const void*>(exe_tls.image_addr),
                             exe_tls.filesz);
+                LOG_DEBUG(MEMORY, "allocate_thread_tcb: TLS statique copie image=0x%llX filesz=0x%llX -> dest=0x%llX",
+                          static_cast<unsigned long long>(exe_tls.image_addr),
+                          static_cast<unsigned long long>(exe_tls.filesz),
+                          static_cast<unsigned long long>(tcb_addr - aligned_sz));
             }
         }
     }
@@ -158,6 +172,12 @@ uintptr_t SyscallManager::allocate_thread_tcb(VirtualMemoryManager& vm) {
         record_main_thread_info(tcb_addr);
     }
     set_current_fs_base(tcb_addr);
+
+    LOG_INFO(MEMORY, "allocate_thread_tcb: tid=%d tcb=0x%llX %%fs:0=0x%llX (FS_BASE installe)",
+             tid,
+             static_cast<unsigned long long>(tcb_addr),
+             static_cast<unsigned long long>(tcb_addr));
+
     return tcb_addr;
 }
 
@@ -165,6 +185,10 @@ void SyscallManager::free_thread_tcb(VirtualMemoryManager& vm, uintptr_t tcb_add
     if (!tcb_addr) return;
     constexpr size_t TLS_TOTAL = 128 * 1024;
     uintptr_t base_addr = tcb_addr - (TLS_TOTAL / 2);
+    LOG_DEBUG(MEMORY, "free_thread_tcb: tcb=0x%llX base=0x%llX size=0x%llX",
+              static_cast<unsigned long long>(tcb_addr),
+              static_cast<unsigned long long>(base_addr),
+              static_cast<unsigned long long>(TLS_TOTAL));
     vm.free(reinterpret_cast<void*>(base_addr), TLS_TOTAL);
 }
 

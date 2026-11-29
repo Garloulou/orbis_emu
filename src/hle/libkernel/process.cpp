@@ -216,14 +216,33 @@ static int SYSV_ABI hle___elf_phdr_match_addr(void* info, void* addr) {
 }
 
 
+static const char* describe_debug_exception_code(int error) {
+    switch (static_cast<uint32_t>(error)) {
+        case 0xa0020013u: return "LIBC_HEAP_INIT_FAILURE (mspace_create failed - sceKernelMapNamedFlexibleMemory returned ENOMEM during libc.prx init)";
+        case 0x80020001u: return "EPERM";
+        case 0x80020016u: return "EINVAL";
+        case 0x8002000Cu: return "ENOMEM";
+        case 0x80020006u: return "ENOENT";
+        case 0x8002000Eu: return "EFAULT";
+        default:          return "unknown";
+    }
+}
+
 static int SYSV_ABI hle_sceKernelDebugRaiseException(int error, int id) {
 #if defined(_MSC_VER)
     void* ra = _ReturnAddress();
 #else
     void* ra = __builtin_return_address(0);
 #endif
-    std::cerr << "\n[HLE - sceKernelDebugRaiseException] Code=0x" << std::hex << error << " id=0x" << id
-              << " RA=" << ra << std::dec << "\n";
+    const char* desc = describe_debug_exception_code(error);
+    std::cerr << "\n[HLE - sceKernelDebugRaiseException] Code=0x" << std::hex << error
+              << " (" << desc << ") id=0x" << id << " RA=" << ra << std::dec << "\n";
+
+    if (SyscallManager::instance()) {
+        const auto& vm = SyscallManager::instance()->vm();
+        std::cerr << "  Flexible memory: used=0x" << std::hex << vm.get_flexible_memory_used()
+                  << " avail=0x" << vm.get_available_flexible_memory() << std::dec << "\n";
+    }
     return 0;
 }
 
@@ -233,8 +252,15 @@ static int SYSV_ABI hle_sceKernelDebugRaiseExceptionOnReleaseMode(int error, int
 #else
     void* ra = __builtin_return_address(0);
 #endif
-    std::cerr << "\n[HLE - sceKernelDebugRaiseExceptionOnReleaseMode] Code=0x" << std::hex << error << " id=0x" << id
-              << " RA=" << ra << std::dec << "\n";
+    const char* desc = describe_debug_exception_code(error);
+    std::cerr << "\n[HLE - sceKernelDebugRaiseExceptionOnReleaseMode] Code=0x" << std::hex << error
+              << " (" << desc << ") id=0x" << id << " RA=" << ra << std::dec << "\n";
+
+    if (SyscallManager::instance()) {
+        const auto& vm = SyscallManager::instance()->vm();
+        std::cerr << "  Flexible memory: used=0x" << std::hex << vm.get_flexible_memory_used()
+                  << " avail=0x" << vm.get_available_flexible_memory() << std::dec << "\n";
+    }
     return 0;
 }
 
@@ -340,12 +366,23 @@ static int SYSV_ABI hle_sceKernelGetSystemSwVersion(SceKernelSwVersion* info) {
 }
 
 static int SYSV_ABI hle_sceKernelAvailableFlexibleMemorySize(size_t* size) {
-    if (size) *size = 512ULL * 1024 * 1024; // 512 Mo disponibles
+    if (!size) return static_cast<int>(0x80020016); // EINVAL
+    if (SyscallManager::instance()) {
+        *size = SyscallManager::instance()->vm().get_available_flexible_memory();
+    } else {
+        *size = 512ULL * 1024 * 1024;
+    }
     return 0;
 }
 
 static int SYSV_ABI hle_sceKernelConfiguredFlexibleMemorySize(size_t* size) {
-    if (size) *size = 512ULL * 1024 * 1024;
+    if (!size) return static_cast<int>(0x80020016); // EINVAL
+    if (SyscallManager::instance()) {
+        const auto& vm = SyscallManager::instance()->vm();
+        *size = vm.get_flexible_memory_used() + vm.get_available_flexible_memory();
+    } else {
+        *size = 512ULL * 1024 * 1024;
+    }
     return 0;
 }
 

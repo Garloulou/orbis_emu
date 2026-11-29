@@ -63,7 +63,7 @@ public:
     static constexpr size_t    PAGE_SIZE             = 4096;
     static constexpr size_t    PS4_PAGE_SIZE         = 16384;
     static constexpr uint64_t  TOTAL_DIRECT_MEMORY   = 6ULL * 1024 * 1024 * 1024; // 6 Go PS4
-    static constexpr uint64_t  TOTAL_FLEXIBLE_MEMORY = 512ULL * 1024 * 1024;      // 512 Mo
+    static constexpr uint64_t  TOTAL_FLEXIBLE_MEMORY = 2ULL * 1024 * 1024 * 1024; // 2 Go PS4 (extensible)
     static constexpr uintptr_t PS4_USER_ADDR_MIN     = 0x0000000000400000ULL;
     static constexpr uintptr_t PS4_USER_ADDR_MAX     = 0x00007FFFFFFFFFFFULL;
     static constexpr uintptr_t PROBE_RANGE_START     = 0x0000001000000000ULL;
@@ -143,6 +143,7 @@ private:
     bool is_range_owned_by_guest_locked(uintptr_t start, uintptr_t end) const;
     bool find_covering_reserved_locked(uintptr_t start, uintptr_t end, uintptr_t* out_alloc_base) const;
     uintptr_t next_untracked_probe_locked(uintptr_t start_hint, size_t size, size_t align, bool* wrapped) const;
+    size_t recalculate_flexible_used_locked() const;
     void apply_watchpoints_in_range_locked(uintptr_t start, uintptr_t end);
     void restore_os_protection_in_range_locked(uintptr_t start, uintptr_t end);
 

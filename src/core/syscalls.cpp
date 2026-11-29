@@ -55,10 +55,24 @@ static int64_t SYSV_ABI hle_unresolved_logger(uint64_t a0, uint64_t a1, uint64_t
         OrbisLog::log_unimplemented("HLE_STUB", sym.c_str(), caller_mod);
         if (!g_unresolved_logged[a0]) {
             g_unresolved_logged[a0] = true;
-            LOG_WARN(IMPORTS, "Appel non resolu: %s (caller=%s+0x%llX, RSI=0x%llX, RDX=0x%llX, RCX=0x%llX)",
-                     sym.c_str(), caller_mod, static_cast<unsigned long long>(caller_off),
-                     static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2),
-                     static_cast<unsigned long long>(a3));
+            bool is_critical = (sym.find("Memory") != std::string::npos ||
+                                sym.find("Direct") != std::string::npos ||
+                                sym.find("Virtual") != std::string::npos ||
+                                sym.find("Flexible") != std::string::npos ||
+                                sym.find("mprotect") != std::string::npos ||
+                                sym.find("mmap") != std::string::npos ||
+                                sym.find("munmap") != std::string::npos);
+            if (is_critical) {
+                LOG_ERROR(IMPORTS, "STUB CRITIQUE MEMOIRE: %s (caller=%s+0x%llX, RSI=0x%llX, RDX=0x%llX, RCX=0x%llX)",
+                          sym.c_str(), caller_mod, static_cast<unsigned long long>(caller_off),
+                          static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2),
+                          static_cast<unsigned long long>(a3));
+            } else {
+                LOG_WARN(IMPORTS, "Appel non resolu: %s (caller=%s+0x%llX, RSI=0x%llX, RDX=0x%llX, RCX=0x%llX)",
+                         sym.c_str(), caller_mod, static_cast<unsigned long long>(caller_off),
+                         static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2),
+                         static_cast<unsigned long long>(a3));
+            }
         }
     }
     return 0; // SCE_OK
