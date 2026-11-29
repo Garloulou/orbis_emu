@@ -21,7 +21,7 @@ static void notify_gnm_eop_events() {
         entries = g_gnm_eqs;
     }
     for (const auto& e : entries) {
-        SyscallManager::trigger_equeue_event(e.eq, e.id, 0x7FFF /* EOP */, 0, e.udata);
+        SyscallManager::trigger_equeue_event(e.eq, e.id, -0x0E /* GraphicsCore */, 0, e.udata);
     }
 }
 
@@ -136,6 +136,7 @@ static int32_t SYSV_ABI hle_sceGnmFlushGarlic() {
 }
 
 static int32_t SYSV_ABI hle_sceGnmAddEqEvent(int32_t eq, uint32_t id, void* udata) {
+    std::cout << "[HLE - sceGnmAddEqEvent] eq=0x" << std::hex << eq << " id=0x" << id << " udata=" << udata << std::dec << "\n";
     std::lock_guard<std::mutex> lock(g_video_eq_mutex);
     for (auto& e : g_gnm_eqs) {
         if (e.eq == eq && e.id == id) { e.udata = udata; return 0; }

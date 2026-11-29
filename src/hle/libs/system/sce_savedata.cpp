@@ -160,11 +160,15 @@ static int do_mount(const std::string& dir, uint32_t mode, uint64_t blocks, SdMo
 }
 static int SYSV_ABI hle_sceSaveDataMount(const SdMount* m, SdMountResult* res) {
     if (!m) return SD_ERR_PARAMETER;
-    return do_mount(dirname_str(m->dirName), m->mountMode, m->blocks, res);
+    int r = do_mount(dirname_str(m->dirName), m->mountMode, m->blocks, res);
+    HLE_DBG("SaveData", "Mount('" << dirname_str(m->dirName) << "', mode=0x" << std::hex << m->mountMode << ") -> 0x" << r << std::dec);
+    return r;
 }
 static int SYSV_ABI hle_sceSaveDataMount2(const SdMount2* m, SdMountResult* res) {
     if (!m) return SD_ERR_PARAMETER;
-    return do_mount(dirname_str(m->dirName), m->mountMode, m->blocks, res);
+    int r = do_mount(dirname_str(m->dirName), m->mountMode, m->blocks, res);
+    HLE_DBG("SaveData", "Mount2('" << dirname_str(m->dirName) << "', mode=0x" << std::hex << m->mountMode << ") -> 0x" << r << std::dec);
+    return r;
 }
 static int do_umount(const char* mp, bool backup) {
     std::string dir;
@@ -346,6 +350,7 @@ static int SYSV_ABI hle_sceSaveDataDirNameSearch(const SdSearchCond* cond, SdSea
             res->infos[i].freeBlocks = DEFAULT_BLOCKS - std::min<uint64_t>(DEFAULT_BLOCKS, hits[i].used);
         }
     }
+    HLE_DBG("SaveData", "DirNameSearch('" << pat << "') -> hits=" << res->hitNum);
     return 0;
 }
 static int SYSV_ABI hle_sceSaveDataDelete(const SdDelete* del) {

@@ -262,6 +262,7 @@ static int SYSV_ABI hle_open(const char* path, int flags, int mode) {
         g_fd_paths[fd] = real_path;
     }
 #endif
+    HLE_DBG("VFS", "open('" << path << "', flags=0x" << std::hex << flags << std::dec << ") -> " << fd << " (" << real_path << ")");
     restore_current_tcb_fs();
     return fd;
 }

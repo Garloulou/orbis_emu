@@ -430,7 +430,6 @@ void GnmProcessor::submit_command_buffers(uint32_t count,
                                           const uint32_t* dcb_sizes,
                                           void* const* ccb_addrs,
                                           const uint32_t* ccb_sizes) {
-    (void)ccb_addrs; (void)ccb_sizes;
     if (!dcb_addrs || !dcb_sizes || count == 0) return;
 
     std::lock_guard<std::mutex> lock(m_mtx);
@@ -455,6 +454,15 @@ void GnmProcessor::submit_command_buffers(uint32_t count,
         if (!is_valid_gpu_ptr(ptr, dcb_sizes[i])) continue;
 
         process_dcb(static_cast<const uint32_t*>(dcb_addrs[i]), dcb_sizes[i] / 4U, 0);
+    }
+    if (ccb_addrs && ccb_sizes) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!ccb_addrs[i] || ccb_sizes[i] < 4) continue;
+            uint64_t ptr = reinterpret_cast<uint64_t>(ccb_addrs[i]);
+            if (!is_valid_gpu_ptr(ptr, ccb_sizes[i])) continue;
+
+            process_dcb(static_cast<const uint32_t*>(ccb_addrs[i]), ccb_sizes[i] / 4U, 0);
+        }
     }
 
     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
@@ -530,11 +538,11 @@ void GnmProcessor::handle_type3(uint8_t opcode, uint32_t header, const uint32_t*
             if (count >= 1) {
                 LOG_TRACE(PM4, "IT_NOP count=%u marker=0x%08X", count, payload[0]);
             }
-            if (count >= 4 && payload[0] == 0x68750778U) {
-                uint64_t addr = static_cast<uint64_t>(payload[1]) |
+            if (count >= 4 && (payload[0] == 0x68750778U || payload[0] == 0x68750781U)) {
+                uint64_t addr = static_cast<uint64_t>(payload[1] & ~3U) |
                                 (static_cast<uint64_t>(payload[2] & 0xFFFFU) << 32);
-                LOG_TRACE(PM4, "IT_NOP label write addr=0x%llX val=0x%08X",
-                          static_cast<unsigned long long>(addr), payload[3]);
+                LOG_TRACE(PM4, "IT_NOP label write (0x%08X) addr=0x%llX val=0x%08X",
+                          payload[0], static_cast<unsigned long long>(addr), payload[3]);
                 if (addr != 0 && is_writable_gpu_ptr(addr, 4)) {
                     std::memcpy(reinterpret_cast<void*>(addr), &payload[3], 4);
                 }

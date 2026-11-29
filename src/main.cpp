@@ -651,6 +651,7 @@ int main(int argc, char** argv) {
              OrbisLog::session_dir().c_str(),
              sfo.title_id.empty() ? "UNKNOWN" : sfo.title_id.c_str(),
              eboot_sha256.c_str());
+    Kernel::EmuConfig::instance().load_game_config(sfo.title_id);
 
 #ifdef _WIN32
     timeBeginPeriod(1);

@@ -20,11 +20,12 @@ struct SceVideodecQueryResourceInfo {
 struct SceVideodecResourceInfo {
     uint64_t thisSize;
     uint64_t cpuMemorySize;
-    uint64_t cpuMemoryAlignment;
-    uint64_t gpuMemorySize;
-    uint64_t gpuMemoryAlignment;
-    uint64_t frameBufferSize;
-    uint64_t frameBufferAlignment;
+    void*    pCpuMemory;
+    uint64_t cpuGpuMemorySize;
+    void*    pCpuGpuMemory;
+    uint64_t maxFrameBufferSize;
+    uint32_t frameBufferAlignment;
+    uint32_t reserved;
 };
 
 struct SceVideodecConfigInfo {
@@ -54,22 +55,37 @@ struct SceVideodecFrameBuffer {
     uint64_t frameBufferSize;
 };
 
+struct SceVideodecAvcInfo {
+    uint32_t numUnitsInTick;
+    uint32_t timeScale;
+    uint8_t  fixedFrameRateFlag;
+    uint8_t  aspectRatioIdc;
+    uint16_t sarWidth;
+    uint16_t sarHeight;
+    uint8_t  colourPrimaries;
+    uint8_t  transferCharacteristics;
+    uint8_t  matrixCoefficients;
+    uint8_t  videoFullRangeFlag;
+    uint32_t frameCropLeftOffset;
+    uint32_t frameCropRightOffset;
+    uint32_t frameCropTopOffset;
+    uint32_t frameCropBottomOffset;
+};
+
 struct SceVideodecPictureInfo {
     uint64_t thisSize;
     uint32_t isValid;
     uint32_t codecType;
     uint32_t frameWidth;
-    uint32_t frameHeight;
     uint32_t framePitch;
-    uint32_t colorFormat;
-    uint32_t cropLeft;
-    uint32_t cropRight;
-    uint32_t cropTop;
-    uint32_t cropBottom;
+    uint32_t frameHeight;
+    uint32_t isErrorPic;
     uint64_t ptsData;
-    uint64_t dtsData;
-    uint64_t userData;
-    uint32_t reserved[8];
+    uint64_t attachedData;
+    union {
+        uint8_t reserved[64];
+        SceVideodecAvcInfo avc;
+    } codec;
 };
 
 class VideodecInstance {

@@ -44,10 +44,11 @@ struct Vd2DecoderMemoryInfo {
 struct Vd2InputData { uint64_t thisSize; void* auData; uint64_t auSize; uint64_t ptsData; uint64_t dtsData; uint64_t attachedData; };
 struct Vd2FrameBuffer { uint64_t thisSize; void* frameBuffer; uint64_t frameBufferSize; uint8_t isAccepted; uint8_t pad[7]; };
 struct Vd2OutputInfo {
-    uint64_t thisSize; uint8_t isValid; uint8_t isErrorFrame; uint8_t reserved0[2]; uint32_t codecType;
-    uint32_t frameWidth; uint32_t framePitch; uint32_t frameHeight; uint32_t pad0; void* frameBuffer; uint64_t frameBufferSize;
-    uint32_t frameFormat; uint32_t framePitchInBytes; uint32_t frameBufferAlignment; uint32_t pad1;
+    uint64_t thisSize; uint8_t isValid; uint8_t isErrorFrame; uint8_t pictureCount; uint8_t reserved0; uint32_t codecType;
+    uint32_t frameWidth; uint32_t framePitch; uint32_t frameHeight; void* frameBuffer; uint64_t frameBufferSize;
+    uint32_t frameFormat; uint32_t framePitchInBytes;
 };
+static_assert(sizeof(Vd2OutputInfo) == 0x38, "Vd2OutputInfo");
 static std::mutex g_vd2_mtx;
 static std::map<uint64_t, std::unique_ptr<VideodecInstance>> g_vd2;
 static std::atomic<uint64_t> g_vd2_next{1};
@@ -104,18 +105,20 @@ static VideodecInstance* vd2_get(uint64_t dec) {
 static void fill_vd2_output(const SceVideodecPictureInfo& pi, const Vd2FrameBuffer* fb, Vd2OutputInfo* out) {
     if (!out) return;
     const uint64_t sz = out->thisSize;
-    std::memset(out, 0, sizeof(*out));
-    out->thisSize = sz;
+    const size_t n = (sz >= 8 && sz < sizeof(*out)) ? static_cast<size_t>(sz) : sizeof(*out);
+    std::memset(out, 0, n);
+    out->thisSize = sz ? sz : sizeof(*out);
+    if (n < sizeof(*out)) return;
     out->isValid = pi.isValid ? 1 : 0;
+    out->pictureCount = pi.isValid ? 1 : 0;
     out->codecType = pi.codecType;
     out->frameWidth = pi.frameWidth;
-    out->frameHeight = pi.frameHeight;
     out->framePitch = pi.framePitch;
-    out->framePitchInBytes = pi.framePitch;
-    out->frameFormat = 0; // NV12
+    out->frameHeight = pi.frameHeight;
     out->frameBuffer = fb ? fb->frameBuffer : nullptr;
     out->frameBufferSize = fb ? fb->frameBufferSize : 0;
-    out->frameBufferAlignment = 0x100;
+    out->frameFormat = 0; // NV12
+    out->framePitchInBytes = pi.framePitch;
 }
 static int SYSV_ABI v2_decode(uint64_t dec, const Vd2InputData* in, Vd2FrameBuffer* fb, Vd2OutputInfo* out) {
     VideodecInstance* inst = vd2_get(dec);
