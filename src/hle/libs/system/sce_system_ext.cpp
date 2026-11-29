@@ -33,8 +33,13 @@ struct SceKernelTimezone { int32_t tz_minuteswest; int32_t tz_dsttime; };
 static void host_tz(int32_t& minutes_west, int32_t& dst) {
 #ifdef _WIN32
     long tz = 0; int dl = 0;
+#if defined(__MINGW32__) && !defined(_UCRT)
+    tz = _timezone;
+    dl = _daylight;
+#else
     _get_timezone(&tz);
     _get_daylight(&dl);
+#endif
     minutes_west = static_cast<int32_t>(tz / 60);
     const std::time_t now = std::time(nullptr);
     std::tm lt{};

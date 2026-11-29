@@ -89,9 +89,14 @@ VirtualMemoryManager::~VirtualMemoryManager() {
     std::lock_guard<std::mutex> lock(m_mutex);
 #ifdef _WIN32
     std::unordered_set<uintptr_t> released_bases;
-    released_bases.reserve(m_regions.size());
+    released_bases.reserve(m_regions.size() + m_reserved_alloc_bases.size());
     for (const auto& r : m_regions) {
         uintptr_t base = r.alloc_base ? r.alloc_base : r.start;
+        if (base != 0 && released_bases.insert(base).second) {
+            VirtualFree(reinterpret_cast<LPVOID>(base), 0, MEM_RELEASE);
+        }
+    }
+    for (uintptr_t base : m_reserved_alloc_bases) {
         if (base != 0 && released_bases.insert(base).second) {
             VirtualFree(reinterpret_cast<LPVOID>(base), 0, MEM_RELEASE);
         }
@@ -102,23 +107,37 @@ VirtualMemoryManager::~VirtualMemoryManager() {
             munmap(reinterpret_cast<void*>(r.start), r.end - r.start);
         }
     }
+    for (uintptr_t base : m_reserved_alloc_bases) {
+        (void)base;
+    }
 #endif
     m_regions.clear();
     m_direct_blocks.clear();
     m_reserved_alloc_bases.clear();
     m_watchpoints.clear();
     m_flexible_used = 0;
+    m_next_aligned_probe = PROBE_RANGE_START;
 }
 
 uintptr_t VirtualMemoryManager::align_up(uintptr_t value, uintptr_t alignment) {
     if (alignment <= 1) return value;
-    if (value > UINTPTR_MAX - (alignment - 1)) return 0;
-    return (value + alignment - 1) & ~(alignment - 1);
+    if (is_power_of_two(alignment)) {
+        if (value > UINTPTR_MAX - (alignment - 1)) return 0;
+        return (value + alignment - 1) & ~(alignment - 1);
+    }
+    uintptr_t rem = value % alignment;
+    if (rem == 0) return value;
+    uintptr_t add = alignment - rem;
+    if (value > UINTPTR_MAX - add) return 0;
+    return value + add;
 }
 
 uintptr_t VirtualMemoryManager::align_down(uintptr_t value, uintptr_t alignment) {
     if (alignment <= 1) return value;
-    return value & ~(alignment - 1);
+    if (is_power_of_two(alignment)) {
+        return value & ~(alignment - 1);
+    }
+    return value - (value % alignment);
 }
 
 int32_t VirtualMemoryManager::to_ps4_prot(MemoryProtection prot) {
@@ -307,6 +326,16 @@ uintptr_t VirtualMemoryManager::next_untracked_probe_locked(uintptr_t start_hint
     return 0;
 }
 
+size_t VirtualMemoryManager::recalculate_flexible_used_locked() const {
+    size_t total = 0;
+    for (const auto& r : m_regions) {
+        if (r.is_flexible && r.is_committed && !r.is_reserved) {
+            total += (r.end - r.start);
+        }
+    }
+    return total;
+}
+
 void VirtualMemoryManager::apply_watchpoints_in_range_locked(uintptr_t start, uintptr_t end) {
     if (start >= end || m_watchpoints.empty()) return;
 
@@ -329,6 +358,7 @@ void VirtualMemoryManager::apply_watchpoints_in_range_locked(uintptr_t start, ui
             cur = seg_end;
         }
 #else
+        bool touched = false;
         auto it = std::upper_bound(m_regions.begin(), m_regions.end(), ov_start,
             [](uintptr_t a, const VirtualRegion& r) { return a < r.start; });
         if (it != m_regions.begin()) --it;
@@ -338,9 +368,13 @@ void VirtualMemoryManager::apply_watchpoints_in_range_locked(uintptr_t start, ui
                 uintptr_t seg_end = std::min(ov_end, it->end);
                 if (seg_start < seg_end) {
                     mprotect(reinterpret_cast<void*>(seg_start), seg_end - seg_start, PROT_NONE);
+                    touched = true;
                 }
             }
             ++it;
+        }
+        if (!touched) {
+            mprotect(reinterpret_cast<void*>(ov_start), ov_end - ov_start, PROT_NONE);
         }
 #endif
     }
@@ -352,6 +386,7 @@ void VirtualMemoryManager::restore_os_protection_in_range_locked(uintptr_t start
         [](uintptr_t a, const VirtualRegion& r) { return a < r.start; });
     if (it != m_regions.begin()) --it;
 
+    bool touched = false;
     while (it != m_regions.end() && it->start < end) {
         if (it->is_committed && !it->is_reserved && it->end > start) {
             uintptr_t seg_start = std::max(start, it->start);
@@ -366,10 +401,18 @@ void VirtualMemoryManager::restore_os_protection_in_range_locked(uintptr_t start
                 mprotect(reinterpret_cast<void*>(seg_start), seg_end - seg_start,
                          translate_protection_posix(prot));
 #endif
+                touched = true;
             }
         }
         ++it;
     }
+#ifndef _WIN32
+    if (!touched) {
+        mprotect(reinterpret_cast<void*>(start), end - start, PROT_READ | PROT_WRITE);
+    }
+#else
+    (void)touched;
+#endif
 }
 
 void* VirtualMemoryManager::allocate(uintptr_t preferred_addr, size_t size, MemoryProtection prot) {
@@ -420,12 +463,20 @@ void* VirtualMemoryManager::allocate_aligned_locked(uintptr_t preferred_addr, si
     if (is_flexible) {
         size_t effective_used = (m_flexible_used > reclaimed_flex) ? (m_flexible_used - reclaimed_flex) : 0;
         if (aligned_size > m_flexible_limit || effective_used > m_flexible_limit - aligned_size) {
-            LOG_INFO(MEMORY, "ECHEC alloc flexible size=0x%llX used=0x%llX limit=0x%llX name=\"%s\"",
-                     static_cast<unsigned long long>(aligned_size),
-                     static_cast<unsigned long long>(effective_used),
-                     static_cast<unsigned long long>(m_flexible_limit),
-                     (name && *name) ? name : "");
-            return nullptr;
+            if (effective_used + aligned_size <= 4ULL * 1024 * 1024 * 1024) {
+                m_flexible_limit = std::max(m_flexible_limit * 2, effective_used + aligned_size);
+                LOG_WARN(MEMORY, "Extension dynamique du budget flexible a 0x%llX pour satisfaire size=0x%llX name=\"%s\"",
+                         static_cast<unsigned long long>(m_flexible_limit),
+                         static_cast<unsigned long long>(aligned_size),
+                         (name && *name) ? name : "");
+            } else {
+                LOG_INFO(MEMORY, "ECHEC alloc flexible size=0x%llX used=0x%llX limit=0x%llX name=\"%s\"",
+                         static_cast<unsigned long long>(aligned_size),
+                         static_cast<unsigned long long>(effective_used),
+                         static_cast<unsigned long long>(m_flexible_limit),
+                         (name && *name) ? name : "");
+                return nullptr;
+            }
         }
     }
 
@@ -491,7 +542,7 @@ void* VirtualMemoryManager::allocate_aligned_locked(uintptr_t preferred_addr, si
         return nullptr;
     }
 
-    if (!ptr && !fixed && (align > 65536u || is_direct)) {
+    if (!ptr && !fixed && (align > 65536u || is_direct || aligned_size >= 0x10000000ULL)) {
         size_t probe_align = (align > 65536u) ? align : 65536u;
         uintptr_t cursor = m_next_aligned_probe;
         bool wrapped_once = false;
@@ -536,6 +587,34 @@ void* VirtualMemoryManager::allocate_aligned_locked(uintptr_t preferred_addr, si
         } else {
             ptr = VirtualAlloc(nullptr, aligned_size, MEM_RESERVE | MEM_COMMIT, win_prot);
             if (ptr) alloc_base = reinterpret_cast<uintptr_t>(ptr);
+        }
+    }
+
+    // Si VirtualAlloc(nullptr) a échoué (ex: gros bloc comme 0x15800000), sonde le probe range
+    if (!ptr && !fixed) {
+        size_t probe_align = (align > 65536u) ? align : 65536u;
+        uintptr_t cursor = m_next_aligned_probe;
+        bool wrapped_once = false;
+        for (int tries = 0; tries < 256 && !ptr; ++tries) {
+            bool wrapped = false;
+            uintptr_t candidate = next_untracked_probe_locked(cursor, aligned_size, probe_align, &wrapped);
+            if (candidate == 0 || (wrapped && wrapped_once)) break;
+            if (wrapped) wrapped_once = true;
+
+            ptr = VirtualAlloc(reinterpret_cast<LPVOID>(candidate), aligned_size,
+                               MEM_RESERVE | MEM_COMMIT, win_prot);
+            if (ptr) {
+                alloc_base = reinterpret_cast<uintptr_t>(ptr);
+                uintptr_t next_pos = align_up(candidate + aligned_size, probe_align);
+                m_next_aligned_probe = (next_pos == 0 || next_pos >= PROBE_RANGE_END) ? PROBE_RANGE_START : next_pos;
+            } else {
+                cursor = align_up(candidate + probe_align, probe_align);
+                if (cursor == 0 || cursor >= PROBE_RANGE_END) {
+                    if (wrapped_once) break;
+                    cursor = PROBE_RANGE_START;
+                    wrapped_once = true;
+                }
+            }
         }
     }
 #else
@@ -820,37 +899,64 @@ bool VirtualMemoryManager::protect(void* addr, size_t size, MemoryProtection pro
     auto first = std::lower_bound(m_regions.begin(), m_regions.end(), aligned_addr,
         [](const VirtualRegion& r, uintptr_t s) { return r.start < s; });
 
-    bool touched_tracked = false;
     bool ok = true;
+    uintptr_t cursor = aligned_addr;
 
     for (auto it = first; it != m_regions.end() && it->start < aligned_end; ++it) {
-        if (it->is_reserved || !it->is_committed) continue;
-        touched_tracked = true;
-        size_t seg_size = it->end - it->start;
+        if (it->start > cursor) {
+            // Gap entre cursor et it->start (mémoire non suivie ou hôte)
+            size_t gap_size = it->start - cursor;
 #ifdef _WIN32
-        DWORD old_prot = 0;
-        if (!VirtualProtect(reinterpret_cast<LPVOID>(it->start), seg_size,
-                            translate_protection_win32(prot), &old_prot)) {
-            ok = false;
-            break;
-        }
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQuery(reinterpret_cast<LPCVOID>(cursor), &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT) {
+                DWORD old_prot = 0;
+                if (!VirtualProtect(reinterpret_cast<LPVOID>(cursor), gap_size,
+                                    translate_protection_win32(prot), &old_prot)) {
+                    ok = false;
+                }
+            }
 #else
-        if (mprotect(reinterpret_cast<void*>(it->start), seg_size, translate_protection_posix(prot)) != 0) {
-            ok = false;
-            break;
-        }
+            if (mprotect(reinterpret_cast<void*>(cursor), gap_size, translate_protection_posix(prot)) != 0) {
+                ok = false;
+            }
 #endif
-        it->protection = to_ps4_prot(prot);
+        }
+
+        if (it->is_committed && !it->is_reserved) {
+            size_t seg_size = it->end - it->start;
+#ifdef _WIN32
+            DWORD old_prot = 0;
+            if (!VirtualProtect(reinterpret_cast<LPVOID>(it->start), seg_size,
+                                translate_protection_win32(prot), &old_prot)) {
+                ok = false;
+            }
+#else
+            if (mprotect(reinterpret_cast<void*>(it->start), seg_size, translate_protection_posix(prot)) != 0) {
+                ok = false;
+            }
+#endif
+            it->protection = to_ps4_prot(prot);
+        }
+
+        cursor = it->end;
     }
 
-    if (!touched_tracked) {
+    if (cursor < aligned_end) {
+        // Gap final entre cursor et aligned_end
+        size_t gap_size = aligned_end - cursor;
 #ifdef _WIN32
-        DWORD old_prot = 0;
-        ok = VirtualProtect(reinterpret_cast<LPVOID>(aligned_addr), aligned_size,
-                            translate_protection_win32(prot), &old_prot) != 0;
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(cursor), &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT) {
+            DWORD old_prot = 0;
+            if (!VirtualProtect(reinterpret_cast<LPVOID>(cursor), gap_size,
+                                translate_protection_win32(prot), &old_prot)) {
+                ok = false;
+            }
+        }
 #else
-        ok = mprotect(reinterpret_cast<void*>(aligned_addr), aligned_size,
-                      translate_protection_posix(prot)) == 0;
+        if (mprotect(reinterpret_cast<void*>(cursor), gap_size, translate_protection_posix(prot)) != 0) {
+            ok = false;
+        }
 #endif
     }
 
@@ -1061,6 +1167,23 @@ int VirtualMemoryManager::map_flexible_memory(void** in_out_addr, size_t len, Me
 
     bool fixed = (flags & SCE_MAP_FIXED) != 0;
     uintptr_t preferred = reinterpret_cast<uintptr_t>(*in_out_addr);
+
+    if (!fixed && preferred != 0) {
+        // Sanitize le hint : ignore les adresses hors de l'espace utilisateur PS4,
+        // non alignées sur une page ou qui résulteraient en un dépassement.
+        size_t aligned_len = align_up_page(len);
+        bool hint_valid = aligned_len != 0 &&
+                          preferred >= PS4_USER_ADDR_MIN &&
+                          preferred <= PS4_USER_ADDR_MAX &&
+                          (preferred & (PAGE_SIZE - 1)) == 0 &&
+                          preferred <= PS4_USER_ADDR_MAX - (aligned_len - 1);
+        if (!hint_valid) {
+            LOG_DEBUG(MEMORY, "map_flexible_memory: hint 0x%llX invalide (len=0x%llX) - ignore",
+                      static_cast<unsigned long long>(preferred),
+                      static_cast<unsigned long long>(len));
+            preferred = 0;
+        }
+    }
 
     std::lock_guard<std::mutex> lock(m_mutex);
     void* mapped = allocate_aligned_locked(preferred, len, PAGE_SIZE, prot, fixed,

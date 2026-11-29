@@ -840,8 +840,20 @@ void ElfLoader::run_module_initializers(LoadedModule& mod, int argc, char** argv
 
     using InitFn = void (SYSV_ABI *)(int, char**, char**);
     using ModStartFn = int (SYSV_ABI *)(size_t, const void*);
-    if (std::getenv("ORBIS_LOG_INIT")) {
-        std::cout << "[ELF Loader] init " << mod.name << " base=0x" << std::hex << mod.base_address << " init=+0x" << (mod.init_addr ? mod.init_addr - mod.base_address : 0) << " start=+0x" << (mod.module_start_addr ? mod.module_start_addr - mod.base_address : 0) << " entry=+0x" << (mod.entry_point ? mod.entry_point - mod.base_address : 0) << " initarr=" << (mod.init_array_sz / 8) << std::dec << "\n";
+
+    // Log systématique (plus seulement sous ORBIS_LOG_INIT) pour libc.prx et les modules critiques
+    bool is_critical = (mod.name.find("libc") != std::string::npos ||
+                        mod.name.find("SceLibc") != std::string::npos ||
+                        mod.name.find("libkernel") != std::string::npos);
+    bool do_log = is_critical || std::getenv("ORBIS_LOG_INIT");
+    if (do_log) {
+        std::cout << "[ELF Loader] run_module_initializers: " << mod.name
+                  << " base=0x" << std::hex << mod.base_address
+                  << " init=+0x" << (mod.init_addr ? mod.init_addr - mod.base_address : 0)
+                  << " module_start=+0x" << (mod.module_start_addr ? mod.module_start_addr - mod.base_address : 0)
+                  << " entry=+0x" << (mod.entry_point ? mod.entry_point - mod.base_address : 0)
+                  << " initarr=" << (mod.init_array_sz / 8)
+                  << std::dec << "\n";
     }
 
     if (mod.preinit_array_addr && mod.preinit_array_sz >= sizeof(uintptr_t)) {
@@ -872,9 +884,17 @@ void ElfLoader::run_module_initializers(LoadedModule& mod, int argc, char** argv
             // *argp sans verifier la taille.
             alignas(16) static const uint8_t s_empty_args[256] = {};
             const void* argp = mod_argv ? mod_argv : s_empty_args;
+            if (do_log) {
+                std::cout << "[ELF Loader] " << mod.name
+                          << " -> PRX init(args=" << mod_argc << " argp=" << argp
+                          << " module_start=0x" << std::hex << start << std::dec << ")\n";
+            }
             int rc = reinterpret_cast<PrxInitFn>(mod.init_addr)(mod_argc, argp, reinterpret_cast<void*>(start));
             if (rc != 0 && rc != 1) {
                 std::cout << "[ELF Loader] " << mod.name << " init/module_start -> 0x" << std::hex << rc << std::dec << "\n";
+            } else if (do_log) {
+                std::cout << "[ELF Loader] " << mod.name << " init/module_start -> OK (rc=0x"
+                          << std::hex << rc << std::dec << ")\n";
             }
         } else {
             reinterpret_cast<InitFn>(mod.init_addr)(argc, argv, envp);
@@ -894,11 +914,21 @@ void ElfLoader::run_module_initializers(LoadedModule& mod, int argc, char** argv
     }
 
     if (mod.module_start_addr) {
+        if (do_log) {
+            std::cout << "[ELF Loader] " << mod.name
+                      << " -> module_start(args=" << mod_argc << " argp=" << mod_argv << ")\n";
+        }
         int rc = reinterpret_cast<ModStartFn>(mod.module_start_addr)(mod_argc, mod_argv);
         Kernel::restore_current_tcb_fs();
         if (rc != 0) {
             std::cout << "[ELF Loader] " << mod.name << " module_start() -> 0x" << std::hex << rc << std::dec << "\n";
+        } else if (do_log) {
+            std::cout << "[ELF Loader] " << mod.name << " module_start() -> OK\n";
         }
+    }
+
+    if (do_log) {
+        std::cout << "[ELF Loader] " << mod.name << " : initialisation terminee\n";
     }
 }
 
