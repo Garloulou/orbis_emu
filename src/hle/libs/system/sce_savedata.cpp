@@ -74,8 +74,8 @@ static fs::path sd_root() { return fs::path(vfs_user_base()) / "savedata"; }
 static fs::path sd_backup_root() { return fs::path(vfs_user_base()) / "savedata_backup"; }
 static std::string dirname_str(const char* d) { return d ? std::string(d, strnlen(d, DIRNAME_LEN)) : std::string(); }
 static bool valid_dirname(const std::string& d) {
-    if (d.empty() || d.size() > 31) return false;
-    for (char c : d) if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-')) return false;
+    if (d.empty() || d.size() > 31 || d == "." || d == "..") return false;
+    for (char c : d) if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-' || c == '.')) return false;
     return true;
 }
 static int slot_from_mountpoint(const char* mp) {
