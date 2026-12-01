@@ -261,8 +261,6 @@ static int SYSV_ABI hle_sceAjmInstanceCreate(uint32_t ctx, uint32_t codec, uint6
 struct AjmBuffer { void* addr; uint64_t size; };
 struct AjmBatchInfo { void* buffer; uint64_t offset; uint64_t size; void* job_ptr; uint64_t reserved[4]; };
 
-static void* ajm_dummy() { static thread_local uint64_t s_dummy[16]; std::memset(s_dummy, 0, sizeof(s_dummy)); return s_dummy; }
-
 static void ajm_fill_job(const AjmBuffer* outs, uint64_t num_out, uint64_t in_size,
                          void* sideband, uint64_t sideband_size, uint64_t out_total) {
     for (uint64_t i = 0; i < num_out && outs; ++i) {
@@ -282,12 +280,13 @@ static void ajm_fill_job(const AjmBuffer* outs, uint64_t num_out, uint64_t in_si
 }
 
 static int SYSV_ABI hle_sceAjmBatchJobRunBufferRa(void* batch, uint32_t instance, uint64_t flags,
-                                                  void* in, uint64_t in_size, void* out, uint64_t out_size,
-                                                  void* sideband, uint64_t sideband_size, void** ret_addr) {
+                                                  void* in, uint64_t in_size, void* out) {
     (void)batch; (void)instance; (void)flags; (void)in;
-    AjmBuffer ob{out, out_size};
-    ajm_fill_job(&ob, out ? 1 : 0, in_size, sideband, sideband_size, out_size);
-    if (ret_addr) *ret_addr = sideband ? sideband : ajm_dummy();
+    // Note: l'ABI bridge ne transmet que 6 registres (args 7..10 out_size/sideband/ret_addr ne sont
+    // pas transmis : ecrire dans ret_addr ecrasait l'adresse de retour / le code de eboot.bin !).
+    if (out && in_size > 0 && in_size < (64ULL << 20)) {
+        std::memset(out, 0, in_size);
+    }
     return 0;
 }
 
