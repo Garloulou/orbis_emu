@@ -1785,7 +1785,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 bool stop = false;
                 VsPool() {
                     uint32_t hc = std::thread::hardware_concurrency();
-                    nworkers = std::min(8u, std::max(2u, hc ? hc : 4u));
+                    nworkers = std::min(15u, std::max(2u, hc > 1 ? (hc - 1) : 2u));
                     threads.reserve(nworkers);
                     for (uint32_t w = 0; w < nworkers; ++w) {
                         threads.emplace_back([this, w]() {
@@ -1965,11 +1965,12 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
             static std::vector<GcnVertex> s_gv;
             s_gv.clear();
             bool params_ok = true;
+            const uint32_t na = std::min<uint32_t>(prog->num_attrs, GCN_PS_MAX_ATTRS);
             auto make_vert = [&](uint32_t idx, GcnVertex& o) {
                 const SimpleVert sv = transform_vert(idx);
                 o.pos[0] = sv.x; o.pos[1] = sv.y; o.pos[2] = gl_clip_z ? (sv.z + sv.w) * 0.5f : sv.z; o.pos[3] = sv.w;
                 if (idx >= s_vparam_stamp.size() || s_vparam_stamp[idx] != s_draw_stamp) { params_ok = false; return; }
-                for (uint32_t n = 0; n < GCN_PS_MAX_ATTRS; ++n) {
+                for (uint32_t n = 0; n < na; ++n) {
                     const uint32_t cntl = attr_src[n];
                     const uint32_t off = cntl & 0x3Fu;
                     if (off & 0x20u) { // valeur par defaut
@@ -1999,7 +2000,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                         else if (d2 < d0 && d2 < d1) { ai = 2; bi = 0; ci = 1; }
                         GcnVertex v3;
                         for (int k = 0; k < 4; ++k) v3.pos[k] = v[bi].pos[k] + v[ci].pos[k] - v[ai].pos[k];
-                        for (uint32_t n = 0; n < GCN_PS_MAX_ATTRS; ++n) for (int k = 0; k < 4; ++k) v3.attr[n][k] = v[bi].attr[n][k] + v[ci].attr[n][k] - v[ai].attr[n][k];
+                        for (uint32_t n = 0; n < na; ++n) for (int k = 0; k < 4; ++k) v3.attr[n][k] = v[bi].attr[n][k] + v[ci].attr[n][k] - v[ai].attr[n][k];
                         s_gv.push_back(v[ai]); s_gv.push_back(v[bi]); s_gv.push_back(v[ci]);
                         s_gv.push_back(v[bi]); s_gv.push_back(v3);    s_gv.push_back(v[ci]);
                     }

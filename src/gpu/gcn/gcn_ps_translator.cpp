@@ -34,6 +34,8 @@ struct Walker {
     std::set<uint32_t> used_vgpr;
     std::set<uint32_t> used_mask;      // masques par pixel (resultats VOPC) : vcc=106, sgpr pairs
     std::set<uint32_t> vector_mask_sgpr; // SGPR ecrits par une comparaison vectorielle
+    std::set<uint32_t> svec_sgpr;      // SGPR ecrits par readlane/readfirstlane (uint sv<k>)
+    std::set<uint32_t> used_svec;
     std::vector<GcnPsTexBinding> tex;
     uint32_t num_attrs = 0;
     bool has_mrt0 = false;
@@ -112,6 +114,7 @@ struct Walker {
         cur[s] = static_cast<int>(nslots++);
         if (vals) vals->push_back(v);
         vector_mask_sgpr.erase(s);
+        svec_sgpr.erase(s);
         saved_exec.erase(s);
         return true;
     }
@@ -155,6 +158,7 @@ struct Walker {
     }
     std::string vsrc(uint32_t s, uint32_t lit) {
         if (s < 104) {
+            if (svec_sgpr.count(s)) { used_svec.insert(s); return "sv" + std::to_string(s); }
             if (vector_mask_sgpr.count(s)) { used_mask.insert(s); return "(m" + std::to_string(s) + " ? 1u : 0u)"; }
             return (cur[s] >= 0) ? slot_expr(cur[s]) : std::string("0u");
         }
@@ -410,10 +414,17 @@ static bool walk(uint64_t pc, Walker& w) {
                 const uint32_t vdst = (inst >> 17) & 0xFFU, op = (inst >> 9) & 0xFFU, s0 = inst & 0x1FFU;
                 len = (s0 == 255) ? 2 : 1;
                 if (w.emit && op != 0) {
-                    if (op == 0x02) { w.fail = "v_readfirstlane"; return false; }
-                    const std::string e = vop1_expr(op, w.vsrc(s0, inst1));
-                    if (e.empty()) { w.fail = "VOP1 op " + std::to_string(op); return false; }
-                    w.vset(vdst, e);
+                    if (op == 0x02) {                              // V_READFIRSTLANE_B32
+                        if (vdst < 104) {
+                            w.svec_sgpr.insert(vdst); w.used_svec.insert(vdst);
+                            w.vector_mask_sgpr.erase(vdst); w.saved_exec.erase(vdst);
+                            w.line("sv" + std::to_string(vdst) + " = " + w.vsrc(s0, inst1) + ";");
+                        }
+                    } else {
+                        const std::string e = vop1_expr(op, w.vsrc(s0, inst1));
+                        if (e.empty()) { w.fail = "VOP1 op " + std::to_string(op); return false; }
+                        w.vset(vdst, e);
+                    }
                 }
             } else if (top7 == 0x3EU) {                            // ---- VOPC
                 const uint32_t op = (inst >> 17) & 0xFFU, vs1 = (inst >> 9) & 0xFFU, s0 = inst & 0x1FFU;
@@ -432,12 +443,21 @@ static bool walk(uint64_t pc, Walker& w) {
                 const uint32_t vs1 = (inst >> 9) & 0xFFU, s0 = inst & 0x1FFU;
                 len = (s0 == 255 || op == 0x20 || op == 0x21) ? 2 : 1;
                 if (w.emit) {
-                    if (op == 0x01 || op == 0x02) { w.fail = "readlane/writelane"; return false; }
-                    const std::string a = (op == 0x20 || op == 0x21) ? w.vsrc(s0, 0) : w.vsrc(s0, inst1);
-                    const std::string lit = std::to_string(inst1) + "u";
-                    const std::string e = vop2_expr(op, a, w.vreg(vs1), w.vreg(vdst), lit, w.mask_src(106));
-                    if (e.empty()) { w.fail = "VOP2 op " + std::to_string(op); return false; }
-                    w.vset(vdst, e);
+                    if (op == 0x01) {                              // V_READLANE_B32
+                        if (vdst < 104) {
+                            w.svec_sgpr.insert(vdst); w.used_svec.insert(vdst);
+                            w.vector_mask_sgpr.erase(vdst); w.saved_exec.erase(vdst);
+                            w.line("sv" + std::to_string(vdst) + " = " + w.vsrc(s0, inst1) + ";");
+                        }
+                    } else if (op == 0x02) {                       // V_WRITELANE_B32
+                        w.vset(vdst, w.vsrc(s0, inst1));
+                    } else {
+                        const std::string a = (op == 0x20 || op == 0x21) ? w.vsrc(s0, 0) : w.vsrc(s0, inst1);
+                        const std::string lit = std::to_string(inst1) + "u";
+                        const std::string e = vop2_expr(op, a, w.vreg(vs1), w.vreg(vdst), lit, w.mask_src(106));
+                        if (e.empty()) { w.fail = "VOP2 op " + std::to_string(op); return false; }
+                        w.vset(vdst, e);
+                    }
                 }
             }
         } else {
@@ -1085,6 +1105,7 @@ const GcnPsProgram* gcn_get_ps_program(uint64_t pc, const GcnPsConfig& cfg, cons
         }
         for (uint32_t v : w.used_vgpr) s << "    uint r" << v << " = 0u;\n";
         for (uint32_t m : w.used_mask) s << "    bool m" << m << " = false;\n";
+        for (uint32_t sv : w.used_svec) s << "    uint sv" << sv << " = 0u;\n";
         for (int e = 0; e < w.evar; ++e) s << "    bool e" << e << " = true;\n";
         for (uint32_t m = 0; m <= w.max_mrt; ++m) {
             s << "    float4 mrt" << m << " = float4(0.0f, 0.0f, 0.0f, 1.0f);\n";

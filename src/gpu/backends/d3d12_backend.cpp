@@ -58,7 +58,7 @@ constexpr uint32_t MAX_TEX_DIM           = 16384u;
 constexpr size_t   MAX_FRAME_TEMP_TEX    = 64;
 
 constexpr UINT     kFrameCount       = 2;
-constexpr UINT64   kUploadRingBytes  = 64ull << 20;   // par frame
+constexpr UINT64   kUploadRingBytes  = 128ull << 20;  // par frame
 constexpr UINT     kSrvRingPerFrame  = 32768;         // descripteurs SRV visibles par frame
 constexpr UINT     kSamplerGpuHeap   = 2048;          // maximum D3D12 pour un tas de samplers visible
 constexpr UINT     kCpuSrvHeap       = 65536;
