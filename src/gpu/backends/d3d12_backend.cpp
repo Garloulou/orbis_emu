@@ -929,6 +929,18 @@ Tex12* D3D12Backend::Impl::resolve_tsharp(const uint32_t* ts, const uint32_t* ts
     const bool is_dyn_yuv = ((tsharp_uv != nullptr || gcn_raw) && (dfmt_t == 1 || dfmt_t == 3) && (tile_t == 8 || tile_t == 31));
     const bool is_dyn_tex = is_dyn_yuv;
 
+    if (dfmt_t == 4) {
+        auto it = tex_cache.find(key);
+        if (it != tex_cache.end() && it->second.dfmt == 4) return it->second.tex;
+        Tex12* t = create_tex(1, 1, 1, DXGI_FORMAT_R32_FLOAT, false, D3D12_RESOURCE_STATE_COPY_DEST);
+        if (!t) return nullptr;
+        const float one = 1.0f;
+        if (!upload_sub(t, 0, reinterpret_cast<const uint8_t*>(&one), 4)) { destroy_tex(t); return nullptr; }
+        transition(t, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        tex_cache[key] = { t, w_t, h_t, dfmt_t, tile_t, 1ULL, cur_frame, false };
+        return t;
+    }
+
     if (!is_dyn_tex) {
         auto it = tex_cache.find(key);
         if (it != tex_cache.end()) {
@@ -1056,9 +1068,9 @@ Tex12* D3D12Backend::Impl::resolve_tsharp(const uint32_t* ts, const uint32_t* ts
         return t;
     }
 
-    // Texture en cache : chaine de mips complete (equivalent de GenerateMips D3D11)
+    // Texture en cache : chaine de mips complete (sauf textures lineaires dynamiques, ex: frames video)
     std::vector<std::vector<uint32_t>> mips;
-    build_mip_chain(px, tw, th, mips);
+    if (tile_t != 8 && tile_t != 31) build_mip_chain(px, tw, th, mips);
     const uint32_t mip_count = 1u + static_cast<uint32_t>(mips.size());
     Tex12* t = create_tex(tw, th, mip_count, DXGI_FORMAT_R8G8B8A8_UNORM, false, D3D12_RESOURCE_STATE_COPY_DEST);
     if (!t) return nullptr;

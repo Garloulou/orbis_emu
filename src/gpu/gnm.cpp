@@ -2069,6 +2069,13 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
             }
         } else {
             ++g_gnm_prof.ps_fail;
+            static const bool s_ps_dbg = std::getenv("ORBIS_GCN_DEBUG") != nullptr;
+            if (s_ps_dbg && prog && !prog->ok) {
+                static std::unordered_set<uint64_t> s_logged_fails;
+                if (s_logged_fails.insert(ps_pc).second) {
+                    LOG_INFO(GPU, "GCN_PS_FAIL @0x%llX: %s", static_cast<unsigned long long>(ps_pc), prog->fail_reason.c_str());
+                }
+            }
         }
     }
 

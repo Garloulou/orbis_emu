@@ -637,6 +637,24 @@ ID3D11ShaderResourceView* D3D11Backend::resolve_tsharp_srv(const uint32_t* ts, c
     const bool is_dyn_yuv = ((tsharp_uv != nullptr || gcn_raw) && (dfmt_t == 1 || dfmt_t == 3) && (tile_t == 8 || tile_t == 31));
     const bool is_dyn_tex = is_dyn_yuv;
     const uint64_t cur_fc = m_frame_count.load(std::memory_order_relaxed) + 1;
+    if (dfmt_t == 4) {
+        auto it = m_impl->tex_cache.find(key);
+        if (it != m_impl->tex_cache.end() && it->second.dfmt == 4) return it->second.srv;
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = 1; td.Height = 1; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R32_FLOAT; td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_IMMUTABLE; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const float one = 1.0f;
+        D3D11_SUBRESOURCE_DATA init{&one, 4, 0};
+        ID3D11Texture2D* tex = nullptr;
+        ID3D11ShaderResourceView* srv4 = nullptr;
+        if (SUCCEEDED(m_impl->device->CreateTexture2D(&td, &init, &tex)) && tex) {
+            m_impl->device->CreateShaderResourceView(tex, nullptr, &srv4);
+            tex->Release();
+            if (srv4) m_impl->tex_cache[key] = { srv4, w_t, h_t, dfmt_t, tile_t, 1ULL, cur_fc, false };
+        }
+        return srv4;
+    }
     if (!is_dyn_tex) {
         auto it = m_impl->tex_cache.find(key);
         if (it != m_impl->tex_cache.end()) {
