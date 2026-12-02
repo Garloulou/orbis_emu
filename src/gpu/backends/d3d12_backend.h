@@ -25,6 +25,8 @@ public:
 
     void set_render_target(uint64_t cb_base, uint32_t width, uint32_t height) override;
     void set_render_target_format(uint32_t cb_color_info) override { m_pending_cb_info.store(cb_color_info, std::memory_order_relaxed); }
+    void set_render_targets(const uint64_t* cb_bases, const uint32_t* cb_infos, uint32_t count,
+                            uint32_t width, uint32_t height) override;
     void set_depth_target(uint64_t db_z_base) override;
 
     void clear(float r, float g, float b, float a, float clear_z) override;

@@ -60,6 +60,16 @@ public:
     virtual void set_render_target(uint64_t cb_base, uint32_t width, uint32_t height) = 0;
     // Format de la prochaine cible hors ecran (registre CB_COLOR0_INFO brut). Optionnel.
     virtual void set_render_target_format(uint32_t cb_color_info) { (void)cb_color_info; }
+    // Cibles MRT (jusqu'a 4 RTV simultanes). Par defaut, ne lie que cb_bases[0].
+    virtual void set_render_targets(const uint64_t* cb_bases, const uint32_t* cb_infos, uint32_t count,
+                                    uint32_t width, uint32_t height) {
+        if (count > 0 && cb_bases && cb_infos) {
+            set_render_target_format(cb_infos[0]);
+            set_render_target(cb_bases[0], width, height);
+        } else {
+            set_render_target(0, 0, 0);
+        }
+    }
     // Associe l'adresse GPU du depth buffer actif (DB_Z_READ/WRITE_BASE) au RT actif.
     virtual void set_depth_target(uint64_t db_z_base) { (void)db_z_base; }
     virtual void clear(float r, float g, float b, float a, float clear_z) = 0;
