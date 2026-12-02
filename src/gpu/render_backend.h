@@ -21,6 +21,7 @@ struct GcnVertex {
 };
 
 struct GcnPsProgram;
+struct GcnVsProgram;
 
 // Parametres d'un draw execute avec le pixel shader GCN traduit en HLSL
 struct GcnDrawParams {
@@ -59,6 +60,8 @@ public:
     virtual void set_render_target(uint64_t cb_base, uint32_t width, uint32_t height) = 0;
     // Format de la prochaine cible hors ecran (registre CB_COLOR0_INFO brut). Optionnel.
     virtual void set_render_target_format(uint32_t cb_color_info) { (void)cb_color_info; }
+    // Associe l'adresse GPU du depth buffer actif (DB_Z_READ/WRITE_BASE) au RT actif.
+    virtual void set_depth_target(uint64_t db_z_base) { (void)db_z_base; }
     virtual void clear(float r, float g, float b, float a, float clear_z) = 0;
     virtual void clear_depth(float clear_z) = 0;
 
@@ -80,6 +83,20 @@ public:
     // code appelant retombe alors sur draw_triangles).
     virtual bool draw_gcn(const GcnVertex* verts, uint32_t vert_count, const GcnDrawParams& p) {
         (void)verts; (void)vert_count; (void)p;
+        return false;
+    }
+    virtual bool draw_gcn_indexed(const GcnVertex* verts, uint32_t vert_count,
+                                  const uint32_t* indices, uint32_t index_count, const GcnDrawParams& p) {
+        (void)verts; (void)vert_count; (void)indices; (void)index_count; (void)p;
+        return false;
+    }
+
+    // Draw 100% GPU : VS + PS GCN traduits en HLSL (aucun vertex shader CPU).
+    virtual bool draw_gcn_gpu_vs(const uint32_t* indices, uint32_t index_count, uint32_t inst_count,
+                                 const GcnVsProgram* vs_prog, const uint32_t* vs_slots, uint32_t vs_num_slots,
+                                 const uint32_t vs_bufs[8][4], uint32_t num_vs_bufs, const GcnDrawParams& p) {
+        (void)indices; (void)index_count; (void)inst_count;
+        (void)vs_prog; (void)vs_slots; (void)vs_num_slots; (void)vs_bufs; (void)num_vs_bufs; (void)p;
         return false;
     }
 

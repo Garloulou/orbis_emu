@@ -1,6 +1,7 @@
 #include "gpu/gnm.h"
 #include "gpu/gcn/gcn_vm.h"
 #include "gpu/gcn/gcn_ps_translator.h"
+#include "gpu/gcn/gcn_vs_translator.h"
 #include "gpu/gcn/gcn_shader_compiler.h"
 #include "gpu/render_backend.h"
 #include "video/videodec.h"
@@ -1147,8 +1148,27 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 rt_w = w;
                 rt_h = h;
             }
+            static std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> s_rt_dims;
+            auto it_dim = s_rt_dims.find(cb0_base);
+            if (it_dim != s_rt_dims.end()) {
+                if (rt_w <= it_dim->second.first && rt_h <= it_dim->second.second) {
+                    rt_w = it_dim->second.first;
+                    rt_h = it_dim->second.second;
+                } else {
+                    it_dim->second = {rt_w, rt_h};
+                }
+            } else {
+                s_rt_dims.emplace(cb0_base, std::make_pair(rt_w, rt_h));
+            }
             active_render_backend().set_render_target_format(m_state.context_regs[CTX_CB_COLOR0_INFO]);
             active_render_backend().set_render_target(cb0_base, rt_w, rt_h);
+            uint64_t db_z_base = (static_cast<uint64_t>(m_state.context_regs[CTX_DB_Z_READ_BASE]) << 8) |
+                                 (static_cast<uint64_t>(m_state.context_regs[0x013] & 0xFFU) << 40);
+            if (db_z_base == 0) {
+                db_z_base = (static_cast<uint64_t>(m_state.context_regs[CTX_DB_Z_WRITE_BASE]) << 8) |
+                            (static_cast<uint64_t>(m_state.context_regs[0x015] & 0xFFU) << 40);
+            }
+            if (db_z_base != 0) active_render_backend().set_depth_target(db_z_base);
         }
     }
 
@@ -1960,10 +1980,102 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 for (int d = 0; d < 8; ++d) { const int sl = prog->tex[t].ts_slot[d]; gp.tsharp[t][d] = (sl >= 0) ? s_slots[sl] : 0u; }
                 for (int d = 0; d < 4; ++d) { const int sl = prog->tex[t].ss_slot[d]; gp.ssharp[t][d] = (sl >= 0) ? s_slots[sl] : 0u; }
             }
-            // Construction des sommets (position clip + attributs remappes par SPI_PS_INPUT_CNTL)
+            int sc_rect[4]{};
+            const int* sc_ptr = nullptr;
+            {
+                const uint32_t wtl = m_state.context_regs[CTX_PA_SC_WINDOW_SCISSOR_TL];
+                const uint32_t wbr = m_state.context_regs[CTX_PA_SC_WINDOW_SCISSOR_BR];
+                int sl = static_cast<int>(wtl & 0x7FFFU), st = static_cast<int>((wtl >> 16) & 0x7FFFU);
+                int sr = static_cast<int>(wbr & 0x7FFFU), sb = static_cast<int>((wbr >> 16) & 0x7FFFU);
+                if (sr > sl && sb > st) {
+                    const int vpw = static_cast<int>(std::lround(std::fabs(xscale) * 2.0f));
+                    const int vph = static_cast<int>(std::lround(std::fabs(yscale) * 2.0f));
+                    if (is_disp && vpw > 0 && vph > 0 && (vpw != 1280 || vph != 720)) {
+                        sl = (sl * 1280) / vpw; sr = (sr * 1280) / vpw; st = (st * 720) / vph; sb = (sb * 720) / vph;
+                    }
+                    sc_rect[0] = sl; sc_rect[1] = st; sc_rect[2] = sr; sc_rect[3] = sb;
+                    sc_ptr = sc_rect;
+                }
+            }
+            float vp_rect[4] = { xoff - std::fabs(xscale), yoff - std::fabs(yscale), std::fabs(xscale) * 2.0f, std::fabs(yscale) * 2.0f };
+            gp.blend_en = blend_en;
+            gp.z_test_en = z_test_en;
+            gp.z_write_en = z_write_en;
+            gp.z_func = z_func;
+            gp.color_write_mask = prog->exports_color ? color_write_mask : 0u;
+            gp.scissor_rect = sc_ptr;
+            gp.blend0_reg = blend0;
+            gp.cull_mode = m_state.context_regs[CTX_PA_SU_SC_MODE_CNTL] & 0x7U;
+            gp.viewport_rect = is_disp ? nullptr : vp_rect;
+            gp.db_depth_control = depth_ctl;
+            gp.db_stencil_control = m_state.context_regs[CTX_DB_STENCIL_CONTROL];
+            gp.db_stencil_ref_mask = m_state.context_regs[CTX_DB_STENCILREFMASK];
+
             const uint32_t inst_count = std::min<uint32_t>(std::max<uint32_t>(m_state.num_instances, 1u), 4096u);
+            static const bool s_gcn_vs = []() { const char* e = std::getenv("ORBIS_GCN_VS"); return !(e && *e == '0'); }();
+            if (s_gcn_vs && prim != 17 && num_tris > 0) {
+                GcnVsConfig vcfg;
+                vcfg.num_ps_attrs = std::min<uint32_t>(prog->num_attrs, GCN_VS_MAX_ATTRS);
+                for (uint32_t n = 0; n < vcfg.num_ps_attrs; ++n) vcfg.ps_attr_cntl[n] = attr_src[n];
+                vcfg.gl_clip_z = gl_clip_z;
+                uint32_t vs_ud[16];
+                for (int k = 0; k < 16; ++k) vs_ud[k] = m_state.sh_regs[SH_SPI_SHADER_USER_DATA_VS0 + k];
+                static thread_local std::vector<uint32_t> s_vs_slots;
+                const GcnVsProgram* vs_prog = gcn_get_vs_program(vs_pc, vcfg, vs_ud);
+                if (vs_prog && vs_prog->ok && gcn_vs_eval_scalars(*vs_prog, vs_pc, vs_ud, s_vs_slots)) {
+                    uint32_t vs_bufs[GCN_VS_MAX_BUFS][4]{};
+                    const uint32_t nbuf = static_cast<uint32_t>(std::min<size_t>(vs_prog->bufs.size(), GCN_VS_MAX_BUFS));
+                    for (uint32_t b = 0; b < nbuf; ++b) {
+                        for (int d = 0; d < 4; ++d) {
+                            const int sl = vs_prog->bufs[b].vs_slot[d];
+                            vs_bufs[b][d] = (sl >= 0 && static_cast<size_t>(sl) < s_vs_slots.size()) ? s_vs_slots[sl] : 0u;
+                        }
+                    }
+                    static thread_local std::vector<uint32_t> s_gpu_idx;
+                    const bool direct_auto = (auto_index && prim == 4 && fetch_index(0) == 0);
+                    const uint32_t* idx_ptr = nullptr;
+                    uint32_t idx_cnt = num_tris * 3U;
+                    if (!direct_auto) {
+                        s_gpu_idx.clear();
+                        s_gpu_idx.reserve(idx_cnt);
+                        for (uint32_t t = 0; t < num_tris; ++t) {
+                            uint32_t i0 = 0, i1 = 0, i2 = 0;
+                            get_tri_indices(t, i0, i1, i2);
+                            s_gpu_idx.push_back(i0); s_gpu_idx.push_back(i1); s_gpu_idx.push_back(i2);
+                        }
+                        idx_ptr = s_gpu_idx.data();
+                    }
+                    if (active_render_backend().draw_gcn_gpu_vs(idx_ptr, idx_cnt, inst_count,
+                                                                vs_prog, s_vs_slots.data(),
+                                                                static_cast<uint32_t>(s_vs_slots.size()),
+                                                                vs_bufs, nbuf, gp)) {
+                        if (std::find(m_drawn_rts_this_submit.begin(), m_drawn_rts_this_submit.end(), cb0_base) ==
+                            m_drawn_rts_this_submit.end()) {
+                            m_drawn_rts_this_submit.push_back(cb0_base);
+                        }
+                        ++s_rstats.draws_submitted;
+                        s_rstats.verts_submitted += static_cast<uint64_t>(idx_cnt) * inst_count;
+                        return;
+                    }
+                } else if (vs_prog && !vs_prog->ok) {
+                    static const bool s_vs_dbg = std::getenv("ORBIS_GCN_DEBUG") != nullptr;
+                    if (s_vs_dbg) {
+                        static std::unordered_set<uint64_t> s_logged_vs_fails;
+                        if (s_logged_vs_fails.insert(vs_pc).second) {
+                            LOG_INFO(GPU, "GCN_VS_FAIL @0x%llX: %s", static_cast<unsigned long long>(vs_pc), vs_prog->fail_reason.c_str());
+                        }
+                    }
+                }
+            }
+
+            // Construction des sommets (position clip + attributs remappes par SPI_PS_INPUT_CNTL)
             static std::vector<GcnVertex> s_gv;
+            static std::vector<uint32_t> s_gidx;
+            static std::vector<uint32_t> s_vremap;
+            static std::vector<uint32_t> s_vremap_stamp;
+            static uint32_t s_remap_gen = 0;
             s_gv.clear();
+            s_gidx.clear();
             bool params_ok = true;
             const uint32_t na = std::min<uint32_t>(prog->num_attrs, GCN_PS_MAX_ATTRS);
             auto make_vert = [&](uint32_t idx, GcnVertex& o) {
@@ -2004,6 +2116,43 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                         s_gv.push_back(v[ai]); s_gv.push_back(v[bi]); s_gv.push_back(v[ci]);
                         s_gv.push_back(v[bi]); s_gv.push_back(v3);    s_gv.push_back(v[ci]);
                     }
+                } else if (inst_count == 1) {
+                    if (++s_remap_gen == 0) {
+                        std::fill(s_vremap_stamp.begin(), s_vremap_stamp.end(), 0);
+                        s_remap_gen = 1;
+                    }
+                    if (vb_num_records > s_vremap.size() && vb_num_records <= 4194304U) {
+                        s_vremap.resize(vb_num_records, 0);
+                        s_vremap_stamp.resize(vb_num_records, 0);
+                    }
+                    s_gidx.reserve(static_cast<size_t>(num_tris) * 3U);
+                    auto emit_idx = [&](uint32_t vi) -> uint32_t {
+                        if (vi < s_vremap.size()) {
+                            if (s_vremap_stamp[vi] == s_remap_gen) return s_vremap[vi];
+                            const uint32_t out_i = static_cast<uint32_t>(s_gv.size());
+                            s_vremap[vi] = out_i;
+                            s_vremap_stamp[vi] = s_remap_gen;
+                            s_gv.emplace_back();
+                            make_vert(vi, s_gv.back());
+                            return out_i;
+                        }
+                        const uint32_t out_i = static_cast<uint32_t>(s_gv.size());
+                        s_gv.emplace_back();
+                        make_vert(vi, s_gv.back());
+                        return out_i;
+                    };
+                    for (uint32_t t = 0; t < num_tris && params_ok; ++t) {
+                        uint32_t i0 = 0, i1 = 0, i2 = 0;
+                        get_tri_indices(t, i0, i1, i2);
+                        if (i0 >= vb_num_records || i1 >= vb_num_records || i2 >= vb_num_records) continue;
+                        const uint32_t r0 = emit_idx(i0);
+                        const uint32_t r1 = emit_idx(i1);
+                        const uint32_t r2 = emit_idx(i2);
+                        if (!params_ok) break;
+                        s_gidx.push_back(r0);
+                        s_gidx.push_back(r1);
+                        s_gidx.push_back(r2);
+                    }
                 } else {
                     s_gv.reserve(s_gv.size() + static_cast<size_t>(num_tris) * 3U);
                     for (uint32_t t = 0; t < num_tris && params_ok; ++t) {
@@ -2028,43 +2177,17 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 emit_gcn_instance();
             }
             if (params_ok && !s_gv.empty()) {
-                int sc_rect[4]{};
-                const int* sc_ptr = nullptr;
-                {
-                    const uint32_t wtl = m_state.context_regs[CTX_PA_SC_WINDOW_SCISSOR_TL];
-                    const uint32_t wbr = m_state.context_regs[CTX_PA_SC_WINDOW_SCISSOR_BR];
-                    int sl = static_cast<int>(wtl & 0x7FFFU), st = static_cast<int>((wtl >> 16) & 0x7FFFU);
-                    int sr = static_cast<int>(wbr & 0x7FFFU), sb = static_cast<int>((wbr >> 16) & 0x7FFFU);
-                    if (sr > sl && sb > st) {
-                        const int vpw = static_cast<int>(std::lround(std::fabs(xscale) * 2.0f));
-                        const int vph = static_cast<int>(std::lround(std::fabs(yscale) * 2.0f));
-                        if (is_disp && vpw > 0 && vph > 0 && (vpw != 1280 || vph != 720)) {
-                            sl = (sl * 1280) / vpw; sr = (sr * 1280) / vpw; st = (st * 720) / vph; sb = (sb * 720) / vph;
-                        }
-                        sc_rect[0] = sl; sc_rect[1] = st; sc_rect[2] = sr; sc_rect[3] = sb;
-                        sc_ptr = sc_rect;
-                    }
-                }
-                float vp_rect[4] = { xoff - std::fabs(xscale), yoff - std::fabs(yscale), std::fabs(xscale) * 2.0f, std::fabs(yscale) * 2.0f };
-                gp.blend_en = blend_en;
-                gp.z_test_en = z_test_en;
-                gp.z_write_en = z_write_en;
-                gp.z_func = z_func;
-                gp.color_write_mask = prog->exports_color ? color_write_mask : 0u;
-                gp.scissor_rect = sc_ptr;
-                gp.blend0_reg = blend0;
-                gp.cull_mode = m_state.context_regs[CTX_PA_SU_SC_MODE_CNTL] & 0x7U;
-                gp.viewport_rect = is_disp ? nullptr : vp_rect;
-                gp.db_depth_control = depth_ctl;
-                gp.db_stencil_control = m_state.context_regs[CTX_DB_STENCIL_CONTROL];
-                gp.db_stencil_ref_mask = m_state.context_regs[CTX_DB_STENCILREFMASK];
-                if (active_render_backend().draw_gcn(s_gv.data(), static_cast<uint32_t>(s_gv.size()), gp)) {
+                const bool draw_ok = !s_gidx.empty()
+                    ? active_render_backend().draw_gcn_indexed(s_gv.data(), static_cast<uint32_t>(s_gv.size()),
+                                                               s_gidx.data(), static_cast<uint32_t>(s_gidx.size()), gp)
+                    : active_render_backend().draw_gcn(s_gv.data(), static_cast<uint32_t>(s_gv.size()), gp);
+                if (draw_ok) {
                     if (std::find(m_drawn_rts_this_submit.begin(), m_drawn_rts_this_submit.end(), cb0_base) ==
                         m_drawn_rts_this_submit.end()) {
                         m_drawn_rts_this_submit.push_back(cb0_base);
                     }
                     ++s_rstats.draws_submitted;
-                    s_rstats.verts_submitted += s_gv.size();
+                    s_rstats.verts_submitted += s_gidx.empty() ? s_gv.size() : s_gidx.size();
                     return;
                 }
             }

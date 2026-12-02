@@ -96,6 +96,7 @@ add_executable(orbis_emu
     src/gpu/gcn/gcn_vm.cpp
     src/gpu/gcn/gcn_shader_compiler.cpp
     src/gpu/gcn/gcn_ps_translator.cpp
+    src/gpu/gcn/gcn_vs_translator.cpp
 
     # Decodage video
     src/video/videodec.cpp
