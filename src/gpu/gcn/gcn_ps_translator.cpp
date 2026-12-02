@@ -36,6 +36,7 @@ struct Walker {
     std::set<uint32_t> vector_mask_sgpr; // SGPR ecrits par une comparaison vectorielle
     std::set<uint32_t> svec_sgpr;      // SGPR ecrits par readlane/readfirstlane (uint sv<k>)
     std::set<uint32_t> used_svec;
+    std::map<uint32_t, std::map<uint32_t, int>> wl_slot; // VGPR -> (lane -> slot S[]) pour writelane/readlane
     std::vector<GcnPsTexBinding> tex;
     uint32_t num_attrs = 0;
     bool has_mrt0 = false;
@@ -442,22 +443,29 @@ static bool walk(uint64_t pc, Walker& w) {
                 const uint32_t op = (inst >> 25) & 0x3FU, vdst = (inst >> 17) & 0xFFU;
                 const uint32_t vs1 = (inst >> 9) & 0xFFU, s0 = inst & 0x1FFU;
                 len = (s0 == 255 || op == 0x20 || op == 0x21) ? 2 : 1;
-                if (w.emit) {
-                    if (op == 0x01) {                              // V_READLANE_B32
-                        if (vdst < 104) {
-                            w.svec_sgpr.insert(vdst); w.used_svec.insert(vdst);
-                            w.vector_mask_sgpr.erase(vdst); w.saved_exec.erase(vdst);
-                            w.line("sv" + std::to_string(vdst) + " = " + w.vsrc(s0, inst1) + ";");
-                        }
-                    } else if (op == 0x02) {                       // V_WRITELANE_B32
+                if (op == 0x02) {                                  // V_WRITELANE_B32 vdst, s0, lane
+                    if (vs1 >= 128 && vs1 <= 192 && s0 < 104 && w.cur[s0] >= 0) {
+                        w.wl_slot[vdst][vs1 - 128] = w.cur[s0];
+                    } else if (w.emit) {
                         w.vset(vdst, w.vsrc(s0, inst1));
-                    } else {
-                        const std::string a = (op == 0x20 || op == 0x21) ? w.vsrc(s0, 0) : w.vsrc(s0, inst1);
-                        const std::string lit = std::to_string(inst1) + "u";
-                        const std::string e = vop2_expr(op, a, w.vreg(vs1), w.vreg(vdst), lit, w.mask_src(106));
-                        if (e.empty()) { w.fail = "VOP2 op " + std::to_string(op); return false; }
-                        w.vset(vdst, e);
                     }
+                } else if (op == 0x01) {                           // V_READLANE_B32 sdst, v_s0, lane
+                    const uint32_t vi = (s0 >= 256 && s0 < 512) ? (s0 - 256) : 0xFFFFFFFFu;
+                    if (vdst < 104 && vi != 0xFFFFFFFFu && vs1 >= 128 && vs1 <= 192 &&
+                        w.wl_slot.count(vi) && w.wl_slot[vi].count(vs1 - 128)) {
+                        w.cur[vdst] = w.wl_slot[vi][vs1 - 128];
+                        w.svec_sgpr.erase(vdst); w.vector_mask_sgpr.erase(vdst); w.saved_exec.erase(vdst);
+                    } else if (w.emit && vdst < 104) {
+                        w.svec_sgpr.insert(vdst); w.used_svec.insert(vdst);
+                        w.vector_mask_sgpr.erase(vdst); w.saved_exec.erase(vdst);
+                        w.line("sv" + std::to_string(vdst) + " = " + w.vsrc(s0, inst1) + ";");
+                    }
+                } else if (w.emit) {
+                    const std::string a = (op == 0x20 || op == 0x21) ? w.vsrc(s0, 0) : w.vsrc(s0, inst1);
+                    const std::string lit = std::to_string(inst1) + "u";
+                    const std::string e = vop2_expr(op, a, w.vreg(vs1), w.vreg(vdst), lit, w.mask_src(106));
+                    if (e.empty()) { w.fail = "VOP2 op " + std::to_string(op); return false; }
+                    w.vset(vdst, e);
                 }
             }
         } else {
