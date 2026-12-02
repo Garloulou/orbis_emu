@@ -1094,11 +1094,14 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
               auto_index ? 1 : 0);
 
     // Vérifier si le Render Target actif est l'un des Display Buffers enregistrés
+    const uint32_t cb0_fmt = (m_state.context_regs[CTX_CB_COLOR0_INFO] >> 2) & 0x1FU;
     bool is_disp = false;
-    for (int b = 0; b < m_display_buffer_count; ++b) {
-        if (reinterpret_cast<uint64_t>(m_display_buffers[b]) == cb0_base) {
-            is_disp = true;
-            break;
+    if (cb0_fmt != 0) {
+        for (int b = 0; b < m_display_buffer_count; ++b) {
+            if (reinterpret_cast<uint64_t>(m_display_buffers[b]) == cb0_base) {
+                is_disp = true;
+                break;
+            }
         }
     }
     const bool use_d3d = active_render_backend().is_initialized();
@@ -1160,8 +1163,26 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
             } else {
                 s_rt_dims.emplace(cb0_base, std::make_pair(rt_w, rt_h));
             }
-            active_render_backend().set_render_target_format(m_state.context_regs[CTX_CB_COLOR0_INFO]);
-            active_render_backend().set_render_target(cb0_base, rt_w, rt_h);
+            uint64_t mrt_bases[4]{};
+            uint32_t mrt_infos[4]{};
+            uint32_t mrt_cnt = 0;
+            const uint32_t col_fmt_reg = m_state.context_regs[0x1C5];
+            for (uint32_t r = 0; r < 4; ++r) {
+                const uint64_t rb = static_cast<uint64_t>(m_state.context_regs[CTX_CB_COLOR0_BASE + r * 15]) << 8;
+                const uint32_t ri = m_state.context_regs[CTX_CB_COLOR0_INFO + r * 15];
+                const uint32_t rf = (ri >> 2) & 0x1FU;
+                const uint32_t cf = (col_fmt_reg >> (r * 4)) & 0xFU;
+                if (rb == 0 || rf == 0 || (r > 0 && cf == 0)) break;
+                mrt_bases[mrt_cnt] = rb;
+                mrt_infos[mrt_cnt] = ri;
+                ++mrt_cnt;
+            }
+            if (mrt_cnt > 0) {
+                active_render_backend().set_render_targets(mrt_bases, mrt_infos, mrt_cnt, rt_w, rt_h);
+            } else {
+                active_render_backend().set_render_target_format(m_state.context_regs[CTX_CB_COLOR0_INFO]);
+                active_render_backend().set_render_target(cb0_base, rt_w, rt_h);
+            }
             uint64_t db_z_base = (static_cast<uint64_t>(m_state.context_regs[CTX_DB_Z_READ_BASE]) << 8) |
                                  (static_cast<uint64_t>(m_state.context_regs[0x013] & 0xFFU) << 40);
             if (db_z_base == 0) {
@@ -1437,7 +1458,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 uint32_t zf = (dctl >> 4) & 0x7U;
                 float cz = (zf == 6 || zf == 4) ? 0.0f : 1.0f;
                 if (is_disp) active_render_backend().clear(0.08f, 0.11f, 0.16f, 1.0f, cz);
-                else         active_render_backend().clear(0.0f, 0.0f, 0.0f, 1.0f, cz);
+                else         active_render_backend().clear(0.0f, 0.0f, 0.0f, 0.0f, cz);
             } else {
                 const uint32_t clear_rgba = 0xFF281C14U;
                 std::fill_n(fb, 1920ULL * 1080ULL, clear_rgba);
@@ -2022,7 +2043,8 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 for (int k = 0; k < 16; ++k) vs_ud[k] = m_state.sh_regs[SH_SPI_SHADER_USER_DATA_VS0 + k];
                 static thread_local std::vector<uint32_t> s_vs_slots;
                 const GcnVsProgram* vs_prog = gcn_get_vs_program(vs_pc, vcfg, vs_ud);
-                if (vs_prog && vs_prog->ok && gcn_vs_eval_scalars(*vs_prog, vs_pc, vs_ud, s_vs_slots)) {
+                const bool eval_ok = (vs_prog && vs_prog->ok) ? gcn_vs_eval_scalars(*vs_prog, vs_pc, vs_ud, s_vs_slots) : false;
+                if (vs_prog && vs_prog->ok && eval_ok) {
                     uint32_t vs_bufs[GCN_VS_MAX_BUFS][4]{};
                     const uint32_t nbuf = static_cast<uint32_t>(std::min<size_t>(vs_prog->bufs.size(), GCN_VS_MAX_BUFS));
                     for (uint32_t b = 0; b < nbuf; ++b) {
@@ -2056,6 +2078,19 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                         ++s_rstats.draws_submitted;
                         s_rstats.verts_submitted += static_cast<uint64_t>(idx_cnt) * inst_count;
                         return;
+                    }
+                    if (std::getenv("ORBIS_GCN_DEBUG")) {
+                        static std::unordered_set<uint64_t> s_logged_fb;
+                        if (s_logged_fb.insert(vs_pc).second) {
+                            LOG_INFO(GPU, "GCN_VS_FALLBACK @0x%llX: draw_gcn_gpu_vs returned false (nbuf=%u)", static_cast<unsigned long long>(vs_pc), nbuf);
+                        }
+                    }
+                } else if (vs_prog && vs_prog->ok && !eval_ok) {
+                    if (std::getenv("ORBIS_GCN_DEBUG")) {
+                        static std::unordered_set<uint64_t> s_logged_ev;
+                        if (s_logged_ev.insert(vs_pc).second) {
+                            LOG_INFO(GPU, "GCN_VS_FALLBACK @0x%llX: gcn_vs_eval_scalars returned false", static_cast<unsigned long long>(vs_pc));
+                        }
                     }
                 } else if (vs_prog && !vs_prog->ok) {
                     static const bool s_vs_dbg = std::getenv("ORBIS_GCN_DEBUG") != nullptr;

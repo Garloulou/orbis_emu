@@ -248,7 +248,7 @@ static std::string cmp_expr(uint32_t op, const std::string& a, const std::string
 }
 
 static std::string vop2_expr(uint32_t op, const std::string& a, const std::string& b, const std::string& dst,
-                             const std::string& mask, std::string& out_vcc) {
+                             const std::string& mask, const std::string& lit_k, std::string& out_vcc) {
     out_vcc.clear();
     const std::string fa = "asfloat(" + a + ")", fb = "asfloat(" + b + ")", fd = "asfloat(" + dst + ")";
     const std::string ia = "asint(" + a + ")",   ib = "asint(" + b + ")";
@@ -258,27 +258,30 @@ static std::string vop2_expr(uint32_t op, const std::string& a, const std::strin
         case 0x03: return U(fa + " + " + fb);
         case 0x04: return U(fa + " - " + fb);
         case 0x05: return U(fb + " - " + fa);
-        case 0x06: return U("((" + fa + " == 0.0f || " + fb + " == 0.0f) ? 0.0f : (" + fa + " * " + fb + "))");
-        case 0x07: return U("(" + fa + " * " + fb + ")");
-        case 0x0A: return U("min(" + fa + ", " + fb + ")");
-        case 0x0B: return U("max(" + fa + ", " + fb + ")");
-        case 0x0E: return "asuint(min(" + ia + ", " + ib + "))";
-        case 0x0F: return "asuint(max(" + ia + ", " + ib + "))";
-        case 0x10: return "min(" + a + ", " + b + ")";
-        case 0x11: return "max(" + a + ", " + b + ")";
-        case 0x12: return "(((" + a + ") & 31u) == 0u ? " + b + " : (" + b + " >> ((" + a + ") & 31u)))";
-        case 0x13: return "((" + a + ") << ((" + b + ") & 31u))";
-        case 0x14: return "(((" + b + ") & 31u) == 0u ? " + a + " : (" + a + " >> ((" + b + ") & 31u)))";
-        case 0x15: return "asuint(" + ia + " >> ((" + b + ") & 31u))";
-        case 0x16: return "(((" + a + ") & 31u) == 0u ? " + b + " : asuint(" + ib + " >> ((" + a + ") & 31u)))";
-        case 0x17: return "((" + b + ") << ((" + a + ") & 31u))";
-        case 0x18: return "(" + a + " & " + b + ")";
-        case 0x19: return "(" + a + " | " + b + ")";
-        case 0x1A: return "(" + a + " ^ " + b + ")";
-        case 0x1B: return U(fa + " * " + fb + " + " + fd);
-        case 0x1C: return U("((" + fa + " == 0.0f || " + fb + " == 0.0f) ? " + fd + " : (" + fa + " * " + fb + " + " + fd + "))");
-        case 0x20: return U(fa + " * " + fb + " + " + fd);
-        case 0x21: return U(fa + " * " + fb + " + " + fd);
+        case 0x06: return U("((" + fa + " == 0.0f || " + fb + " == 0.0f) ? " + fd + " : (" + fa + " * " + fb + " + " + fd + "))");
+        case 0x07: return U("((" + fa + " == 0.0f || " + fb + " == 0.0f) ? 0.0f : (" + fa + " * " + fb + "))");
+        case 0x08: return U("(" + fa + " * " + fb + ")");
+        case 0x09: return "asuint(((asint(" + a + ") << 8) >> 8) * ((asint(" + b + ") << 8) >> 8))";
+        case 0x0B: return "((" + a + " & 0xFFFFFFu) * (" + b + " & 0xFFFFFFu))";
+        case 0x0D: case 0x0F: return U("min(" + fa + ", " + fb + ")");
+        case 0x0E: case 0x10: return U("max(" + fa + ", " + fb + ")");
+        case 0x11: return "asuint(min(" + ia + ", " + ib + "))";
+        case 0x12: return "asuint(max(" + ia + ", " + ib + "))";
+        case 0x13: return "min(" + a + ", " + b + ")";
+        case 0x14: return "max(" + a + ", " + b + ")";
+        case 0x15: return "(((" + b + ") & 31u) == 0u ? " + a + " : (" + a + " >> ((" + b + ") & 31u)))";
+        case 0x16: return "(((" + a + ") & 31u) == 0u ? " + b + " : (" + b + " >> ((" + a + ") & 31u)))";
+        case 0x17: return "asuint(" + ia + " >> ((" + b + ") & 31u))";
+        case 0x18: return "(((" + a + ") & 31u) == 0u ? " + b + " : asuint(" + ib + " >> ((" + a + ") & 31u)))";
+        case 0x19: return "((" + a + ") << ((" + b + ") & 31u))";
+        case 0x1A: return "((" + b + ") << ((" + a + ") & 31u))";
+        case 0x1B: return "(" + a + " & " + b + ")";
+        case 0x1C: return "(" + a + " | " + b + ")";
+        case 0x1D: return "(" + a + " ^ " + b + ")";
+        case 0x1E: return "(((1u << (" + a + " & 31u)) - 1u) << (" + b + " & 31u))";
+        case 0x1F: return U(fa + " * " + fb + " + " + fd);
+        case 0x20: return U(fa + " * asfloat(" + lit_k + ") + " + fb);
+        case 0x21: return U(fa + " * " + fb + " + asfloat(" + lit_k + ")");
         case 0x25: out_vcc = "((" + a + " + " + b + ") < " + a + ")"; return "(" + a + " + " + b + ")";
         case 0x26: out_vcc = "(" + a + " < " + b + ")"; return "(" + a + " - " + b + ")";
         case 0x27: out_vcc = "(" + b + " < " + a + ")"; return "(" + b + " - " + a + ")";
@@ -287,8 +290,7 @@ static std::string vop2_expr(uint32_t op, const std::string& a, const std::strin
             return "(" + a + " + " + b + " + " + c + ")";
         }
         case 0x2B: return U("ldexp(" + fa + ", asint(" + b + "))");
-        case 0x2C: return "(f32tof16(" + fa + ") | (f32tof16(" + fb + ") << 16))";
-        case 0x2D: return "((" + a + ") * (" + b + "))";
+        case 0x2F: return "(f32tof16(" + fa + ") | (f32tof16(" + fb + ") << 16))";
         default: return "";
     }
 }
@@ -300,27 +302,33 @@ static std::string vop1_expr(uint32_t op, const std::string& a) {
         case 0x01: return a;
         case 0x05: return U("float(asint(" + a + "))");
         case 0x06: return U("float(" + a + ")");
-        case 0x07: return "asuint(int(trunc(" + fa + ")))";
-        case 0x08: return "uint(trunc(max(0.0f, " + fa + ")))";
+        case 0x07: return "uint(max(" + fa + ", 0.0f))";
+        case 0x08: return "asuint(int(" + fa + "))";
+        case 0x0A: return "f32tof16(" + fa + ")";
         case 0x0B: return U("f16tof32(" + a + " & 0xFFFFu)");
         case 0x0C: return "(f32tof16(" + fa + ") & 0xFFFFu)";
-        case 0x1E: return U("frac(" + fa + ")");
-        case 0x1F: return U("trunc(" + fa + ")");
-        case 0x20: return U("round(" + fa + ")");
-        case 0x21: return U("round(" + fa + ")");
-        case 0x22: return U("floor(" + fa + ")");
-        case 0x23: return U("ceil(" + fa + ")");
-        case 0x24: return U("exp2(" + fa + ")");
+        case 0x0D: return "asuint(int(floor(" + fa + ")))";
+        case 0x0E: return U("float(asint(" + a + " << 28) >> 28) / 16.0f");
+        case 0x11: return U("float(" + a + " & 0xFFu)");
+        case 0x12: return U("float((" + a + " >> 8) & 0xFFu)");
+        case 0x13: return U("float((" + a + " >> 16) & 0xFFu)");
+        case 0x14: return U("float(" + a + " >> 24)");
+        case 0x20: return U("frac(" + fa + ")");
+        case 0x21: return U("trunc(" + fa + ")");
+        case 0x22: return U("ceil(" + fa + ")");
+        case 0x23: return U("round(" + fa + ")");
+        case 0x24: return U("floor(" + fa + ")");
         case 0x25: return U("exp2(" + fa + ")");
-        case 0x26: return U("log2(" + fa + ")");
-        case 0x27: return U("log2(" + fa + ")");
-        case 0x28: case 0x29: return U("rcp(" + fa + ")");
-        case 0x2A: case 0x2B: return U("rsqrt(" + fa + ")");
-        case 0x2C: return U("sqrt(" + fa + ")");
-        case 0x2D: return U("sin(" + fa + " * 6.2831853f)");
-        case 0x2E: return U("cos(" + fa + " * 6.2831853f)");
-        case 0x2F: return "(" + a + " ^ 0xFFFFFFFFu)";
-        case 0x33: return "countbits(" + a + ")";
+        case 0x26: case 0x27: return U("log2(" + fa + ")");
+        case 0x28: case 0x29: case 0x2A: case 0x2B: return U("(" + fa + " != 0.0f ? 1.0f / " + fa + " : 3.4e38f)");
+        case 0x2C: case 0x2D: case 0x2E: return U("rsqrt(" + fa + ")");
+        case 0x33: return U("sqrt(" + fa + ")");
+        case 0x35: return U("sin(" + fa + " * 6.2831853f)");
+        case 0x36: return U("cos(" + fa + " * 6.2831853f)");
+        case 0x37: return "(~" + a + ")";
+        case 0x38: return "reversebits(" + a + ")";
+        case 0x39: return "(" + a + " == 0u ? 0xFFFFFFFFu : 31u - firstbithigh(" + a + "))";
+        case 0x3A: return "firstbitlow(" + a + ")";
         default: return "";
     }
 }
@@ -365,7 +373,7 @@ static bool vs_step(VsWalker& w, uint64_t& pc) {
         const uint32_t op = (inst >> 25) & 0x3FU;
         std::string vcc;
         const std::string mask = (op == 0x00 || op == 0x28) ? w.mask_src(106, lit) : "";
-        const std::string expr = vop2_expr(op, w.ssrc(s0, lit), w.V(vs1), w.V(vd), mask, vcc);
+        const std::string expr = vop2_expr(op, w.ssrc(s0, lit), w.V(vs1), w.V(vd), mask, std::to_string(lit) + "u", vcc);
         if (expr.empty()) { w.fail = "VOP2 op=" + std::to_string(op); return false; }
         w.assign_v(vd, expr);
         if (!vcc.empty()) {
@@ -628,7 +636,7 @@ static bool vs_step(VsWalker& w, uint64_t& pc) {
 
     // --- SMRD ---
     if (((inst >> 27) & 0x1FU) == 0x18U) {
-        const uint32_t op = (inst >> 22) & 0x1FU, sd = (inst >> 15) & 0x7FU, sbase = ((inst >> 8) & 0x3FU) << 1;
+        const uint32_t op = (inst >> 22) & 0x1FU, sd = (inst >> 15) & 0x7FU, sbase = ((inst >> 9) & 0x3FU) << 1;
         const bool imm = ((inst >> 8) & 1U) != 0;
         const uint32_t off_raw = inst & 0xFFU;
         const uint32_t cnt = (op == 0 || op == 8) ? 1u : (op == 1 || op == 9) ? 2u : (op == 2 || op == 10) ? 4u : (op == 3 || op == 11) ? 8u : 16u;
@@ -709,7 +717,7 @@ static bool vs_step(VsWalker& w, uint64_t& pc) {
             const uint32_t v2op = op - 0x100U;
             std::string vcc;
             const std::string mask = (v2op == 0x00 || v2op == 0x28) ? w.mask_src(src2, 0) : "";
-            const std::string e = vop2_expr(v2op, mod(w.ssrc(src0, 0), 0), mod(w.ssrc(src1, 0), 1), w.V(vd), mask, vcc);
+            const std::string e = vop2_expr(v2op, mod(w.ssrc(src0, 0), 0), mod(w.ssrc(src1, 0), 1), w.V(vd), mask, "0u", vcc);
             if (e.empty()) { w.fail = "VOP3 vop2=" + std::to_string(v2op); return false; }
             w.assign_v(vd, fin(e));
             pc += 8; return true;
@@ -744,6 +752,7 @@ static bool vs_step(VsWalker& w, uint64_t& pc) {
             case 0x151: e = "((" + a + " & " + b + ") | (" + c + " & ~" + b + "))"; break;
             case 0x152: e = "(((" + b + ") == 0u) ? 0u : ((" + a + " >> (" + b + " & 31u)) & ((1u << (" + c + " & 31u)) - 1u)))"; break;
             case 0x156: e = "asuint(" + fa + " * " + fb + " + " + fc + ")"; break;
+            case 0x157: e = "asuint(max(min(" + fa + ", " + fb + "), min(max(" + fa + ", " + fb + "), " + fc + ")))"; break;
             case 0x159: e = "((" + a + ") + (" + b + ") + (" + c + "))"; break;
             case 0x15A: e = "asuint(clamp(" + fa + ", min(" + fb + ", " + fc + "), max(" + fb + ", " + fc + ")))"; break;
             case 0x168: e = "(((" + a + ") * (" + b + ")) + (" + c + "))"; break;
@@ -927,8 +936,8 @@ static GcnVsProgram translate_vs(uint64_t pc, const GcnVsConfig& cfg, const uint
         out << "ByteAddressBuffer VB" << i << " : register(t" << i << ");\n";
     }
     out << "struct VSOut {\n    float4 pos : SV_Position;\n";
-    for (uint32_t i = 0; i < cfg.num_ps_attrs && i < GCN_VS_MAX_ATTRS; ++i) {
-        const char* interp = ((cfg.ps_attr_cntl[i] >> 10) & 1u) ? "nointerpolation " : "";
+    for (uint32_t i = 0; i < GCN_VS_MAX_ATTRS; ++i) {
+        const char* interp = (i < cfg.num_ps_attrs && ((cfg.ps_attr_cntl[i] >> 10) & 1u)) ? "nointerpolation " : "";
         out << "    " << interp << "float4 a" << i << " : ATTR" << i << ";\n";
     }
     out << "};\n";
@@ -988,7 +997,11 @@ static GcnVsProgram translate_vs(uint64_t pc, const GcnVsConfig& cfg, const uint
     out << w.body.str();
     if (cfg.gl_clip_z) out << "    out_pos.z = (out_pos.z + out_pos.w) * 0.5f;\n";
     out << "    OUT.pos = out_pos;\n";
-    for (uint32_t n = 0; n < cfg.num_ps_attrs && n < GCN_VS_MAX_ATTRS; ++n) {
+    for (uint32_t n = 0; n < GCN_VS_MAX_ATTRS; ++n) {
+        if (n >= cfg.num_ps_attrs) {
+            out << "    OUT.a" << n << " = float4(0.0f, 0.0f, 0.0f, 1.0f);\n";
+            continue;
+        }
         const uint32_t cntl = cfg.ps_attr_cntl[n];
         const uint32_t off = cntl & 0x3Fu;
         if (off & 0x20u) {
