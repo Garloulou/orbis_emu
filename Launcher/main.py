@@ -1167,11 +1167,11 @@ class OrbisApp:
             env.pop("ORBIS_LOG_PM4", None)
         for cfg_k, env_k in (("debug_gcn", "ORBIS_GCN_DEBUG"), ("debug_3d", "ORBIS_LOG_3D"),
                              ("debug_tex", "ORBIS_LOG_TEX"), ("debug_d3d12", "ORBIS_D3D12_DEBUG")):
-            if _pick(cfg_k, self.cfg.get(cfg_k, False)):
+            if _pick(cfg_k, self.cfg[cfg_k]):
                 env[env_k] = "1"
             else:
                 env.pop(env_k, None)
-        df = str(self.cfg.get("dump_frame", "") or "").strip()
+        df = str(self.cfg["dump_frame"] or "").strip()
         if df.isdigit() and int(df) > 0:
             dump_dir = self.cfg.storage("logs_dir")
             dump_dir.mkdir(parents=True, exist_ok=True)
@@ -1778,7 +1778,7 @@ class OrbisApp:
         df_row.pack(fill=tk.X, padx=14, pady=(6, 4))
         ctk.CTkLabel(df_row, text="Dump frame & RT (ORBIS_DUMP_FRAME / RT) :", text_color=self.FG,
                      font=ctk.CTkFont("Segoe UI", 12, "bold")).pack(side=tk.LEFT)
-        self.dump_frame_var = tk.StringVar(value=str(self.cfg.get("dump_frame", "")))
+        self.dump_frame_var = tk.StringVar(value=str(self.cfg["dump_frame"]))
         df_entry = ctk.CTkEntry(df_row, textvariable=self.dump_frame_var, width=90,
                                 placeholder_text="ex: 120", fg_color=self.BG, border_color=self.BORDER)
         df_entry.pack(side=tk.LEFT, padx=(10, 8))
