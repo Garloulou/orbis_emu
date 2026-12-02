@@ -97,14 +97,19 @@ static int SYSV_ABI hle_sceAudioOutOutput(int32_t handle, const void* ptr) {
     int slot = handle - 0x300;
     if (slot < 0 || slot >= MAX_AUDIO_PORTS) return -1;
     AudioPort& p = g_audio_ports[slot];
-    std::lock_guard<std::mutex> lk(p.mtx);
+    std::unique_lock<std::mutex> lk(p.mtx);
     if (!p.active) return -1;
     if (!ptr) return 0;
 
 #ifdef _WIN32
     if (!p.hwo) {
         uint32_t ms = std::max(1U, (p.grain * 1000U) / p.freq);
-        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        {
+            ScopedWaitGuard wg([]() {});
+            std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        }
+        lk.unlock();
+        if (has_pending_exception()) deliver_pending_exception_on_current_thread();
         restore_current_tcb_fs();
         return 0;
     }
@@ -112,9 +117,12 @@ static int SYSV_ABI hle_sceAudioOutOutput(int32_t handle, const void* ptr) {
     int bi = p.next_buf;
     WAVEHDR& hdr = p.hdrs[bi];
     int waited = 0;
-    while ((hdr.dwFlags & WHDR_INQUEUE) && waited < 100) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        ++waited;
+    {
+        ScopedWaitGuard wg([]() {});
+        while ((hdr.dwFlags & WHDR_INQUEUE) && waited < 100 && !has_pending_exception()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            ++waited;
+        }
     }
     if (hdr.dwFlags & WHDR_PREPARED) {
         waveOutUnprepareHeader(p.hwo, &hdr, sizeof(WAVEHDR));
@@ -170,8 +178,13 @@ static int SYSV_ABI hle_sceAudioOutOutput(int32_t handle, const void* ptr) {
     p.next_buf = (bi + 1) % AudioPort::NUM_BUFS;
 #else
     uint32_t ms = std::max(1U, (p.grain * 1000U) / p.freq);
-    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    {
+        ScopedWaitGuard wg([]() {});
+        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    }
 #endif
+    lk.unlock();
+    if (has_pending_exception()) deliver_pending_exception_on_current_thread();
     restore_current_tcb_fs();
     return 0;
 }
@@ -359,14 +372,49 @@ static int SYSV_ABI hle_sceAudio3dObjectSetAttributes(uint32_t port, uint32_t ob
     return (num && !attrs) ? static_cast<int>(0x80EA0003) : 0;
 }
 
-// Micro : aucun peripherique d'entree audio
-static constexpr int AUDIO_IN_ERR_NOT_OPENED = static_cast<int>(0x80260109);
+// Micro virtuel silencieux : evite les blocages/erreurs des jeux qui ouvrent un port d'entree audio
+struct AudioInPort {
+    bool     open = false;
+    uint32_t len  = 256;
+    uint32_t bytes_per_sample = 2;
+};
+static std::mutex g_audio_in_mutex;
+static AudioInPort g_audio_in_ports[4];
+
 static int SYSV_ABI hle_sceAudioInOpen(int32_t userId, uint32_t type, uint32_t index, uint32_t len, uint32_t freq, uint32_t param) {
-    (void)userId; (void)type; (void)index; (void)len; (void)freq; (void)param;
-    return AUDIO_IN_ERR_NOT_OPENED;
+    (void)userId; (void)index; (void)freq; (void)param;
+    std::lock_guard<std::mutex> lock(g_audio_in_mutex);
+    for (int i = 0; i < 4; ++i) {
+        if (!g_audio_in_ports[i].open) {
+            g_audio_in_ports[i].open = true;
+            g_audio_in_ports[i].len  = len ? len : 256;
+            g_audio_in_ports[i].bytes_per_sample = (type == 1) ? 4u : 2u;
+            return i + 1;
+        }
+    }
+    return static_cast<int>(0x80260102); // SCE_AUDIO_IN_ERROR_PORT_FULL
 }
-static int SYSV_ABI hle_sceAudioInClose(int32_t handle) { (void)handle; return AUDIO_IN_ERR_NOT_OPENED; }
-static int SYSV_ABI hle_sceAudioInInput(int32_t handle, void* dest) { (void)handle; (void)dest; return AUDIO_IN_ERR_NOT_OPENED; }
+static int SYSV_ABI hle_sceAudioInClose(int32_t handle) {
+    std::lock_guard<std::mutex> lock(g_audio_in_mutex);
+    if (handle >= 1 && handle <= 4 && g_audio_in_ports[handle - 1].open) {
+        g_audio_in_ports[handle - 1].open = false;
+        return 0;
+    }
+    return static_cast<int>(0x80260109);
+}
+static int SYSV_ABI hle_sceAudioInInput(int32_t handle, void* dest) {
+    uint32_t bytes = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_audio_in_mutex);
+        if (handle < 1 || handle > 4 || !g_audio_in_ports[handle - 1].open) {
+            return static_cast<int>(0x80260109);
+        }
+        bytes = g_audio_in_ports[handle - 1].len * g_audio_in_ports[handle - 1].bytes_per_sample;
+    }
+    if (dest && bytes > 0) std::memset(dest, 0, bytes);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    return 0;
+}
 
 // AJM : contexte, modules (codecs) enregistres, lots
 static std::atomic<uint32_t> g_ajm_next_ctx{1};

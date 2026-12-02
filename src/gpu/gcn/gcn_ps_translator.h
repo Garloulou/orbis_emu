@@ -30,6 +30,7 @@ struct GcnPsTexBinding {
     int ts_slot[8];            // slots scalaires du T# (descripteur de texture)
     int ss_slot[4];            // slots scalaires du S# (sampler), -1 si absent
     bool is_load = false;      // IMAGE_LOAD (coordonnees entieres)
+    bool is_array = false;     // da=1 : Texture2DArray
 };
 
 struct GcnPsProgram {
@@ -46,7 +47,7 @@ struct GcnPsProgram {
 
 static constexpr uint32_t GCN_PS_MAX_SLOTS = 512;
 static constexpr uint32_t GCN_PS_MAX_TEX   = 8;
-static constexpr uint32_t GCN_PS_MAX_ATTRS = 8;
+static constexpr uint32_t GCN_PS_MAX_ATTRS = 16;
 
 // Traduit (avec cache) le PS a l'adresse pc pour une configuration donnee.
 const GcnPsProgram* gcn_get_ps_program(uint64_t pc, const GcnPsConfig& cfg, const uint32_t user_data[16]);

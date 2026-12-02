@@ -790,7 +790,7 @@ bool VirtualMemoryManager::reserve_virtual_range(uintptr_t* in_out_addr, size_t 
             }
         }
     }
-    if (!ptr && align > 65536u) {
+    if (!ptr) {
         uintptr_t cursor = m_next_aligned_probe;
         bool wrapped_once = false;
         for (int tries = 0; tries < 256 && !ptr; ++tries) {
@@ -936,6 +936,27 @@ bool VirtualMemoryManager::protect(void* addr, size_t size, MemoryProtection pro
             }
 #endif
             it->protection = to_ps4_prot(prot);
+        } else if (it->is_reserved && prot != MemoryProtection::None) {
+            // La plage etait simplement reservee (PROT_NONE / MEM_RESERVE) : mprotect() avec droits
+            // d'acces doit commettre les pages sous Windows pour eviter les ACCESS_VIOLATION (ex: IL2CPP/GC).
+            size_t seg_size = it->end - it->start;
+#ifdef _WIN32
+            bool committed_ok = VirtualAlloc(reinterpret_cast<LPVOID>(it->start), seg_size,
+                                             MEM_COMMIT, translate_protection_win32(prot)) != nullptr;
+#else
+            bool committed_ok = mprotect(reinterpret_cast<void*>(it->start), seg_size,
+                                         translate_protection_posix(prot)) == 0;
+#endif
+            if (!committed_ok) {
+                ok = false;
+            } else {
+                if (it->is_flexible && !it->is_committed) {
+                    m_flexible_used += seg_size;
+                }
+                it->is_committed = true;
+                it->is_reserved  = false;
+                it->protection   = to_ps4_prot(prot);
+            }
         }
 
         cursor = it->end;
@@ -1233,17 +1254,17 @@ bool VirtualMemoryManager::query_virtual(uintptr_t addr, int flags, SceKernelVir
     auto it = std::upper_bound(m_regions.begin(), m_regions.end(), addr,
         [](uintptr_t a, const VirtualRegion& r) { return a < r.start; });
 
-    // 1. Vérifie d'abord la région contenant addr (valide pour exact et FIND_NEXT)
+    // 1. Vérifie d'abord la région contenant addr (valide pour exact et FIND_NEXT, y compris reservee)
     if (it != m_regions.begin()) {
         auto prev = std::prev(it);
-        if (addr >= prev->start && addr < prev->end && !prev->is_reserved && prev->is_committed) {
+        if (addr >= prev->start && addr < prev->end && (prev->is_committed || prev->is_reserved)) {
             found = &(*prev);
         }
     }
 
-    // 2. Si FIND_NEXT (bit 0) et aucune région mappée ne contient addr, cherche la suivante commitee
+    // 2. Si FIND_NEXT (bit 0) et aucune région suivie ne contient addr, cherche la suivante
     if (!found && (flags & 1)) {
-        while (it != m_regions.end() && (it->is_reserved || !it->is_committed)) {
+        while (it != m_regions.end() && !it->is_committed && !it->is_reserved) {
             ++it;
         }
         if (it != m_regions.end()) {

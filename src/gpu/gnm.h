@@ -40,6 +40,7 @@ enum Pm4Opcode : uint8_t {
     IT_EVENT_WRITE              = 0x46,
     IT_EVENT_WRITE_EOP          = 0x47,
     IT_DMA_DATA                 = 0x50,
+    IT_SET_CONFIG_REG           = 0x68,
     IT_SET_CONTEXT_REG          = 0x69,
     IT_SET_SH_REG               = 0x76,
     IT_SET_UCONFIG_REG          = 0x79,

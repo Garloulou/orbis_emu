@@ -62,8 +62,8 @@ class VirtualMemoryManager {
 public:
     static constexpr size_t    PAGE_SIZE             = 4096;
     static constexpr size_t    PS4_PAGE_SIZE         = 16384;
-    static constexpr uint64_t  TOTAL_DIRECT_MEMORY   = 6ULL * 1024 * 1024 * 1024; // 6 Go PS4
-    static constexpr uint64_t  TOTAL_FLEXIBLE_MEMORY = 2ULL * 1024 * 1024 * 1024; // 2 Go PS4 (extensible)
+    static constexpr uint64_t  TOTAL_DIRECT_MEMORY   = 6ULL * 1024 * 1024 * 1024; // 6 Go (limite Windows commit)
+    static constexpr uint64_t  TOTAL_FLEXIBLE_MEMORY = 4ULL * 1024 * 1024 * 1024; // 4 Go (extensible)
     static constexpr uintptr_t PS4_USER_ADDR_MIN     = 0x0000000000400000ULL;
     static constexpr uintptr_t PS4_USER_ADDR_MAX     = 0x00007FFFFFFFFFFFULL;
     static constexpr uintptr_t PROBE_RANGE_START     = 0x0000001000000000ULL;

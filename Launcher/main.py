@@ -377,6 +377,11 @@ class Config:
         "debug_hle": False,
         "debug_wait": False,
         "debug_pm4": False,
+        "debug_gcn": False,
+        "debug_3d": False,
+        "debug_tex": False,
+        "debug_d3d12": False,
+        "dump_frame": "",
         "view": "grid",
         "first_run_done": False,
         "extra_pkgs": [],
@@ -899,6 +904,10 @@ class OrbisApp:
             ("debug_hle", "Debug HLE (ORBIS_LOG_HLE)", "Journalise les appels HLE / VFS / SaveData."),
             ("debug_wait", "Debug attentes (ORBIS_TRACE_WAIT)", "Trace les attentes et blocages."),
             ("debug_pm4", "Debug PM4 GPU (ORBIS_LOG_PM4)", "Trace les paquets PM4 dans pm4.log."),
+            ("debug_gcn", "Debug shaders GCN (ORBIS_GCN_DEBUG)", "Exporte HLSL (debug/fail/all) et infos draw."),
+            ("debug_3d", "Stats rendu 3D (ORBIS_LOG_3D)", "Affiche RENDER_STATS et profilage à chaque frame."),
+            ("debug_tex", "Debug textures (ORBIS_LOG_TEX)", "Journalise le décodage et re-hachage des T#."),
+            ("debug_d3d12", "Couche debug D3D12 (ORBIS_D3D12_DEBUG)", "Active la validation Direct3D 12."),
         )
         for key, label, hint in gen_items:
             row = ctk.CTkFrame(tab_gen, fg_color="transparent")
@@ -1156,6 +1165,23 @@ class OrbisApp:
             env["ORBIS_LOG_PM4"] = "trace"
         else:
             env.pop("ORBIS_LOG_PM4", None)
+        for cfg_k, env_k in (("debug_gcn", "ORBIS_GCN_DEBUG"), ("debug_3d", "ORBIS_LOG_3D"),
+                             ("debug_tex", "ORBIS_LOG_TEX"), ("debug_d3d12", "ORBIS_D3D12_DEBUG")):
+            if _pick(cfg_k, self.cfg[cfg_k]):
+                env[env_k] = "1"
+            else:
+                env.pop(env_k, None)
+        df = str(self.cfg["dump_frame"] or "").strip()
+        if df.isdigit() and int(df) > 0:
+            dump_dir = self.cfg.storage("logs_dir")
+            dump_dir.mkdir(parents=True, exist_ok=True)
+            env["ORBIS_DUMP_FRAME"] = df
+            env["ORBIS_DUMP_RT"] = df
+            env["ORBIS_DUMP_DIR"] = str(dump_dir)
+            env["ORBIS_DUMP_PATH"] = str(dump_dir / f"frame_{df}.bmp")
+        else:
+            for k in ("ORBIS_DUMP_FRAME", "ORBIS_DUMP_RT", "ORBIS_DUMP_DIR", "ORBIS_DUMP_PATH"):
+                env.pop(k, None)
 
         ov = gcfg.get("sysmodule_overrides") or {}
         allow = sorted(k for k, m in ov.items() if m == "lle")
@@ -1737,13 +1763,29 @@ class OrbisApp:
                 ("save_logs", "Enregistrer les journaux de jeu", "Dans le dossier Journaux."),
                 ("debug_hle", "Debug HLE détaillé (ORBIS_LOG_HLE)", "Journalise chaque appel HLE (utile pour les chargements infinis)."),
                 ("debug_wait", "Debug attentes / blocages (ORBIS_TRACE_WAIT)", "Trace les attentes bloquantes et événements de synchro."),
-                ("debug_pm4", "Debug PM4 GPU (ORBIS_LOG_PM4)", "Trace les paquets PM4 GPU dans pm4.log.")):
+                ("debug_pm4", "Debug PM4 GPU (ORBIS_LOG_PM4)", "Trace les paquets PM4 GPU dans pm4.log."),
+                ("debug_gcn", "Debug shaders GCN (ORBIS_GCN_DEBUG)", "Exporte les shaders HLSL (debug/fail/all) et les états draw."),
+                ("debug_3d", "Stats rendu 3D / Perf (ORBIS_LOG_3D)", "Affiche RENDER_STATS et temps CPU/GPU à chaque frame."),
+                ("debug_tex", "Debug textures T# (ORBIS_LOG_TEX)", "Journalise le décodage et re-hachage des textures."),
+                ("debug_d3d12", "Validation D3D12 (ORBIS_D3D12_DEBUG)", "Active la couche de debug Direct3D 12 (plus lent).")):
             v = tk.BooleanVar(value=bool(self.cfg[key]))
             self.opt_vars[key] = v
             row = ctk.CTkFrame(opts, fg_color="transparent")
             row.pack(fill=tk.X, padx=14, pady=4)
             ctk.CTkCheckBox(row, text=text, variable=v, command=lambda k=key: self._set_opt(k)).pack(side=tk.LEFT)
             ctk.CTkLabel(row, text="  " + hint, text_color=self.FG_DIM, font=ctk.CTkFont("Segoe UI", 11)).pack(side=tk.LEFT)
+        df_row = ctk.CTkFrame(opts, fg_color="transparent")
+        df_row.pack(fill=tk.X, padx=14, pady=(6, 4))
+        ctk.CTkLabel(df_row, text="Dump frame & RT (ORBIS_DUMP_FRAME / RT) :", text_color=self.FG,
+                     font=ctk.CTkFont("Segoe UI", 12, "bold")).pack(side=tk.LEFT)
+        self.dump_frame_var = tk.StringVar(value=str(self.cfg["dump_frame"]))
+        df_entry = ctk.CTkEntry(df_row, textvariable=self.dump_frame_var, width=90,
+                                placeholder_text="ex: 120", fg_color=self.BG, border_color=self.BORDER)
+        df_entry.pack(side=tk.LEFT, padx=(10, 8))
+        df_entry.bind("<FocusOut>", lambda _e: self._save_dump_frame())
+        df_entry.bind("<Return>", lambda _e: self._save_dump_frame())
+        ctk.CTkLabel(df_row, text="Numéro de frame à capturer en BMP dans Journaux (vide = désactivé).",
+                     text_color=self.FG_DIM, font=ctk.CTkFont("Segoe UI", 11)).pack(side=tk.LEFT)
         ctk.CTkFrame(opts, fg_color="transparent", height=8).pack()
 
         info = ctk.CTkFrame(page, fg_color=self.SURFACE, corner_radius=8, border_width=1, border_color=self.BORDER)
@@ -1760,6 +1802,14 @@ class OrbisApp:
         self.cfg[key] = bool(self.opt_vars[key].get())
         if key == "sysmodules":
             self.sm_enabled.set(self.cfg[key])
+        self.cfg.save()
+
+    def _save_dump_frame(self) -> None:
+        val = self.dump_frame_var.get().strip()
+        if val and not val.isdigit():
+            val = ""
+            self.dump_frame_var.set("")
+        self.cfg["dump_frame"] = val
         self.cfg.save()
 
     def _browse_emu(self) -> None:

@@ -328,7 +328,12 @@ static int SYSV_ABI hle_pthread_equal(uintptr_t t1, uintptr_t t2) {
 static int SYSV_ABI hle_pthread_detach(uintptr_t thread) {
     std::lock_guard<std::mutex> lock(g_thread_mutex);
     auto obj = find_thread_locked(thread);
-    if (obj) obj->detached = true;
+    if (obj) {
+        obj->detached = true;
+        if (obj->finished) {
+            g_threads.erase(obj->id);
+        }
+    }
     return 0;
 }
 
@@ -382,6 +387,10 @@ static void SYSV_ABI hle_pthread_exit(void* retval) {
             obj->finished = true;
         }
         obj->cv.notify_all();
+        if (obj->detached) {
+            std::lock_guard<std::mutex> glk(g_thread_mutex);
+            g_threads.erase(obj->id);
+        }
 #ifdef _WIN32
         ExitThread(0);
 #else
@@ -395,12 +404,16 @@ static int SYSV_ABI hle_scePthreadCreate(uintptr_t* thread, const void* attr, vo
 
     bool is_detached = false;
     uint64_t affinity = 0x7F;
+    size_t stack_sz = 4 * 1024 * 1024;
     {
         std::lock_guard<std::mutex> lock(g_thread_mutex);
         auto it = attr ? g_thread_attrs.find(attr) : g_thread_attrs.end();
         if (it != g_thread_attrs.end()) {
             is_detached = (it->second.detachstate == 1);
             affinity = it->second.affinity;
+            if (it->second.stacksize > 0) {
+                stack_sz = std::max<size_t>(it->second.stacksize, 1024 * 1024);
+            }
         }
     }
 
@@ -461,13 +474,17 @@ static int SYSV_ABI hle_scePthreadCreate(uintptr_t* thread, const void* attr, vo
             obj->finished = true;
         }
         obj->cv.notify_all();
+        if (obj->detached) {
+            std::lock_guard<std::mutex> glk(g_thread_mutex);
+            g_threads.erase(obj->id);
+        }
     };
 
 #ifdef _WIN32
     using BodyFn = decltype(thread_body);
     auto* heap_fn = new BodyFn(std::move(thread_body));
     HANDLE hThread = CreateThread(
-        nullptr, 4 * 1024 * 1024,
+        nullptr, stack_sz,
         [](LPVOID p) -> DWORD {
             std::unique_ptr<BodyFn> fn(static_cast<BodyFn*>(p));
             (*fn)();

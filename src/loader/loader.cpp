@@ -34,6 +34,14 @@ static std::string canonical_mod_key(const std::string& name) {
     } else if (low.size() > 4 && low.substr(low.size() - 4) == ".prx") {
         low.resize(low.size() - 4);
     }
+    if (low.size() > 4 && low.substr(low.size() - 4) == "-prx") {
+        low.resize(low.size() - 4);
+    } else if (low.size() > 7 && low.substr(low.size() - 7) == "-module") {
+        low.resize(low.size() - 7);
+    }
+    if (low == "libscefreetypefull" || low == "libscefreetype") {
+        low = "libscefreetypeot";
+    }
     return low;
 }
 
@@ -655,6 +663,9 @@ void ElfLoader::collect_exports(LoadedModule& mod, Kernel::SyscallManager& sysca
         } else if (nid == NID_MODULE_STOP) {
             mod.module_stop_addr = vaddr;
         } else {
+            if (mod.tls_index) {
+                m_symbol_tls_index[nid] = mod.tls_index;
+            }
             syscalls.register_prx_symbol(sym_name, nid, vaddr);
         }
     }
@@ -700,18 +711,24 @@ bool ElfLoader::process_rela_table(LoadedModule& mod, uintptr_t table_addr, size
                         resolved_count++;
                     } else if (strtab) {
                         const char* sym_name = strtab + sym.st_name;
+                        const bool is_weak = (ELF64_ST_BIND(sym.st_info) == STB_WEAK);
                         bool is_resolved = false;
                         uintptr_t resolved_addr = syscalls.resolve(sym_name, &is_resolved);
-                        *reinterpret_cast<uint64_t*>(target_patch_addr) = resolved_addr;
-                        if (is_resolved) {
-                            LOG_TRACE(MODULES, "%s import %s -> 0x%llX",
-                                      mod.name.c_str(), sym_name, static_cast<unsigned long long>(resolved_addr));
+                        if (!is_resolved && is_weak) {
+                            *reinterpret_cast<uint64_t*>(target_patch_addr) = 0;
                             resolved_count++;
                         } else {
-                            OrbisLog::log_unresolved_import(mod.name.c_str(), 0, sym_name, mod.name.c_str(), rela.r_offset);
-                            LOG_WARN(IMPORTS, "Stub import %s -> %s (r_offset=0x%llX)",
-                                     mod.name.c_str(), sym_name, static_cast<unsigned long long>(rela.r_offset));
-                            unresolved_count++;
+                            *reinterpret_cast<uint64_t*>(target_patch_addr) = resolved_addr;
+                            if (is_resolved) {
+                                LOG_TRACE(MODULES, "%s import %s -> 0x%llX",
+                                          mod.name.c_str(), sym_name, static_cast<unsigned long long>(resolved_addr));
+                                resolved_count++;
+                            } else {
+                                OrbisLog::log_unresolved_import(mod.name.c_str(), 0, sym_name, mod.name.c_str(), rela.r_offset);
+                                LOG_WARN(IMPORTS, "Stub import %s -> %s (r_offset=0x%llX)",
+                                         mod.name.c_str(), sym_name, static_cast<unsigned long long>(rela.r_offset));
+                                unresolved_count++;
+                            }
                         }
                     }
                 }
@@ -727,18 +744,26 @@ bool ElfLoader::process_rela_table(LoadedModule& mod, uintptr_t table_addr, size
                         resolved_count++;
                     } else if (strtab) {
                         const char* sym_name = strtab + sym.st_name;
+                        const bool is_weak = (ELF64_ST_BIND(sym.st_info) == STB_WEAK);
                         bool is_resolved = false;
                         uintptr_t resolved_addr = syscalls.resolve(sym_name, &is_resolved);
-                        *reinterpret_cast<uint64_t*>(target_patch_addr) = resolved_addr + rela.r_addend;
-                        if (is_resolved) {
-                            LOG_TRACE(MODULES, "%s import64 %s -> 0x%llX",
-                                      mod.name.c_str(), sym_name, static_cast<unsigned long long>(resolved_addr + rela.r_addend));
+                        if (!is_resolved && is_weak) {
+                            *reinterpret_cast<uint64_t*>(target_patch_addr) = 0;
                             resolved_count++;
                         } else {
-                            OrbisLog::log_unresolved_import(mod.name.c_str(), 0, sym_name, mod.name.c_str(), rela.r_offset);
-                            LOG_WARN(IMPORTS, "Stub import64 %s -> %s (r_offset=0x%llX)",
-                                     mod.name.c_str(), sym_name, static_cast<unsigned long long>(rela.r_offset));
-                            unresolved_count++;
+                            // Ne pas ajouter r_addend sur un trampoline de stub non resolu (sinon saut hors du stub)
+                            uint64_t val = is_resolved ? (resolved_addr + rela.r_addend) : resolved_addr;
+                            *reinterpret_cast<uint64_t*>(target_patch_addr) = val;
+                            if (is_resolved) {
+                                LOG_TRACE(MODULES, "%s import64 %s -> 0x%llX",
+                                          mod.name.c_str(), sym_name, static_cast<unsigned long long>(val));
+                                resolved_count++;
+                            } else {
+                                OrbisLog::log_unresolved_import(mod.name.c_str(), 0, sym_name, mod.name.c_str(), rela.r_offset);
+                                LOG_WARN(IMPORTS, "Stub import64 %s -> %s (r_offset=0x%llX)",
+                                         mod.name.c_str(), sym_name, static_cast<unsigned long long>(rela.r_offset));
+                                unresolved_count++;
+                            }
                         }
                     }
                 }
@@ -752,7 +777,9 @@ bool ElfLoader::process_rela_table(LoadedModule& mod, uintptr_t table_addr, size
                     if (sym.st_shndx != 0) {
                         sym_addr = mod.load_bias + sym.st_value;
                     } else if (strtab) {
-                        sym_addr = syscalls.resolve(strtab + sym.st_name);
+                        bool is_resolved = false;
+                        uintptr_t addr = syscalls.resolve(strtab + sym.st_name, &is_resolved);
+                        sym_addr = (!is_resolved && ELF64_ST_BIND(sym.st_info) == STB_WEAK) ? 0 : addr;
                     }
                     int64_t val = static_cast<int64_t>(sym_addr) + rela.r_addend - static_cast<int64_t>(target_patch_addr);
                     *reinterpret_cast<int32_t*>(target_patch_addr) = static_cast<int32_t>(val);
@@ -761,7 +788,17 @@ bool ElfLoader::process_rela_table(LoadedModule& mod, uintptr_t table_addr, size
             }
 
             case R_X86_64_DTPMOD64: {
-                *reinterpret_cast<uint64_t*>(target_patch_addr) = mod.tls_index ? mod.tls_index : 1;
+                uint32_t tls_id = mod.tls_index ? mod.tls_index : 1;
+                if (symtab && sym_idx > 0 && symtab[sym_idx].st_shndx == 0 && strtab) {
+                    const char* sym_name = strtab + symtab[sym_idx].st_name;
+                    uint64_t nid = decode_ps4_b64_nid(sym_name);
+                    if (nid == 0) nid = compute_ps4_nid(sym_name);
+                    auto it_tls = m_symbol_tls_index.find(nid);
+                    if (it_tls != m_symbol_tls_index.end() && it_tls->second != 0) {
+                        tls_id = it_tls->second;
+                    }
+                }
+                *reinterpret_cast<uint64_t*>(target_patch_addr) = tls_id;
                 break;
             }
 
@@ -773,8 +810,22 @@ bool ElfLoader::process_rela_table(LoadedModule& mod, uintptr_t table_addr, size
 
             case R_X86_64_TPOFF64: {
                 uint64_t sym_val = (symtab && sym_idx > 0) ? symtab[sym_idx].st_value : 0;
-                uintptr_t aligned_sz = Kernel::VirtualMemoryManager::align_up(mod.tls_memsz, std::max<size_t>(mod.tls_align, 16));
-                *reinterpret_cast<int64_t*>(target_patch_addr) = -static_cast<int64_t>(aligned_sz) + static_cast<int64_t>(sym_val) + rela.r_addend;
+                uint32_t tls_id = mod.tls_index ? mod.tls_index : 1;
+                if (symtab && sym_idx > 0 && symtab[sym_idx].st_shndx == 0 && strtab) {
+                    const char* sym_name = strtab + symtab[sym_idx].st_name;
+                    uint64_t nid = decode_ps4_b64_nid(sym_name);
+                    if (nid == 0) nid = compute_ps4_nid(sym_name);
+                    auto it_tls = m_symbol_tls_index.find(nid);
+                    if (it_tls != m_symbol_tls_index.end() && it_tls->second != 0) {
+                        tls_id = it_tls->second;
+                    }
+                }
+                intptr_t base_off = Kernel::SyscallManager::get_tls_static_offset(tls_id);
+                if (base_off == 0 && mod.tls_memsz > 0) {
+                    uintptr_t aligned_sz = Kernel::VirtualMemoryManager::align_up(mod.tls_memsz, std::max<size_t>(mod.tls_align, 16));
+                    base_off = -static_cast<intptr_t>(aligned_sz);
+                }
+                *reinterpret_cast<int64_t*>(target_patch_addr) = static_cast<int64_t>(base_off) + static_cast<int64_t>(sym_val) + rela.r_addend;
                 break;
             }
 
@@ -856,7 +907,8 @@ void ElfLoader::run_module_initializers(LoadedModule& mod, int argc, char** argv
                   << std::dec << "\n";
     }
 
-    if (mod.preinit_array_addr && mod.preinit_array_sz >= sizeof(uintptr_t)) {
+    // ELF/OrbisOS : DT_PREINIT_ARRAY ne doit pas s'executer sur les PRX (sinon double init de libc.prx)
+    if (!mod.is_prx && mod.preinit_array_addr && mod.preinit_array_sz >= sizeof(uintptr_t)) {
         size_t cnt = mod.preinit_array_sz / sizeof(uintptr_t);
         auto* arr = reinterpret_cast<uintptr_t*>(mod.preinit_array_addr);
         for (size_t i = 0; i < cnt; ++i) {

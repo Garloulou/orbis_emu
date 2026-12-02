@@ -31,11 +31,12 @@ void restore_current_tcb_fs();
 void install_guest_debug_hooks();
 
 struct TlsModuleTemplate {
-    uint32_t  module_id  = 0;
-    uintptr_t image_addr = 0;
-    size_t    filesz     = 0;
-    size_t    memsz      = 0;
-    size_t    align      = 16;
+    uint32_t  module_id     = 0;
+    uintptr_t image_addr    = 0;
+    size_t    filesz        = 0;
+    size_t    memsz         = 0;
+    size_t    align         = 16;
+    intptr_t  static_offset = 0; // offset negatif sous %fs:0 (Variant II)
 };
 
 class SyscallManager {
@@ -62,6 +63,7 @@ public:
 
     // TLS DTV gestion
     uint32_t register_tls_module(uintptr_t image_addr, size_t filesz, size_t memsz, size_t align);
+    static intptr_t get_tls_static_offset(uint32_t mod_id);
     static void* resolve_tls_addr(uint64_t mod_id, uint64_t offset);
     static uintptr_t allocate_thread_tcb(VirtualMemoryManager& vm);
     static void free_thread_tcb(VirtualMemoryManager& vm, uintptr_t tcb_addr);

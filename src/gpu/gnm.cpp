@@ -1,6 +1,7 @@
 #include "gpu/gnm.h"
 #include "gpu/gcn/gcn_vm.h"
 #include "gpu/gcn/gcn_ps_translator.h"
+#include "gpu/gcn/gcn_vs_translator.h"
 #include "gpu/gcn/gcn_shader_compiler.h"
 #include "gpu/render_backend.h"
 #include "video/videodec.h"
@@ -425,6 +426,12 @@ void GnmProcessor::set_display_buffers(void* const* addrs, int count) {
     }
 }
 
+static struct GnmProf {
+    uint64_t cs_us = 0, cs_cnt = 0;
+    uint64_t ps_us = 0, ps_ok = 0, ps_fail = 0;
+    uint64_t d3d_us = 0;
+} g_gnm_prof;
+
 void GnmProcessor::submit_command_buffers(uint32_t count,
                                           void* const* dcb_addrs,
                                           const uint32_t* dcb_sizes,
@@ -550,6 +557,16 @@ void GnmProcessor::handle_type3(uint8_t opcode, uint32_t header, const uint32_t*
             break;
         }
 
+        case IT_SET_CONFIG_REG: {
+            if (count >= 2) {
+                uint32_t reg_offset = payload[0] & 0xFFFFU;
+                for (uint32_t k = 1; k < count; ++k) {
+                    LOG_TRACE(PM4, "SET_CONFIG_REG (0x%04X)=0x%08X", reg_offset + (k - 1), payload[k]);
+                }
+            }
+            break;
+        }
+
         case IT_SET_CONTEXT_REG: {
             if (count >= 2) {
                 uint32_t reg_offset = payload[0] & 0xFFFFU;
@@ -605,6 +622,13 @@ void GnmProcessor::handle_type3(uint8_t opcode, uint32_t header, const uint32_t*
             if (count >= 1) {
                 m_state.num_instances = payload[0] ? payload[0] : 1;
                 LOG_DEBUG(PM4, "NUM_INSTANCES %u", m_state.num_instances);
+            }
+            break;
+        }
+
+        case IT_INDEX_BUFFER_SIZE: {
+            if (count >= 1) {
+                LOG_TRACE(PM4, "INDEX_BUFFER_SIZE %u", payload[0]);
             }
             break;
         }
@@ -674,11 +698,50 @@ void GnmProcessor::handle_type3(uint8_t opcode, uint32_t header, const uint32_t*
             break;
         }
 
-        case 0x46:   // EVENT_WRITE (flush de caches, statistiques) : sans effet ici
-        case 0x58:   // ACQUIRE_MEM (synchronisation de caches) : sans effet ici
-        case 0x3C:   // WAIT_REG_MEM : l'execution est sequentielle, rien a attendre
+        case 0x46:   // EVENT_WRITE (flush de caches, statistiques)
             LOG_TRACE(PM4, "%s count=%u", OrbisNames::pm4_opcode_name(opcode), count);
             break;
+        case 0x58: { // ACQUIRE_MEM (synchronisation / invalidation de caches sur plage memoire)
+            LOG_TRACE(PM4, "%s count=%u", OrbisNames::pm4_opcode_name(opcode), count);
+            if (count >= 5) {
+                const uint64_t size = (static_cast<uint64_t>(payload[1]) | (static_cast<uint64_t>(payload[2] & 0xFFU) << 32)) << 8;
+                const uint64_t base = (static_cast<uint64_t>(payload[3]) | (static_cast<uint64_t>(payload[4] & 0xFFU) << 32)) << 8;
+                if (base != 0 && size != 0 && size <= (1ULL << 32)) {
+                    GcnVm::invalidate_texture_range(base, size);
+                    active_render_backend().invalidate_texture_range(base, size);
+                }
+            }
+            break;
+        }
+        case 0x3C: { // WAIT_REG_MEM (attente bornee si mem_space=1)
+            LOG_TRACE(PM4, "%s count=%u", OrbisNames::pm4_opcode_name(opcode), count);
+            if (count >= 5 && (payload[0] & 0x10U) != 0) {
+                const uint32_t func = payload[0] & 0x7U;
+                const uint64_t addr = static_cast<uint64_t>(payload[1] & ~3U) |
+                                      (static_cast<uint64_t>(payload[2] & 0xFFFFU) << 32);
+                const uint32_t ref  = payload[3];
+                const uint32_t mask = payload[4];
+                if (func != 0 && func != 7 && is_valid_gpu_ptr(addr, 4)) {
+                    auto match = [&](uint32_t v) -> bool {
+                        const uint32_t m = v & mask;
+                        switch (func) {
+                            case 1: return m <  ref;
+                            case 2: return m <= ref;
+                            case 3: return m == ref;
+                            case 4: return m != ref;
+                            case 5: return m >= ref;
+                            case 6: return m >  ref;
+                            default: return true;
+                        }
+                    };
+                    const volatile uint32_t* ptr = reinterpret_cast<const volatile uint32_t*>(addr);
+                    for (int it = 0; it < 20 && !match(*ptr); ++it) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(200));
+                    }
+                }
+            }
+            break;
+        }
 
         case IT_DRAW_INDEX_2: {
             if (count >= 4) {
@@ -724,7 +787,10 @@ void GnmProcessor::handle_type3(uint8_t opcode, uint32_t header, const uint32_t*
                 LOG_DEBUG(PM4, "DISPATCH_DIRECT (%u, %u, %u) cs_pc=0x%llX",
                           payload[0], payload[1], payload[2], static_cast<unsigned long long>(cs_pc));
                 if (cs_pc != 0) {
+                    auto ct0 = std::chrono::steady_clock::now();
                     GcnVm::run_compute_shader(m_state, cs_pc, payload[0], payload[1], payload[2]);
+                    g_gnm_prof.cs_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - ct0).count());
+                    ++g_gnm_prof.cs_cnt;
                 }
             }
             break;
@@ -979,7 +1045,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
         if (cur_frame != s_rstats.last_frame) {
             if (s_rstats.last_frame == 0 || (cur_frame % 120 == 0) || s_log_3d) {
                 if (s_rstats.draws_total > 0) {
-                    LOG_INFO(GPU, "RENDER_STATS frame=%llu backend=%s draws=%llu 3d=%llu sub=%llu verts=%llu vm_ok=%llu vm_fail=%llu skip(cb0=%llu,prim=%llu,vb=%llu,idx=%llu)",
+                    LOG_INFO(GPU, "RENDER_STATS frame=%llu backend=%s draws=%llu 3d=%llu sub=%llu verts=%llu vm_ok=%llu vm_fail=%llu skip(cb0=%llu,prim=%llu,vb=%llu,idx=%llu) prof(cs=%llu/%llums ps=%llu/%llu/%llums d3d=%llums)",
                              static_cast<unsigned long long>(s_rstats.last_frame),
                              active_render_backend().name(),
                              static_cast<unsigned long long>(s_rstats.draws_total),
@@ -991,9 +1057,16 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                              static_cast<unsigned long long>(s_rstats.skipped_cb0),
                              static_cast<unsigned long long>(s_rstats.skipped_prim),
                              static_cast<unsigned long long>(s_rstats.skipped_vb),
-                             static_cast<unsigned long long>(s_rstats.skipped_idx));
+                             static_cast<unsigned long long>(s_rstats.skipped_idx),
+                             static_cast<unsigned long long>(g_gnm_prof.cs_cnt),
+                             static_cast<unsigned long long>(g_gnm_prof.cs_us / 1000),
+                             static_cast<unsigned long long>(g_gnm_prof.ps_ok),
+                             static_cast<unsigned long long>(g_gnm_prof.ps_fail),
+                             static_cast<unsigned long long>(g_gnm_prof.ps_us / 1000),
+                             static_cast<unsigned long long>(g_gnm_prof.d3d_us / 1000));
                 }
             }
+            g_gnm_prof = {};
             s_rstats.last_frame = cur_frame;
             s_rstats.draws_total = s_rstats.draws_3d = s_rstats.draws_submitted = 0;
             s_rstats.skipped_cb0 = s_rstats.skipped_prim = s_rstats.skipped_vb = s_rstats.skipped_idx = 0;
@@ -1075,8 +1148,27 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 rt_w = w;
                 rt_h = h;
             }
+            static std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> s_rt_dims;
+            auto it_dim = s_rt_dims.find(cb0_base);
+            if (it_dim != s_rt_dims.end()) {
+                if (rt_w <= it_dim->second.first && rt_h <= it_dim->second.second) {
+                    rt_w = it_dim->second.first;
+                    rt_h = it_dim->second.second;
+                } else {
+                    it_dim->second = {rt_w, rt_h};
+                }
+            } else {
+                s_rt_dims.emplace(cb0_base, std::make_pair(rt_w, rt_h));
+            }
             active_render_backend().set_render_target_format(m_state.context_regs[CTX_CB_COLOR0_INFO]);
             active_render_backend().set_render_target(cb0_base, rt_w, rt_h);
+            uint64_t db_z_base = (static_cast<uint64_t>(m_state.context_regs[CTX_DB_Z_READ_BASE]) << 8) |
+                                 (static_cast<uint64_t>(m_state.context_regs[0x013] & 0xFFU) << 40);
+            if (db_z_base == 0) {
+                db_z_base = (static_cast<uint64_t>(m_state.context_regs[CTX_DB_Z_WRITE_BASE]) << 8) |
+                            (static_cast<uint64_t>(m_state.context_regs[0x015] & 0xFFU) << 40);
+            }
+            if (db_z_base != 0) active_render_backend().set_depth_target(db_z_base);
         }
     }
 
@@ -1156,18 +1248,26 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                     }
                 }
             }
-            if (tsharp_ptr && ((tsharp_ptr[1] >> 20) & 0x3FU) == 1 && uv_cand_n > 0) {
+            const uint32_t ytile = tsharp_ptr ? ((tsharp_ptr[3] >> 20) & 0x1FU) : 0U;
+            if (tsharp_ptr && ((tsharp_ptr[1] >> 20) & 0x3FU) == 1 && (ytile == 8 || ytile == 31) && uv_cand_n > 0) {
                 const uint32_t yw = (tsharp_ptr[2] & 0x3FFFU) + 1U;
                 const uint32_t yh = ((tsharp_ptr[2] >> 14) & 0x3FFFU) + 1U;
                 int pick = -1;
                 for (uint32_t i = 0; i < uv_cand_n; ++i) {
                     const uint32_t uw = (uv_cands[i][2] & 0x3FFFU) + 1U;
                     const uint32_t uh = ((uv_cands[i][2] >> 14) & 0x3FFFU) + 1U;
-                    if (uw == (yw + 1U) / 2U && uh == (yh + 1U) / 2U) { pick = static_cast<int>(i); break; }
+                    const uint32_t utile = (uv_cands[i][3] >> 20) & 0x1FU;
+                    if ((utile == 8 || utile == 31) && uw == (yw + 1U) / 2U && uh == (yh + 1U) / 2U) {
+                        pick = static_cast<int>(i);
+                        break;
+                    }
                 }
-                if (pick < 0) pick = 0; // comportement historique : premier candidat R8G8
-                std::memcpy(tsharp_uv_local, uv_cands[pick], 32);
-                tsharp_uv_ptr = tsharp_uv_local;
+                if (pick >= 0) {
+                    std::memcpy(tsharp_uv_local, uv_cands[pick], 32);
+                    tsharp_uv_ptr = tsharp_uv_local;
+                } else {
+                    tsharp_uv_ptr = nullptr;
+                }
             } else {
                 tsharp_uv_ptr = nullptr;
             }
@@ -1535,7 +1635,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
         s_draw_stamp = 1;
     }
     // Sorties PARAM du VS (VM) par sommet, pour le pipeline GCN (pixel shader traduit)
-    struct VsParams { float p[8][4]; };
+    struct VsParams { float p[16][4]; };
     static std::vector<VsParams> s_vparams;
     static std::vector<uint32_t> s_vparam_stamp; // == s_draw_stamp si params valides pour ce draw
     if (vb_num_records > s_vcache.size() && vb_num_records <= 4194304U) {
@@ -1681,7 +1781,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
         return compute_vert(v_idx, s_rstats.vm_ok_verts, s_rstats.vm_fail_verts, cur_inst_id);
     };
 
-    if (use_vs_vm && index_count >= 256 && !s_vcache.empty()) {
+    if (use_vs_vm && index_count >= 64 && !s_vcache.empty()) {
         static std::vector<uint32_t> s_qstamp;
         static std::vector<uint32_t> s_uniq;
         if (s_qstamp.size() < s_vcache.size()) s_qstamp.resize(s_vcache.size(), 0);
@@ -1693,7 +1793,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 s_uniq.push_back(vi);
             }
         }
-        if (s_uniq.size() >= 128) {
+        if (s_uniq.size() >= 32) {
             struct VsPool {
                 uint32_t nworkers = 0;
                 std::vector<std::thread> threads;
@@ -1705,7 +1805,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 bool stop = false;
                 VsPool() {
                     uint32_t hc = std::thread::hardware_concurrency();
-                    nworkers = std::min(8u, std::max(2u, hc ? hc : 4u));
+                    nworkers = std::min(15u, std::max(2u, hc > 1 ? (hc - 1) : 2u));
                     threads.reserve(nworkers);
                     for (uint32_t w = 0; w < nworkers; ++w) {
                         threads.emplace_back([this, w]() {
@@ -1866,8 +1966,11 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
         static thread_local std::vector<uint32_t> s_slots;
         uint32_t ud[16];
         for (int k = 0; k < 16; ++k) ud[k] = m_state.sh_regs[SH_SPI_SHADER_USER_DATA_PS0 + k];
+        auto pt0 = std::chrono::steady_clock::now();
         const GcnPsProgram* prog = (ps_pc != 0 && gcn_is_valid_ptr(ps_pc, 8)) ? gcn_get_ps_program(ps_pc, cfg, ud) : nullptr;
+        g_gnm_prof.ps_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - pt0).count());
         if (prog && prog->ok && gcn_ps_eval_scalars(*prog, ps_pc, ud, s_slots)) {
+            ++g_gnm_prof.ps_ok;
             GcnDrawParams gp;
             gp.prog = prog;
             gp.slots = s_slots.data();
@@ -1877,16 +1980,109 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 for (int d = 0; d < 8; ++d) { const int sl = prog->tex[t].ts_slot[d]; gp.tsharp[t][d] = (sl >= 0) ? s_slots[sl] : 0u; }
                 for (int d = 0; d < 4; ++d) { const int sl = prog->tex[t].ss_slot[d]; gp.ssharp[t][d] = (sl >= 0) ? s_slots[sl] : 0u; }
             }
-            // Construction des sommets (position clip + attributs remappes par SPI_PS_INPUT_CNTL)
+            int sc_rect[4]{};
+            const int* sc_ptr = nullptr;
+            {
+                const uint32_t wtl = m_state.context_regs[CTX_PA_SC_WINDOW_SCISSOR_TL];
+                const uint32_t wbr = m_state.context_regs[CTX_PA_SC_WINDOW_SCISSOR_BR];
+                int sl = static_cast<int>(wtl & 0x7FFFU), st = static_cast<int>((wtl >> 16) & 0x7FFFU);
+                int sr = static_cast<int>(wbr & 0x7FFFU), sb = static_cast<int>((wbr >> 16) & 0x7FFFU);
+                if (sr > sl && sb > st) {
+                    const int vpw = static_cast<int>(std::lround(std::fabs(xscale) * 2.0f));
+                    const int vph = static_cast<int>(std::lround(std::fabs(yscale) * 2.0f));
+                    if (is_disp && vpw > 0 && vph > 0 && (vpw != 1280 || vph != 720)) {
+                        sl = (sl * 1280) / vpw; sr = (sr * 1280) / vpw; st = (st * 720) / vph; sb = (sb * 720) / vph;
+                    }
+                    sc_rect[0] = sl; sc_rect[1] = st; sc_rect[2] = sr; sc_rect[3] = sb;
+                    sc_ptr = sc_rect;
+                }
+            }
+            float vp_rect[4] = { xoff - std::fabs(xscale), yoff - std::fabs(yscale), std::fabs(xscale) * 2.0f, std::fabs(yscale) * 2.0f };
+            gp.blend_en = blend_en;
+            gp.z_test_en = z_test_en;
+            gp.z_write_en = z_write_en;
+            gp.z_func = z_func;
+            gp.color_write_mask = prog->exports_color ? color_write_mask : 0u;
+            gp.scissor_rect = sc_ptr;
+            gp.blend0_reg = blend0;
+            gp.cull_mode = m_state.context_regs[CTX_PA_SU_SC_MODE_CNTL] & 0x7U;
+            gp.viewport_rect = is_disp ? nullptr : vp_rect;
+            gp.db_depth_control = depth_ctl;
+            gp.db_stencil_control = m_state.context_regs[CTX_DB_STENCIL_CONTROL];
+            gp.db_stencil_ref_mask = m_state.context_regs[CTX_DB_STENCILREFMASK];
+
             const uint32_t inst_count = std::min<uint32_t>(std::max<uint32_t>(m_state.num_instances, 1u), 4096u);
+            static const bool s_gcn_vs = []() { const char* e = std::getenv("ORBIS_GCN_VS"); return !(e && *e == '0'); }();
+            if (s_gcn_vs && prim != 17 && num_tris > 0) {
+                GcnVsConfig vcfg;
+                vcfg.num_ps_attrs = std::min<uint32_t>(prog->num_attrs, GCN_VS_MAX_ATTRS);
+                for (uint32_t n = 0; n < vcfg.num_ps_attrs; ++n) vcfg.ps_attr_cntl[n] = attr_src[n];
+                vcfg.gl_clip_z = gl_clip_z;
+                uint32_t vs_ud[16];
+                for (int k = 0; k < 16; ++k) vs_ud[k] = m_state.sh_regs[SH_SPI_SHADER_USER_DATA_VS0 + k];
+                static thread_local std::vector<uint32_t> s_vs_slots;
+                const GcnVsProgram* vs_prog = gcn_get_vs_program(vs_pc, vcfg, vs_ud);
+                if (vs_prog && vs_prog->ok && gcn_vs_eval_scalars(*vs_prog, vs_pc, vs_ud, s_vs_slots)) {
+                    uint32_t vs_bufs[GCN_VS_MAX_BUFS][4]{};
+                    const uint32_t nbuf = static_cast<uint32_t>(std::min<size_t>(vs_prog->bufs.size(), GCN_VS_MAX_BUFS));
+                    for (uint32_t b = 0; b < nbuf; ++b) {
+                        for (int d = 0; d < 4; ++d) {
+                            const int sl = vs_prog->bufs[b].vs_slot[d];
+                            vs_bufs[b][d] = (sl >= 0 && static_cast<size_t>(sl) < s_vs_slots.size()) ? s_vs_slots[sl] : 0u;
+                        }
+                    }
+                    static thread_local std::vector<uint32_t> s_gpu_idx;
+                    const bool direct_auto = (auto_index && prim == 4 && fetch_index(0) == 0);
+                    const uint32_t* idx_ptr = nullptr;
+                    uint32_t idx_cnt = num_tris * 3U;
+                    if (!direct_auto) {
+                        s_gpu_idx.clear();
+                        s_gpu_idx.reserve(idx_cnt);
+                        for (uint32_t t = 0; t < num_tris; ++t) {
+                            uint32_t i0 = 0, i1 = 0, i2 = 0;
+                            get_tri_indices(t, i0, i1, i2);
+                            s_gpu_idx.push_back(i0); s_gpu_idx.push_back(i1); s_gpu_idx.push_back(i2);
+                        }
+                        idx_ptr = s_gpu_idx.data();
+                    }
+                    if (active_render_backend().draw_gcn_gpu_vs(idx_ptr, idx_cnt, inst_count,
+                                                                vs_prog, s_vs_slots.data(),
+                                                                static_cast<uint32_t>(s_vs_slots.size()),
+                                                                vs_bufs, nbuf, gp)) {
+                        if (std::find(m_drawn_rts_this_submit.begin(), m_drawn_rts_this_submit.end(), cb0_base) ==
+                            m_drawn_rts_this_submit.end()) {
+                            m_drawn_rts_this_submit.push_back(cb0_base);
+                        }
+                        ++s_rstats.draws_submitted;
+                        s_rstats.verts_submitted += static_cast<uint64_t>(idx_cnt) * inst_count;
+                        return;
+                    }
+                } else if (vs_prog && !vs_prog->ok) {
+                    static const bool s_vs_dbg = std::getenv("ORBIS_GCN_DEBUG") != nullptr;
+                    if (s_vs_dbg) {
+                        static std::unordered_set<uint64_t> s_logged_vs_fails;
+                        if (s_logged_vs_fails.insert(vs_pc).second) {
+                            LOG_INFO(GPU, "GCN_VS_FAIL @0x%llX: %s", static_cast<unsigned long long>(vs_pc), vs_prog->fail_reason.c_str());
+                        }
+                    }
+                }
+            }
+
+            // Construction des sommets (position clip + attributs remappes par SPI_PS_INPUT_CNTL)
             static std::vector<GcnVertex> s_gv;
+            static std::vector<uint32_t> s_gidx;
+            static std::vector<uint32_t> s_vremap;
+            static std::vector<uint32_t> s_vremap_stamp;
+            static uint32_t s_remap_gen = 0;
             s_gv.clear();
+            s_gidx.clear();
             bool params_ok = true;
+            const uint32_t na = std::min<uint32_t>(prog->num_attrs, GCN_PS_MAX_ATTRS);
             auto make_vert = [&](uint32_t idx, GcnVertex& o) {
                 const SimpleVert sv = transform_vert(idx);
                 o.pos[0] = sv.x; o.pos[1] = sv.y; o.pos[2] = gl_clip_z ? (sv.z + sv.w) * 0.5f : sv.z; o.pos[3] = sv.w;
                 if (idx >= s_vparam_stamp.size() || s_vparam_stamp[idx] != s_draw_stamp) { params_ok = false; return; }
-                for (uint32_t n = 0; n < GCN_PS_MAX_ATTRS; ++n) {
+                for (uint32_t n = 0; n < na; ++n) {
                     const uint32_t cntl = attr_src[n];
                     const uint32_t off = cntl & 0x3Fu;
                     if (off & 0x20u) { // valeur par defaut
@@ -1894,7 +2090,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                         const float c = (dv >= 2) ? 1.0f : 0.0f;
                         o.attr[n][0] = c; o.attr[n][1] = c; o.attr[n][2] = c; o.attr[n][3] = (dv == 1 || dv == 3) ? 1.0f : 0.0f;
                     } else {
-                        std::memcpy(o.attr[n], s_vparams[idx].p[off & 7u], 16);
+                        std::memcpy(o.attr[n], s_vparams[idx].p[off & 15u], 16);
                     }
                 }
             };
@@ -1916,9 +2112,46 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                         else if (d2 < d0 && d2 < d1) { ai = 2; bi = 0; ci = 1; }
                         GcnVertex v3;
                         for (int k = 0; k < 4; ++k) v3.pos[k] = v[bi].pos[k] + v[ci].pos[k] - v[ai].pos[k];
-                        for (int n = 0; n < 8; ++n) for (int k = 0; k < 4; ++k) v3.attr[n][k] = v[bi].attr[n][k] + v[ci].attr[n][k] - v[ai].attr[n][k];
+                        for (uint32_t n = 0; n < na; ++n) for (int k = 0; k < 4; ++k) v3.attr[n][k] = v[bi].attr[n][k] + v[ci].attr[n][k] - v[ai].attr[n][k];
                         s_gv.push_back(v[ai]); s_gv.push_back(v[bi]); s_gv.push_back(v[ci]);
                         s_gv.push_back(v[bi]); s_gv.push_back(v3);    s_gv.push_back(v[ci]);
+                    }
+                } else if (inst_count == 1) {
+                    if (++s_remap_gen == 0) {
+                        std::fill(s_vremap_stamp.begin(), s_vremap_stamp.end(), 0);
+                        s_remap_gen = 1;
+                    }
+                    if (vb_num_records > s_vremap.size() && vb_num_records <= 4194304U) {
+                        s_vremap.resize(vb_num_records, 0);
+                        s_vremap_stamp.resize(vb_num_records, 0);
+                    }
+                    s_gidx.reserve(static_cast<size_t>(num_tris) * 3U);
+                    auto emit_idx = [&](uint32_t vi) -> uint32_t {
+                        if (vi < s_vremap.size()) {
+                            if (s_vremap_stamp[vi] == s_remap_gen) return s_vremap[vi];
+                            const uint32_t out_i = static_cast<uint32_t>(s_gv.size());
+                            s_vremap[vi] = out_i;
+                            s_vremap_stamp[vi] = s_remap_gen;
+                            s_gv.emplace_back();
+                            make_vert(vi, s_gv.back());
+                            return out_i;
+                        }
+                        const uint32_t out_i = static_cast<uint32_t>(s_gv.size());
+                        s_gv.emplace_back();
+                        make_vert(vi, s_gv.back());
+                        return out_i;
+                    };
+                    for (uint32_t t = 0; t < num_tris && params_ok; ++t) {
+                        uint32_t i0 = 0, i1 = 0, i2 = 0;
+                        get_tri_indices(t, i0, i1, i2);
+                        if (i0 >= vb_num_records || i1 >= vb_num_records || i2 >= vb_num_records) continue;
+                        const uint32_t r0 = emit_idx(i0);
+                        const uint32_t r1 = emit_idx(i1);
+                        const uint32_t r2 = emit_idx(i2);
+                        if (!params_ok) break;
+                        s_gidx.push_back(r0);
+                        s_gidx.push_back(r1);
+                        s_gidx.push_back(r2);
                     }
                 } else {
                     s_gv.reserve(s_gv.size() + static_cast<size_t>(num_tris) * 3U);
@@ -1944,43 +2177,27 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 emit_gcn_instance();
             }
             if (params_ok && !s_gv.empty()) {
-                int sc_rect[4]{};
-                const int* sc_ptr = nullptr;
-                {
-                    const uint32_t wtl = m_state.context_regs[CTX_PA_SC_WINDOW_SCISSOR_TL];
-                    const uint32_t wbr = m_state.context_regs[CTX_PA_SC_WINDOW_SCISSOR_BR];
-                    int sl = static_cast<int>(wtl & 0x7FFFU), st = static_cast<int>((wtl >> 16) & 0x7FFFU);
-                    int sr = static_cast<int>(wbr & 0x7FFFU), sb = static_cast<int>((wbr >> 16) & 0x7FFFU);
-                    if (sr > sl && sb > st) {
-                        const int vpw = static_cast<int>(std::lround(std::fabs(xscale) * 2.0f));
-                        const int vph = static_cast<int>(std::lround(std::fabs(yscale) * 2.0f));
-                        if (is_disp && vpw > 0 && vph > 0 && (vpw != 1280 || vph != 720)) {
-                            sl = (sl * 1280) / vpw; sr = (sr * 1280) / vpw; st = (st * 720) / vph; sb = (sb * 720) / vph;
-                        }
-                        sc_rect[0] = sl; sc_rect[1] = st; sc_rect[2] = sr; sc_rect[3] = sb;
-                        sc_ptr = sc_rect;
-                    }
-                }
-                float vp_rect[4] = { xoff - std::fabs(xscale), yoff - std::fabs(yscale), std::fabs(xscale) * 2.0f, std::fabs(yscale) * 2.0f };
-                gp.blend_en = blend_en;
-                gp.z_test_en = z_test_en;
-                gp.z_write_en = z_write_en;
-                gp.z_func = z_func;
-                gp.color_write_mask = prog->exports_color ? color_write_mask : 0u;
-                gp.scissor_rect = sc_ptr;
-                gp.blend0_reg = blend0;
-                gp.cull_mode = m_state.context_regs[CTX_PA_SU_SC_MODE_CNTL] & 0x7U;
-                gp.viewport_rect = is_disp ? nullptr : vp_rect;
-                gp.db_depth_control = depth_ctl;
-                gp.db_stencil_control = m_state.context_regs[CTX_DB_STENCIL_CONTROL];
-                gp.db_stencil_ref_mask = m_state.context_regs[CTX_DB_STENCILREFMASK];
-                if (active_render_backend().draw_gcn(s_gv.data(), static_cast<uint32_t>(s_gv.size()), gp)) {
+                const bool draw_ok = !s_gidx.empty()
+                    ? active_render_backend().draw_gcn_indexed(s_gv.data(), static_cast<uint32_t>(s_gv.size()),
+                                                               s_gidx.data(), static_cast<uint32_t>(s_gidx.size()), gp)
+                    : active_render_backend().draw_gcn(s_gv.data(), static_cast<uint32_t>(s_gv.size()), gp);
+                if (draw_ok) {
                     if (std::find(m_drawn_rts_this_submit.begin(), m_drawn_rts_this_submit.end(), cb0_base) ==
                         m_drawn_rts_this_submit.end()) {
                         m_drawn_rts_this_submit.push_back(cb0_base);
                     }
                     ++s_rstats.draws_submitted;
+                    s_rstats.verts_submitted += s_gidx.empty() ? s_gv.size() : s_gidx.size();
                     return;
+                }
+            }
+        } else {
+            ++g_gnm_prof.ps_fail;
+            static const bool s_ps_dbg = std::getenv("ORBIS_GCN_DEBUG") != nullptr;
+            if (s_ps_dbg && prog && !prog->ok) {
+                static std::unordered_set<uint64_t> s_logged_fails;
+                if (s_logged_fails.insert(ps_pc).second) {
+                    LOG_INFO(GPU, "GCN_PS_FAIL @0x%llX: %s", static_cast<unsigned long long>(ps_pc), prog->fail_reason.c_str());
                 }
             }
         }
@@ -2126,6 +2343,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 m_drawn_rts_this_submit.end()) {
                 m_drawn_rts_this_submit.push_back(cb0_base);
             }
+            auto dt0 = std::chrono::steady_clock::now();
             active_render_backend().draw_triangles(
                 s_d3d_verts.data(),
                 static_cast<uint32_t>(s_d3d_verts.size()),
@@ -2141,6 +2359,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 m_state.context_regs[CTX_PA_SU_SC_MODE_CNTL] & 0x7U,
                 (is_disp || s_no_viewport) ? nullptr : vp_rect
             );
+            g_gnm_prof.d3d_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - dt0).count());
         }
         return;
     }

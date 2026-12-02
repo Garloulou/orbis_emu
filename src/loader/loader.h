@@ -114,6 +114,7 @@ private:
     std::vector<std::unique_ptr<LoadedModule>> m_modules;
     std::vector<int> m_prx_init_order;
     std::unordered_map<std::string, int> m_modules_by_name;
+    std::unordered_map<uint64_t, uint32_t> m_symbol_tls_index; // NID -> tls_index du module exportateur
     uintptr_t m_next_prx_base = 0x10000000ULL;
 };
 

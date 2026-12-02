@@ -25,6 +25,7 @@ public:
 
     void set_render_target(uint64_t cb_base, uint32_t width, uint32_t height) override;
     void set_render_target_format(uint32_t cb_color_info) override { m_pending_cb_info.store(cb_color_info, std::memory_order_relaxed); }
+    void set_depth_target(uint64_t db_z_base) override;
 
     void clear(float r, float g, float b, float a, float clear_z) override;
     void clear_depth(float clear_z) override;
@@ -44,6 +45,11 @@ public:
                         const float* viewport_rect = nullptr) override;
 
     bool draw_gcn(const GcnVertex* verts, uint32_t vert_count, const GcnDrawParams& p) override;
+    bool draw_gcn_indexed(const GcnVertex* verts, uint32_t vert_count,
+                          const uint32_t* indices, uint32_t index_count, const GcnDrawParams& p) override;
+    bool draw_gcn_gpu_vs(const uint32_t* indices, uint32_t index_count, uint32_t inst_count,
+                         const GcnVsProgram* vs_prog, const uint32_t* vs_slots, uint32_t vs_num_slots,
+                         const uint32_t vs_bufs[8][4], uint32_t num_vs_bufs, const GcnDrawParams& p) override;
 
     void present(uint32_t fps_x10) override;
     uint64_t frame_count() const override { return m_frame_count.load(std::memory_order_relaxed); }

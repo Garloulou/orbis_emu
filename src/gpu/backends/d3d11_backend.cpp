@@ -69,6 +69,7 @@ struct D3D11Backend::Impl {
         uint32_t dfmt = 0;
         uint32_t tile = 0;
         uint64_t content_hash = 0;
+        uint64_t checked_frame = 0;
         bool     is_bc4_native = false;
     };
     std::unordered_map<uint64_t, CachedTex> tex_cache;
@@ -634,7 +635,36 @@ ID3D11ShaderResourceView* D3D11Backend::resolve_tsharp_srv(const uint32_t* ts, c
     if (pitch_t < w_t) pitch_t = w_t;
     // Plans video lineaires R8 / R8G8 : envoi direct (le PS GCN fait lui-meme la conversion YUV)
     const bool is_dyn_yuv = ((tsharp_uv != nullptr || gcn_raw) && (dfmt_t == 1 || dfmt_t == 3) && (tile_t == 8 || tile_t == 31));
-    const bool is_dyn_tex = is_dyn_yuv || (dfmt_t == 16 && (tile_t == 8 || tile_t == 31));
+    const bool is_dyn_tex = is_dyn_yuv;
+    const uint64_t cur_fc = m_frame_count.load(std::memory_order_relaxed) + 1;
+    if (dfmt_t == 4) {
+        auto it = m_impl->tex_cache.find(key);
+        if (it != m_impl->tex_cache.end() && it->second.dfmt == 4) return it->second.srv;
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = 1; td.Height = 1; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R32_FLOAT; td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_IMMUTABLE; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const float one = 1.0f;
+        D3D11_SUBRESOURCE_DATA init{&one, 4, 0};
+        ID3D11Texture2D* tex = nullptr;
+        ID3D11ShaderResourceView* srv4 = nullptr;
+        if (SUCCEEDED(m_impl->device->CreateTexture2D(&td, &init, &tex)) && tex) {
+            m_impl->device->CreateShaderResourceView(tex, nullptr, &srv4);
+            tex->Release();
+            if (srv4) m_impl->tex_cache[key] = { srv4, w_t, h_t, dfmt_t, tile_t, 1ULL, cur_fc, false };
+        }
+        return srv4;
+    }
+    if (!is_dyn_tex) {
+        auto it = m_impl->tex_cache.find(key);
+        if (it != m_impl->tex_cache.end()) {
+            const auto& c = it->second;
+            if (c.w == w_t && c.h == h_t && c.dfmt == dfmt_t && c.tile == tile_t && c.checked_frame == cur_fc) {
+                if (out_is_bc4) *out_is_bc4 = c.is_bc4_native;
+                return c.srv;
+            }
+        }
+    }
     // Empreinte du contenu pour TOUS les formats (avant : BCn jamais reverifies -> textures
     // perimees quand le jeu recharge une autre image au meme endroit, ex: visages de P4D).
     const bool check_hash = !is_dyn_tex;
@@ -673,9 +703,10 @@ ID3D11ShaderResourceView* D3D11Backend::resolve_tsharp_srv(const uint32_t* ts, c
     if (!is_dyn_tex) {
         auto it = m_impl->tex_cache.find(key);
         if (it != m_impl->tex_cache.end()) {
-            const auto& c = it->second;
+            auto& c = it->second;
             if (c.w == w_t && c.h == h_t && c.dfmt == dfmt_t && c.tile == tile_t &&
                 (!check_hash || cur_hash == 0 || c.content_hash == cur_hash)) {
+                c.checked_frame = cur_fc;
                 if (out_is_bc4) *out_is_bc4 = c.is_bc4_native;
                 return c.srv;
             }
@@ -771,7 +802,7 @@ ID3D11ShaderResourceView* D3D11Backend::resolve_tsharp_srv(const uint32_t* ts, c
                     tex->Release();
                     if (out_srv) {
                         const bool is_bc4_native = (fmt == DXGI_FORMAT_BC4_UNORM);
-                        m_impl->tex_cache[key] = { out_srv, w_t, h_t, dfmt_t, tile_t, cur_hash, is_bc4_native };
+                        m_impl->tex_cache[key] = { out_srv, w_t, h_t, dfmt_t, tile_t, cur_hash, cur_fc, is_bc4_native };
                         if (out_is_bc4) *out_is_bc4 = is_bc4_native;
                         return out_srv;
                     }
@@ -813,7 +844,7 @@ ID3D11ShaderResourceView* D3D11Backend::resolve_tsharp_srv(const uint32_t* ts, c
             m_impl->device->CreateShaderResourceView(tex, nullptr, &out_srv);
             if (out_srv) {
                 ctx->GenerateMips(out_srv);
-                m_impl->tex_cache[key] = { out_srv, w_t, h_t, dfmt_t, tile_t, cur_hash, false };
+                m_impl->tex_cache[key] = { out_srv, w_t, h_t, dfmt_t, tile_t, cur_hash, cur_fc, false };
             }
             tex->Release();
         }
@@ -1113,12 +1144,12 @@ bool D3D11Backend::draw_gcn(const GcnVertex* verts, uint32_t vert_count, const G
             return false;
         }
         dev->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &m_impl->gcn_vs);
-        D3D11_INPUT_ELEMENT_DESC ied[9];
+        D3D11_INPUT_ELEMENT_DESC ied[17];
         ied[0] = {"POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0};
-        for (UINT a = 0; a < 8; ++a) {
+        for (UINT a = 0; a < 16; ++a) {
             ied[1 + a] = {"ATTR", a, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, static_cast<UINT>(16 + a * 16), D3D11_INPUT_PER_VERTEX_DATA, 0};
         }
-        dev->CreateInputLayout(ied, 9, blob->GetBufferPointer(), blob->GetBufferSize(), &m_impl->gcn_layout);
+        dev->CreateInputLayout(ied, 17, blob->GetBufferPointer(), blob->GetBufferSize(), &m_impl->gcn_layout);
         blob->Release();
         D3D11_BUFFER_DESC cbd{};
         cbd.ByteWidth = (GCN_PS_MAX_SLOTS / 4 + 2) * 16;
@@ -1206,6 +1237,29 @@ bool D3D11Backend::draw_gcn(const GcnVertex* verts, uint32_t vert_count, const G
     for (uint32_t t = 0; t < p.num_tex && t < GCN_PS_MAX_TEX; ++t) {
         bool is_rt = false, is_bc4 = false;
         srvs[t] = resolve_tsharp_srv(p.tsharp[t], nullptr, &is_rt, &is_bc4, true);
+        if (srvs[t] && p.prog && t < p.prog->tex.size() && p.prog->tex[t].is_array) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+            srvs[t]->GetDesc(&sd);
+            if (sd.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D) {
+                ID3D11Resource* res = nullptr;
+                srvs[t]->GetResource(&res);
+                if (res) {
+                    D3D11_SHADER_RESOURCE_VIEW_DESC ad{};
+                    ad.Format = sd.Format;
+                    ad.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+                    ad.Texture2DArray.MostDetailedMip = sd.Texture2D.MostDetailedMip;
+                    ad.Texture2DArray.MipLevels = sd.Texture2D.MipLevels;
+                    ad.Texture2DArray.FirstArraySlice = 0;
+                    ad.Texture2DArray.ArraySize = 1;
+                    ID3D11ShaderResourceView* asrv = nullptr;
+                    if (SUCCEEDED(dev->CreateShaderResourceView(res, &ad, &asrv)) && asrv) {
+                        m_impl->push_frame_temp_srv(asrv);
+                        srvs[t] = asrv;
+                    }
+                    res->Release();
+                }
+            }
+        }
         if (dbg_frame) {
             const uint32_t* ts = p.tsharp[t];
             std::cout << "    [T" << t << "] base=0x" << std::hex << ((static_cast<uint64_t>(ts[0]) << 8) | (static_cast<uint64_t>(ts[1] & 0x3F) << 40))

@@ -50,6 +50,7 @@ void restore_current_tcb_fs() {
 
 static std::mutex g_tls_mutex;
 static std::vector<TlsModuleTemplate> g_tls_modules;
+static size_t g_static_tls_cursor = 0;
 static std::atomic<int32_t> g_next_tid{1};
 
 struct TlsIndex {
@@ -90,8 +91,24 @@ uint32_t SyscallManager::register_tls_module(uintptr_t image_addr, size_t filesz
     tmpl.filesz     = filesz;
     tmpl.memsz      = memsz;
     tmpl.align      = align ? align : 16;
+    if (memsz > 0) {
+        size_t eff_align = std::max<size_t>(tmpl.align, 16);
+        size_t end_off   = VirtualMemoryManager::align_up(g_static_tls_cursor + memsz, eff_align);
+        if (end_off <= (64ULL * 1024 - 4096)) {
+            g_static_tls_cursor = end_off;
+            tmpl.static_offset  = -static_cast<intptr_t>(end_off);
+        }
+    }
     g_tls_modules.push_back(tmpl);
     return mod_id;
+}
+
+intptr_t SyscallManager::get_tls_static_offset(uint32_t mod_id) {
+    std::lock_guard<std::mutex> lock(g_tls_mutex);
+    if (mod_id >= 1 && mod_id <= g_tls_modules.size()) {
+        return g_tls_modules[mod_id - 1].static_offset;
+    }
+    return 0;
 }
 
 void* SyscallManager::resolve_tls_addr(uint64_t mod_id, uint64_t offset) {
@@ -143,20 +160,22 @@ uintptr_t SyscallManager::allocate_thread_tcb(VirtualMemoryManager& vm) {
               static_cast<unsigned long long>(tcb_addr),
               static_cast<unsigned long long>(TLS_TOTAL));
 
-    // Copier l'image PT_TLS statique du binaire principal (Variant II : en dessous de tcb_addr)
+    // Copier les images PT_TLS statiques des modules charges (Variant II : en dessous de tcb_addr)
     {
         std::lock_guard<std::mutex> lock(g_tls_mutex);
-        if (!g_tls_modules.empty() && g_tls_modules[0].memsz > 0) {
-            const auto& exe_tls = g_tls_modules[0];
-            uintptr_t aligned_sz = VirtualMemoryManager::align_up(exe_tls.memsz, std::max<size_t>(exe_tls.align, 16));
-            if (aligned_sz <= (TLS_TOTAL / 2) - 4096 && exe_tls.image_addr && exe_tls.filesz > 0) {
-                std::memcpy(reinterpret_cast<void*>(tcb_addr - aligned_sz),
-                            reinterpret_cast<const void*>(exe_tls.image_addr),
-                            exe_tls.filesz);
-                LOG_DEBUG(MEMORY, "allocate_thread_tcb: TLS statique copie image=0x%llX filesz=0x%llX -> dest=0x%llX",
-                          static_cast<unsigned long long>(exe_tls.image_addr),
-                          static_cast<unsigned long long>(exe_tls.filesz),
-                          static_cast<unsigned long long>(tcb_addr - aligned_sz));
+        for (const auto& tmpl : g_tls_modules) {
+            if (tmpl.memsz > 0 && tmpl.static_offset < 0 && tmpl.image_addr && tmpl.filesz > 0) {
+                uintptr_t dest = static_cast<uintptr_t>(static_cast<intptr_t>(tcb_addr) + tmpl.static_offset);
+                if (dest >= base_addr + 4096 && dest + tmpl.filesz <= tcb_addr) {
+                    std::memcpy(reinterpret_cast<void*>(dest),
+                                reinterpret_cast<const void*>(tmpl.image_addr),
+                                tmpl.filesz);
+                    LOG_DEBUG(MEMORY, "allocate_thread_tcb: TLS statique mod=%u image=0x%llX filesz=0x%llX -> dest=0x%llX",
+                              tmpl.module_id,
+                              static_cast<unsigned long long>(tmpl.image_addr),
+                              static_cast<unsigned long long>(tmpl.filesz),
+                              static_cast<unsigned long long>(dest));
+                }
             }
         }
     }
@@ -183,6 +202,9 @@ uintptr_t SyscallManager::allocate_thread_tcb(VirtualMemoryManager& vm) {
 
 void SyscallManager::free_thread_tcb(VirtualMemoryManager& vm, uintptr_t tcb_addr) {
     if (!tcb_addr) return;
+    if (t_tcb_addr == tcb_addr) {
+        t_tcb_addr = 0;
+    }
     constexpr size_t TLS_TOTAL = 128 * 1024;
     uintptr_t base_addr = tcb_addr - (TLS_TOTAL / 2);
     LOG_DEBUG(MEMORY, "free_thread_tcb: tcb=0x%llX base=0x%llX size=0x%llX",

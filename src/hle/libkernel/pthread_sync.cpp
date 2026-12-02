@@ -20,7 +20,7 @@ struct HostMutexObj {
     std::atomic<int> waiters{0};
     std::atomic<uint32_t> owner_tid{0};
     std::atomic<int> rec_count{0};
-    int type{2}; // 1=ERRORCHECK, 2=RECURSIVE, 3=NORMAL, 4=ADAPTIVE_NP (defaut 2 si attr==nullptr)
+    int type{1}; // 1=ERRORCHECK (defaut FreeBSD/PS4), 2=RECURSIVE, 3=NORMAL, 4=ADAPTIVE_NP
 };
 
 static std::mutex g_sync_map_mutex;
@@ -302,6 +302,11 @@ static int SYSV_ABI hle_pthread_cond_timedwait(void* cond, void* mutex, const vo
             }
             continue;
         }
+        if (st != std::cv_status::timeout &&
+            c->seq.load(std::memory_order_acquire) == seq &&
+            std::chrono::system_clock::now() < tp) {
+            continue;
+        }
         restore_current_tcb_fs();
         return (st == std::cv_status::timeout) ? 60 : 0; // FreeBSD ETIMEDOUT = 60
     }
@@ -344,6 +349,11 @@ static int SYSV_ABI hle_scePthreadCondTimedwait(void* cond, void* mutex, uint32_
                 restore_current_tcb_fs();
                 return -0x7FFDFFC4;
             }
+            continue;
+        }
+        if (st != std::cv_status::timeout &&
+            c->seq.load(std::memory_order_acquire) == seq &&
+            std::chrono::steady_clock::now() < deadline) {
             continue;
         }
         restore_current_tcb_fs();

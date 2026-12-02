@@ -64,11 +64,18 @@ static int32_t SYSV_ABI hle_sceGnmSubmitAndFlipCommandBuffers(uint32_t count, vo
     static std::atomic<uint64_t> s_sum_disp_us{0};
     auto t0 = std::chrono::steady_clock::now();
     if (count > 0 && dcbGpuAddrs && dcbSizesInBytes) { // garde contre un submit vide/invalide
+        ScopedWaitGuard wg([]() {});
         GnmProcessor::instance().submit_command_buffers(count, dcbGpuAddrs, dcbSizesInBytes, ccbGpuAddrs, ccbSizesInBytes);
     }
     auto t1 = std::chrono::steady_clock::now();
     g_last_flip_arg = static_cast<uint64_t>(flipArg);
-    DisplayManager::instance().submit_flip(static_cast<int>(displayBufferIndex));
+    {
+        ScopedWaitGuard wg([]() {});
+        DisplayManager::instance().submit_flip(static_cast<int>(displayBufferIndex));
+    }
+    if (has_pending_exception()) {
+        deliver_pending_exception_on_current_thread();
+    }
     auto t2 = std::chrono::steady_clock::now();
     s_sum_gnm_us.fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count(), std::memory_order_relaxed);
     s_sum_disp_us.fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1).count(), std::memory_order_relaxed);

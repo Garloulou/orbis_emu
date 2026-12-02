@@ -121,14 +121,21 @@ float4 PSMain(PSIn input) : SV_TARGET {
 }
 )";
 
-// VS passe-plat du pipeline GCN : position clip + 8 attributs interpoles
+// VS passe-plat du pipeline GCN : position clip + 16 attributs interpoles
 inline constexpr const char* kGcnVsHlsl = R"(
 struct VSIn  { float4 pos : POSITION; float4 a0 : ATTR0; float4 a1 : ATTR1; float4 a2 : ATTR2; float4 a3 : ATTR3;
-               float4 a4 : ATTR4; float4 a5 : ATTR5; float4 a6 : ATTR6; float4 a7 : ATTR7; };
+               float4 a4 : ATTR4; float4 a5 : ATTR5; float4 a6 : ATTR6; float4 a7 : ATTR7;
+               float4 a8 : ATTR8; float4 a9 : ATTR9; float4 a10 : ATTR10; float4 a11 : ATTR11;
+               float4 a12 : ATTR12; float4 a13 : ATTR13; float4 a14 : ATTR14; float4 a15 : ATTR15; };
 struct VSOut { float4 pos : SV_Position; float4 a0 : ATTR0; float4 a1 : ATTR1; float4 a2 : ATTR2; float4 a3 : ATTR3;
-               float4 a4 : ATTR4; float4 a5 : ATTR5; float4 a6 : ATTR6; float4 a7 : ATTR7; };
-VSOut VSMain(VSIn i) { VSOut o; o.pos = i.pos; o.a0 = i.a0; o.a1 = i.a1; o.a2 = i.a2; o.a3 = i.a3;
-                       o.a4 = i.a4; o.a5 = i.a5; o.a6 = i.a6; o.a7 = i.a7; return o; }
+               float4 a4 : ATTR4; float4 a5 : ATTR5; float4 a6 : ATTR6; float4 a7 : ATTR7;
+               float4 a8 : ATTR8; float4 a9 : ATTR9; float4 a10 : ATTR10; float4 a11 : ATTR11;
+               float4 a12 : ATTR12; float4 a13 : ATTR13; float4 a14 : ATTR14; float4 a15 : ATTR15; };
+VSOut VSMain(VSIn i) { VSOut o; o.pos = i.pos;
+                       o.a0 = i.a0; o.a1 = i.a1; o.a2 = i.a2; o.a3 = i.a3;
+                       o.a4 = i.a4; o.a5 = i.a5; o.a6 = i.a6; o.a7 = i.a7;
+                       o.a8 = i.a8; o.a9 = i.a9; o.a10 = i.a10; o.a11 = i.a11;
+                       o.a12 = i.a12; o.a13 = i.a13; o.a14 = i.a14; o.a15 = i.a15; return o; }
 )";
 
 // Dessine "FPS: xx" dans un buffer RGBA (police bitmap 5x7)
