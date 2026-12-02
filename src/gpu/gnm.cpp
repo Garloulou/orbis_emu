@@ -1875,7 +1875,11 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
         return compute_vert(v_idx, s_rstats.vm_ok_verts, s_rstats.vm_fail_verts, cur_inst_id);
     };
 
-    if (use_vs_vm && index_count >= 64 && !s_vcache.empty()) {
+    bool vs_vm_prepass_done = false;
+    auto run_vs_vm_prepass = [&]() {
+        if (vs_vm_prepass_done) return;
+        vs_vm_prepass_done = true;
+        if (use_vs_vm && index_count >= 64 && !s_vcache.empty()) {
         static std::vector<uint32_t> s_qstamp;
         static std::vector<uint32_t> s_uniq;
         if (s_qstamp.size() < s_vcache.size()) s_qstamp.resize(s_vcache.size(), 0);
@@ -1960,7 +1964,8 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 s_rstats.vm_fail_verts += wfail[w];
             }
         }
-    }
+        }
+    };
 
     uint32_t h = static_cast<uint32_t>(m_state.total_draws * 2654435761U);
     uint8_t base_r = 80 + ((h >> 0) & 0x9F);
@@ -2180,6 +2185,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
             }
 
             // Construction des sommets (position clip + attributs remappes par SPI_PS_INPUT_CNTL)
+            run_vs_vm_prepass();
             static std::vector<GcnVertex> s_gv;
             static std::vector<uint32_t> s_gidx;
             static std::vector<uint32_t> s_vremap;
@@ -2316,6 +2322,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
 
     // Fast-path GPU matériel Direct3D 12
     if (use_d3d) {
+        run_vs_vm_prepass();
         const uint32_t inst_count = std::min<uint32_t>(std::max<uint32_t>(m_state.num_instances, 1u), 4096u);
         static std::vector<RenderVertex> s_d3d_verts;
         s_d3d_verts.clear();
