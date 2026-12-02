@@ -66,7 +66,7 @@ public:
     static constexpr uint64_t  TOTAL_FLEXIBLE_MEMORY = 4ULL * 1024 * 1024 * 1024; // 4 Go (extensible)
     static constexpr uintptr_t PS4_USER_ADDR_MIN     = 0x0000000000400000ULL;
     static constexpr uintptr_t PS4_USER_ADDR_MAX     = 0x00007FFFFFFFFFFFULL;
-    static constexpr uintptr_t PROBE_RANGE_START     = 0x0000001000000000ULL;
+    static constexpr uintptr_t PROBE_RANGE_START     = 0x0000008000000000ULL;
     static constexpr uintptr_t PROBE_RANGE_END       = 0x000000F000000000ULL;
 
     VirtualMemoryManager();

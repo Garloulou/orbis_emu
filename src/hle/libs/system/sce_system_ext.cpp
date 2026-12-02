@@ -330,7 +330,7 @@ static int SYSV_ABI hle_sceAjmBatchErrorDump(const void* err, int32_t num) {
 }
 
 // =========================================================================
-// Peripheriques absents : camera, Move, PS VR (Hmd), VR tracker
+// Peripheriques absents : camera, Move
 // =========================================================================
 static constexpr int CAMERA_ERR_NOT_OPEN = static_cast<int>(0x802E0004);
 static int SYSV_ABI hle_camera_not_open() { return CAMERA_ERR_NOT_OPEN; }
@@ -338,16 +338,6 @@ static int SYSV_ABI hle_sceCameraIsValidFrameData(int32_t handle, const void* fr
 static constexpr int MOVE_ERR_INVALID_HANDLE = static_cast<int>(0x80EE0004);
 static int SYSV_ABI hle_move_invalid_handle() { return MOVE_ERR_INVALID_HANDLE; }
 static int SYSV_ABI hle_sceMoveTerm() { return 0; }
-static constexpr int HMD_ERR_NOT_CONNECTED = static_cast<int>(0x81110007);
-static int SYSV_ABI hle_hmd_not_connected() { return HMD_ERR_NOT_CONNECTED; }
-// Reprojection : aucun casque -> configuration acceptee, rien a afficher
-static int SYSV_ABI hle_sceHmdReprojectionQueryAlign() { return 0x100; }
-static int SYSV_ABI hle_sceHmdReprojectionQueryOnionSize() { return 0x100000; }
-static int SYSV_ABI hle_sceHmdReprojectionQueryGarlicSize() { return 0x100000; }
-static int SYSV_ABI hle_hmd_reproj_ok() { return 0; }
-static constexpr int VRTRACKER_ERR_NOT_CONNECTED = static_cast<int>(0x81120013);
-static int SYSV_ABI hle_vrtracker_ok() { return 0; }
-static int SYSV_ABI hle_vrtracker_not_connected() { return VRTRACKER_ERR_NOT_CONNECTED; }
 
 // =========================================================================
 // Outils GPU : Razor (profileur) absent, GnmValidate desactive
@@ -506,25 +496,6 @@ void register_sce_system_ext(SyscallManager& mgr) {
     for (const char* n : {"sceMoveGetDeviceInfo", "sceMoveReadStateRecent", "sceMoveSetLightSphere", "sceMoveSetVibration"})
         REG_HLE(n, hle_move_invalid_handle);
     REG_HLE("sceMoveTerm", hle_sceMoveTerm);
-    // PS VR
-    REG_HLE("sceHmdGet2DEyeOffset", hle_hmd_not_connected);
-    REG_HLE("sceHmdGetFieldOfView", hle_hmd_not_connected);
-    REG_HLE("sceHmdReprojectionQueryGarlicBuffAlign", hle_sceHmdReprojectionQueryAlign);
-    REG_HLE("sceHmdReprojectionQueryOnionBuffAlign", hle_sceHmdReprojectionQueryAlign);
-    REG_HLE("sceHmdReprojectionQueryGarlicBuffSize", hle_sceHmdReprojectionQueryGarlicSize);
-    REG_HLE("sceHmdReprojectionQueryOnionBuffSize", hle_sceHmdReprojectionQueryOnionSize);
-    for (const char* n : {"sceHmdReprojectionInitialize", "sceHmdReprojectionFinalize", "sceHmdReprojectionClearUserEventStart",
-                          "sceHmdReprojectionSetDisplayBuffers", "sceHmdReprojectionSetOutputMinColor", "sceHmdReprojectionSetUserEventEnd",
-                          "sceHmdReprojectionSetUserEventStart", "sceHmdReprojectionStart", "sceHmdReprojectionStart2dVr",
-                          "sceHmdReprojectionStartMultilayer", "sceHmdReprojectionStartWithOverlay", "sceHmdReprojectionStop",
-                          "sceHmdReprojectionUnsetDisplayBuffers"})
-        REG_HLE(n, hle_hmd_reproj_ok);
-    for (const char* n : {"sceVrTrackerInit", "sceVrTrackerTerm", "sceVrTrackerNotifyEndOfCpuProcess", "sceVrTrackerUnregisterDevice",
-                          "sceVrTrackerGpuWait", "sceVrTrackerCpuProcess", "sceVrTrackerGpuWaitAndCpuProcess", "sceVrTrackerUpdateMotionSensorData"})
-        REG_HLE(n, hle_vrtracker_ok);
-    for (const char* n : {"sceVrTrackerRegisterDevice", "sceVrTrackerGetResult", "sceVrTrackerGetTime", "sceVrTrackerGpuSubmit",
-                          "sceVrTrackerRecalibrate", "sceVrTrackerResetOrientationRelative", "sceVrTrackerGetPlayAreaWarningInfo"})
-        REG_HLE(n, hle_vrtracker_not_connected);
     // Outils GPU
     REG_HLE("sceRazorIsLoaded", hle_sceRazorIsLoaded);
     for (const char* n : {"sceRazorCaptureCommandBuffersOnlyImmediate", "sceRazorCaptureCommandBuffersOnlySinceLastFlip",

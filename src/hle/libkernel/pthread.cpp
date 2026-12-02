@@ -269,11 +269,29 @@ static std::shared_ptr<HostThreadObj> thread_for_affinity(uintptr_t thread) {
                           thread == reinterpret_cast<uintptr_t>(t_this_thread.get()))) return t_this_thread;
     return find_thread_locked(thread);
 }
+static void apply_host_affinity(const std::shared_ptr<HostThreadObj>& t, uint64_t mask) {
+#ifdef _WIN32
+    if (!t || !t->native_handle || mask == 0) return;
+    DWORD_PTR proc_mask = 0, sys_mask = 0;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask)) {
+        DWORD_PTR eff = static_cast<DWORD_PTR>(mask) & proc_mask;
+        if (eff != 0) SetThreadAffinityMask(t->native_handle, eff);
+    }
+#else
+    (void)t; (void)mask;
+#endif
+}
+
 static int SYSV_ABI hle_scePthreadSetaffinity(uintptr_t thread, uint64_t mask) {
     static std::atomic<int> s_log{0};
     if (std::getenv("ORBIS_TRACE_WAIT") && s_log.fetch_add(1) < 40) std::cout << "[HLE - scePthreadSetaffinity] thread=0x" << std::hex << thread << " mask=0x" << mask << std::dec << "\n";
-    std::lock_guard<std::mutex> lock(g_thread_mutex);
-    if (auto t = thread_for_affinity(thread)) t->affinity.store(mask ? mask : 0x7F);
+    std::shared_ptr<HostThreadObj> t;
+    {
+        std::lock_guard<std::mutex> lock(g_thread_mutex);
+        t = thread_for_affinity(thread);
+        if (t) t->affinity.store(mask ? mask : 0x7F);
+    }
+    if (t && mask && mask != 0x7F) apply_host_affinity(t, mask);
     return 0;
 }
 static int SYSV_ABI hle_scePthreadGetaffinity(uintptr_t thread, uint64_t* mask) {
@@ -373,7 +391,20 @@ static int SYSV_ABI hle_pthread_join(uintptr_t thread, void** retval) {
     return 0;
 }
 
+using CleanupFn = void (SYSV_ABI *)(void*);
+struct CleanupEntry { CleanupFn fn; void* arg; };
+static thread_local std::vector<CleanupEntry> t_cleanup_stack;
+
+static void run_cleanup_handlers() {
+    while (!t_cleanup_stack.empty()) {
+        CleanupEntry e = t_cleanup_stack.back();
+        t_cleanup_stack.pop_back();
+        if (e.fn) e.fn(e.arg);
+    }
+}
+
 static void SYSV_ABI hle_pthread_exit(void* retval) {
+    run_cleanup_handlers();
     run_tls_destructors();
     if (t_this_thread && SyscallManager::instance()) {
         auto obj = t_this_thread;
@@ -456,6 +487,9 @@ static int SYSV_ABI hle_scePthreadCreate(uintptr_t* thread, const void* attr, vo
             std::lock_guard<std::mutex> wlk(obj->wait_mtx);
             obj->ready.store(true, std::memory_order_release);
         }
+        if (uint64_t m = obj->affinity.load(); m && m != 0x7F) {
+            apply_host_affinity(obj, m);
+        }
         obj->sleep_cv.notify_all();
 
         void* ret = start_routine(arg);
@@ -463,6 +497,7 @@ static int SYSV_ABI hle_scePthreadCreate(uintptr_t* thread, const void* attr, vo
                   obj->thread_name, static_cast<unsigned long long>(obj->id),
                   static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(ret)));
 
+        run_cleanup_handlers();
         run_tls_destructors();
         if (obj->tcb_addr && SyscallManager::instance()) {
             SyscallManager::free_thread_tcb(SyscallManager::instance()->vm(), obj->tcb_addr);
@@ -519,8 +554,17 @@ static int SYSV_ABI hle_scePthreadGetthreadid() {
     return 1;
 }
 static int SYSV_ABI hle_scePthreadYield() { TRACE_TICK("scePthreadYield"); adaptive_yield(); return 0; }
-static int SYSV_ABI hle_pthread_cleanup_push(void* routine, void* arg) { (void)routine; (void)arg; return 0; }
-static int SYSV_ABI hle_pthread_cleanup_pop(int execute) { (void)execute; return 0; }
+static int SYSV_ABI hle_pthread_cleanup_push(void* routine, void* arg) {
+    t_cleanup_stack.push_back({reinterpret_cast<CleanupFn>(routine), arg});
+    return 0;
+}
+static int SYSV_ABI hle_pthread_cleanup_pop(int execute) {
+    if (t_cleanup_stack.empty()) return 0;
+    CleanupEntry e = t_cleanup_stack.back();
+    t_cleanup_stack.pop_back();
+    if (execute && e.fn) e.fn(e.arg);
+    return 0;
+}
 
 // -------------------------------------------------------------------------
 // Enregistrement des symboles HLE de ce module

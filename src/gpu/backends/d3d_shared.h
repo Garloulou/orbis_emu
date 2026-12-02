@@ -1,7 +1,7 @@
 #pragma once
 // =========================================================================
-// Elements communs aux backends Direct3D 11 et Direct3D 12 :
-//  - shaders HLSL du pipeline "simple" (sommets D3D11Vertex) et VS passe-plat GCN
+// Elements communs Direct3D 12 :
+//  - shaders HLSL du pipeline "simple" (sommets RenderVertex) et VS passe-plat GCN
 //  - rendu CPU du compteur FPS (overlay)
 //  - ecriture BMP pour les dumps de frame / render targets
 // =========================================================================

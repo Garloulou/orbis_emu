@@ -218,7 +218,7 @@ static int SYSV_ABI hle___elf_phdr_match_addr(void* info, void* addr) {
 
 static const char* describe_debug_exception_code(int error) {
     switch (static_cast<uint32_t>(error)) {
-        case 0xa0020013u: return "LIBC_HEAP_INIT_FAILURE (mspace_create failed - sceKernelMapNamedFlexibleMemory returned ENOMEM during libc.prx init)";
+        case 0xa0020013u: return "LIBC_HEAP_INIT_FAILURE (sceLibcMspaceCreate failed during libc.prx init)";
         case 0x80020001u: return "EPERM";
         case 0x80020016u: return "EINVAL";
         case 0x8002000Cu: return "ENOMEM";

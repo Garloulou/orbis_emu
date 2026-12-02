@@ -168,6 +168,8 @@ static std::unordered_map<int, VirtualDirHandle> g_dir_fds;
 static std::unordered_map<int, VirtualDevType> g_dev_fds;
 static int g_next_dir_fd = 10000;
 static std::unordered_map<int, std::string> g_fd_paths;
+static std::unordered_map<int, int> g_fd_cloexec;
+static std::unordered_map<int, int> g_fd_status_flags;
 
 struct iovec_t {
     void*  iov_base;
@@ -546,6 +548,8 @@ static int SYSV_ABI hle_close(int fd) {
             return 0;
         }
         g_fd_paths.erase(fd);
+        g_fd_cloexec.erase(fd);
+        g_fd_status_flags.erase(fd);
 #ifdef _WIN32
         res = _close(fd);
 #else
@@ -779,13 +783,79 @@ static int SYSV_ABI hle_chmod(const char* path, int mode) {
     return 0;
 }
 
+static bool vfs_is_valid_fd_locked(int fd) {
+    if (fd >= 0 && fd <= 2) return true;
+    return g_fd_paths.count(fd) || g_dir_fds.count(fd) || g_dev_fds.count(fd);
+}
+
 static int SYSV_ABI hle_fcntl(int fd, int cmd, int64_t arg) {
-    (void)fd; (void)cmd; (void)arg;
-    return 0;
+    std::lock_guard<std::mutex> lock(g_vfs_mutex);
+    if (!vfs_is_valid_fd_locked(fd)) {
+        t_errno = 9; // EBADF
+        return -1;
+    }
+    switch (cmd) {
+        case 0: // F_DUPFD
+        case 17: { // F_DUPFD_CLOEXEC
+            int newfd = -1;
+            if (g_fd_paths.count(fd)) {
+#ifdef _WIN32
+                newfd = _dup(fd);
+#else
+                newfd = ::fcntl(fd, F_DUPFD, static_cast<int>(arg));
+#endif
+                if (newfd >= 0) g_fd_paths[newfd] = g_fd_paths[fd];
+            } else if (g_dir_fds.count(fd)) {
+                newfd = g_next_dir_fd++;
+                g_dir_fds[newfd] = g_dir_fds[fd];
+            } else if (g_dev_fds.count(fd)) {
+                newfd = g_next_dir_fd++;
+                g_dev_fds[newfd] = g_dev_fds[fd];
+            }
+            if (newfd < 0) { t_errno = 9; return -1; }
+            if (cmd == 17) g_fd_cloexec[newfd] = 1;
+            return newfd;
+        }
+        case 1: // F_GETFD
+            return g_fd_cloexec[fd];
+        case 2: // F_SETFD
+            g_fd_cloexec[fd] = static_cast<int>(arg) & 1;
+            return 0;
+        case 3: // F_GETFL
+            return g_fd_status_flags[fd];
+        case 4: // F_SETFL
+            g_fd_status_flags[fd] = static_cast<int>(arg);
+            return 0;
+        default:
+            return 0;
+    }
 }
 
 static int SYSV_ABI hle_ioctl(int fd, unsigned long request, void* arg) {
-    (void)fd; (void)request; (void)arg;
+    std::lock_guard<std::mutex> lock(g_vfs_mutex);
+    if (!vfs_is_valid_fd_locked(fd)) {
+        t_errno = 9; // EBADF
+        return -1;
+    }
+    if (request == 0x4004667Fu && arg) { // FIONREAD
+        int avail = 0;
+        if (g_fd_paths.count(fd)) {
+#ifdef _WIN32
+            int64_t cur = _telli64(fd);
+            int64_t len = _filelengthi64(fd);
+            if (cur >= 0 && len > cur) {
+                avail = static_cast<int>(std::min<int64_t>(len - cur, INT32_MAX));
+            }
+#endif
+        }
+        *reinterpret_cast<int*>(arg) = avail;
+        return 0;
+    }
+    if (request == 0x8004667Eu && arg) { // FIONBIO
+        int nb = *reinterpret_cast<const int*>(arg);
+        if (nb) g_fd_status_flags[fd] |= 0x4; else g_fd_status_flags[fd] &= ~0x4;
+        return 0;
+    }
     return 0;
 }
 

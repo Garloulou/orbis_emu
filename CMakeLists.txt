@@ -87,16 +87,15 @@ add_executable(orbis_emu
     src/core/memory.cpp
     src/core/syscalls.cpp
 
-    # GPU, GNM, traducteur GCN & backends de rendu
+    # GPU, GNM, traducteur GCN & backend de rendu D3D12
     src/gpu/display.cpp
     src/gpu/gnm.cpp
-    src/gpu/backends/d3d11_backend.cpp
     src/gpu/backends/d3d12_backend.cpp
-    src/gpu/backends/opengl_backend.cpp
     src/gpu/gcn/gcn_vm.cpp
     src/gpu/gcn/gcn_shader_compiler.cpp
     src/gpu/gcn/gcn_ps_translator.cpp
     src/gpu/gcn/gcn_vs_translator.cpp
+    src/gpu/gcn/gcn_cs_translator.cpp
 
     # Decodage video
     src/video/videodec.cpp
@@ -108,7 +107,7 @@ add_executable(orbis_emu
 target_include_directories(orbis_emu PRIVATE src)
 
 target_link_libraries(orbis_emu PRIVATE
-    user32 gdi32 winmm winhttp ws2_32 d3d11 d3d12 dxgi d3dcompiler opengl32 mfplat mfuuid mfreadwrite ole32 windowscodecs shlwapi bcrypt dbghelp)
+    user32 gdi32 winmm winhttp ws2_32 d3d12 dxgi d3dcompiler mfplat mfuuid mfreadwrite ole32 windowscodecs shlwapi bcrypt dbghelp)
 
 if(MINGW AND ORBIS_STATIC_RUNTIME)
     target_link_options(orbis_emu PRIVATE -static -static-libgcc -static-libstdc++)

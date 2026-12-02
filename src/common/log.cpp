@@ -278,6 +278,7 @@ void emit_formatted(Comp c, Level lvl, const std::string& line) {
     if (static_cast<uint8_t>(lvl) >= static_cast<uint8_t>(st.cfg.console_level)) {
         FILE* con = (static_cast<uint8_t>(lvl) >= static_cast<uint8_t>(Level::ERR)) ? stderr : stdout;
         std::fwrite(line.data(), 1, line.size(), con);
+        std::fflush(con);
     }
 }
 

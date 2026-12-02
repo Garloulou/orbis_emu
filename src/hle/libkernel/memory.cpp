@@ -395,6 +395,62 @@ static int SYSV_ABI hle_sceKernelMemoryPoolDecommit(void* addr, size_t len, int 
     return 0;
 }
 
+struct SceKernelBatchMapEntry {
+    uint64_t start;
+    uint64_t offset;
+    uint64_t length;
+    uint8_t  protection;
+    uint8_t  type;
+    uint16_t reserved;
+    int32_t  operation;
+};
+static_assert(sizeof(SceKernelBatchMapEntry) == 32, "SceKernelBatchMapEntry size");
+
+static int SYSV_ABI hle_sceKernelBatchMap2(const SceKernelBatchMapEntry* entries, int32_t numEntries, int32_t* numProcessed, int32_t flags) {
+    (void)flags;
+    if (numProcessed) *numProcessed = 0;
+    if (numEntries < 0 || (numEntries > 0 && !entries) || !SyscallManager::instance()) return SCE_ERR_EINVAL;
+    auto& vm = SyscallManager::instance()->vm();
+    int32_t done = 0;
+    for (int32_t i = 0; i < numEntries; ++i) {
+        const auto& e = entries[i];
+        if (e.length == 0) { ++done; continue; }
+        void* addr = reinterpret_cast<void*>(e.start);
+        MemoryProtection prot = VirtualMemoryManager::from_ps4_prot(e.protection);
+        int rc = 0;
+        switch (e.operation) {
+            case 0: // SCE_KERNEL_MAP_OP_MAP_DIRECT
+                rc = vm.map_direct_memory(&addr, static_cast<size_t>(e.length), prot, SCE_MAP_FIXED,
+                                          e.offset, VirtualMemoryManager::PAGE_SIZE, "BatchDirect");
+                break;
+            case 1: // SCE_KERNEL_MAP_OP_UNMAP
+                vm.unmap_memory(addr, static_cast<size_t>(e.length));
+                break;
+            case 2: // SCE_KERNEL_MAP_OP_PROTECT
+            case 4: // SCE_KERNEL_MAP_OP_TYPE_PROTECT
+                if (!vm.protect(addr, static_cast<size_t>(e.length), prot)) rc = SCE_ERR_EACCES;
+                break;
+            case 3: // SCE_KERNEL_MAP_OP_MAP_FLEXIBLE
+                rc = vm.map_flexible_memory(&addr, static_cast<size_t>(e.length), prot, SCE_MAP_FIXED, "BatchFlex");
+                break;
+            default:
+                rc = SCE_ERR_EINVAL;
+                break;
+        }
+        if (rc != 0) {
+            if (numProcessed) *numProcessed = done;
+            return rc;
+        }
+        ++done;
+    }
+    if (numProcessed) *numProcessed = done;
+    return 0;
+}
+
+static int SYSV_ABI hle_sceKernelBatchMap(const SceKernelBatchMapEntry* entries, int32_t numEntries, int32_t* numProcessed) {
+    return hle_sceKernelBatchMap2(entries, numEntries, numProcessed, 0);
+}
+
 // -------------------------------------------------------------------------
 // Enregistrement des symboles HLE de ce module
 // -------------------------------------------------------------------------
@@ -434,6 +490,8 @@ void register_kernel_memory(SyscallManager& mgr) {
     REG_HLE("sceKernelMemoryPoolReserve", hle_sceKernelMemoryPoolReserve);
     REG_HLE("sceKernelMemoryPoolCommit", hle_sceKernelMemoryPoolCommit);
     REG_HLE("sceKernelMemoryPoolDecommit", hle_sceKernelMemoryPoolDecommit);
+    REG_HLE("sceKernelBatchMap", hle_sceKernelBatchMap);
+    REG_HLE("sceKernelBatchMap2", hle_sceKernelBatchMap2);
 }
 
 } // namespace Kernel

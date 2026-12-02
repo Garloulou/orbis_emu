@@ -11,12 +11,35 @@
 // =========================================================================
 
 #include "hle/hle_internal.h"
+#include <unordered_set>
 
 namespace Kernel {
 
+static std::mutex g_tk_trophy_mtx;
+static std::unordered_set<const void*> g_tk_trophy_reqs;
+
 static int SYSV_ABI tk_ok() { return 0; }
 static void SYSV_ABI tk_ctor(void* self) { (void)self; }
-static void SYSV_ABI tk_dtor(void* self) { (void)self; }
+static void SYSV_ABI tk_dtor(void* self) {
+    if (!self) return;
+    std::lock_guard<std::mutex> lk(g_tk_trophy_mtx);
+    g_tk_trophy_reqs.erase(self);
+}
+static void SYSV_ABI tk_trophy_ctor(void* self) {
+    if (!self) return;
+    std::lock_guard<std::mutex> lk(g_tk_trophy_mtx);
+    g_tk_trophy_reqs.insert(self);
+}
+static int SYSV_ABI tk_execute_request(void* req, void* resp) {
+    (void)resp;
+    if (req) {
+        std::lock_guard<std::mutex> lk(g_tk_trophy_mtx);
+        if (g_tk_trophy_reqs.count(req) != 0) {
+            return 0; // Trophees locaux geres hors ligne
+        }
+    }
+    return static_cast<int>(0x80550006); // SCE_NP_ERROR_SIGNED_OUT
+}
 static void* SYSV_ABI tk_assign(void* self, const void* other) { (void)other; return self; }
 // Resultat vide commun (lecture seule par le jeu)
 alignas(64) static uint8_t g_tk_empty[0x4000] = {};
@@ -351,12 +374,17 @@ static const char* const k_ok[] = {
     nullptr};
 
 void register_sce_nptoolkit(SyscallManager& mgr) {
-    for (const char* const* n = k_ctor; *n; ++n) REG_HLE(*n, tk_ctor);
+    for (const char* const* n = k_ctor; *n; ++n) {
+        if (std::strstr(*n, "6Trophy7Request")) REG_HLE(*n, tk_trophy_ctor);
+        else REG_HLE(*n, tk_ctor);
+    }
     for (const char* const* n = k_dtor; *n; ++n) REG_HLE(*n, tk_dtor);
     for (const char* const* n = k_assign; *n; ++n) REG_HLE(*n, tk_assign);
     for (const char* const* n = k_get; *n; ++n) REG_HLE(*n, tk_get);
     for (const char* const* n = k_ok; *n; ++n) REG_HLE(*n, tk_ok);
     REG_HLE("_ZN3sce7Toolkit2NP2V24Core18getMemoryPoolStatsERNS3_15MemoryPoolStatsE", tk_memory_pool_stats);
+    mgr.register_symbol("buMmdpEwRuM#nptk", Loader::decode_ps4_b64_nid("buMmdpEwRuM"),
+                        reinterpret_cast<uintptr_t>(&tk_execute_request));
 }
 
 } // namespace Kernel
