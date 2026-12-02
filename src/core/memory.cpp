@@ -542,7 +542,9 @@ void* VirtualMemoryManager::allocate_aligned_locked(uintptr_t preferred_addr, si
         return nullptr;
     }
 
-    if (!ptr && !fixed && (align > 65536u || is_direct || aligned_size >= 0x10000000ULL)) {
+    // Privilégier la plage [0x10_0000_0000 .. 0xF0_0000_0000) pour toutes les allocations non-fixes :
+    // Sony libc.prx (sceLibcMspaceCreate) rejette toute adresse >= 0xFC_0000_0000 (ex. 0x265_xxxx_xxxx de VirtualAlloc(nullptr)).
+    if (!ptr && !fixed) {
         size_t probe_align = (align > 65536u) ? align : 65536u;
         uintptr_t cursor = m_next_aligned_probe;
         bool wrapped_once = false;
@@ -587,34 +589,6 @@ void* VirtualMemoryManager::allocate_aligned_locked(uintptr_t preferred_addr, si
         } else {
             ptr = VirtualAlloc(nullptr, aligned_size, MEM_RESERVE | MEM_COMMIT, win_prot);
             if (ptr) alloc_base = reinterpret_cast<uintptr_t>(ptr);
-        }
-    }
-
-    // Si VirtualAlloc(nullptr) a échoué (ex: gros bloc comme 0x15800000), sonde le probe range
-    if (!ptr && !fixed) {
-        size_t probe_align = (align > 65536u) ? align : 65536u;
-        uintptr_t cursor = m_next_aligned_probe;
-        bool wrapped_once = false;
-        for (int tries = 0; tries < 256 && !ptr; ++tries) {
-            bool wrapped = false;
-            uintptr_t candidate = next_untracked_probe_locked(cursor, aligned_size, probe_align, &wrapped);
-            if (candidate == 0 || (wrapped && wrapped_once)) break;
-            if (wrapped) wrapped_once = true;
-
-            ptr = VirtualAlloc(reinterpret_cast<LPVOID>(candidate), aligned_size,
-                               MEM_RESERVE | MEM_COMMIT, win_prot);
-            if (ptr) {
-                alloc_base = reinterpret_cast<uintptr_t>(ptr);
-                uintptr_t next_pos = align_up(candidate + aligned_size, probe_align);
-                m_next_aligned_probe = (next_pos == 0 || next_pos >= PROBE_RANGE_END) ? PROBE_RANGE_START : next_pos;
-            } else {
-                cursor = align_up(candidate + probe_align, probe_align);
-                if (cursor == 0 || cursor >= PROBE_RANGE_END) {
-                    if (wrapped_once) break;
-                    cursor = PROBE_RANGE_START;
-                    wrapped_once = true;
-                }
-            }
         }
     }
 #else
@@ -1404,10 +1378,10 @@ int VirtualMemoryManager::release_direct_memory(uint64_t start, size_t length) {
         free_locked(slice.first, slice.second);
     }
 
-    LOG_DEBUG(MEMORY, "release_direct start=0x%llX size=0x%llX unmapped_slices=%zu",
+    LOG_DEBUG(MEMORY, "release_direct start=0x%llX size=0x%llX unmapped_slices=%llu",
               static_cast<unsigned long long>(rel_start),
               static_cast<unsigned long long>(rel_end - rel_start),
-              to_unmap.size());
+              static_cast<unsigned long long>(to_unmap.size()));
     return 0;
 }
 

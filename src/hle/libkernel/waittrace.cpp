@@ -73,8 +73,9 @@ bool wt_enabled() {
                     if (ms >= dl_ms) ++stuck_count;
                 }
                 if (stuck_count > 0) {
-                    LOG_WARN(KERNEL, "Blocage potentiel detecte: %zu thread(s) en attente > %lld ms (total=%zu)",
-                             stuck_count, static_cast<long long>(dl_ms), g_waits.size());
+                    LOG_WARN(KERNEL, "Blocage potentiel detecte: %llu thread(s) en attente > %lld ms (total=%llu)",
+                             static_cast<unsigned long long>(stuck_count), static_cast<long long>(dl_ms),
+                             static_cast<unsigned long long>(g_waits.size()));
                     for (const auto& [tid, e] : g_waits) {
                         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - e.t0).count();
                         LOG_WARN(KERNEL, "  tid=%lu wait=%s obj=0x%llX ret=0x%llX duree=%lld ms pile=[%llX %llX %llX %llX %llX %llX]",

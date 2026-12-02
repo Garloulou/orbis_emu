@@ -2,6 +2,7 @@
 #include "gpu/gcn/gcn_vm.h"
 #include "gpu/gcn/gcn_ps_translator.h"
 #include "gpu/gcn/gcn_vs_translator.h"
+#include "gpu/gcn/gcn_cs_translator.h"
 #include "gpu/gcn/gcn_shader_compiler.h"
 #include "gpu/render_backend.h"
 #include "video/videodec.h"
@@ -538,6 +539,47 @@ void GnmProcessor::process_dcb(const uint32_t* dwords, uint32_t num_dwords, int 
     }
 }
 
+static void dispatch_compute_common(GpuState& state, uint64_t cs_pc, uint32_t gx, uint32_t gy, uint32_t gz) {
+    if (cs_pc == 0 || gx == 0 || gy == 0 || gz == 0) return;
+    auto ct0 = std::chrono::steady_clock::now();
+    bool gpu_ok = false;
+    static const bool s_gcn_cs = []() { const char* e = std::getenv("ORBIS_GCN_CS"); return !(e && *e == '0'); }();
+    if (s_gcn_cs && active_render_backend().is_initialized()) {
+        GcnCsConfig ccfg;
+        ccfg.ntx = state.sh_regs[0x207] & 0xFFFFU;
+        ccfg.nty = state.sh_regs[0x208] & 0xFFFFU;
+        ccfg.ntz = state.sh_regs[0x209] & 0xFFFFU;
+        if (ccfg.ntx == 0 || ccfg.ntx > 1024) ccfg.ntx = 64;
+        if (ccfg.nty == 0 || ccfg.nty > 1024) ccfg.nty = 1;
+        if (ccfg.ntz == 0 || ccfg.ntz > 1024) ccfg.ntz = 1;
+        ccfg.rsrc2 = state.sh_regs[0x213];
+        ccfg.user_sgpr = (ccfg.rsrc2 >> 1) & 0x1FU;
+        if (ccfg.user_sgpr == 0 || ccfg.user_sgpr > 16) ccfg.user_sgpr = 16;
+        uint32_t cs_ud[16];
+        for (int k = 0; k < 16; ++k) cs_ud[k] = state.sh_regs[SH_SPI_SHADER_USER_DATA_CS0 + k];
+        const GcnCsProgram* cprog = gcn_get_cs_program(cs_pc, ccfg, cs_ud);
+        static thread_local std::vector<uint32_t> s_cs_slots;
+        if (cprog && cprog->ok && gcn_cs_eval_scalars(*cprog, cs_pc, ccfg, cs_ud, s_cs_slots)) {
+            uint32_t cs_bufs[GCN_CS_MAX_BUFS][4]{};
+            const uint32_t nbuf = static_cast<uint32_t>(std::min<size_t>(cprog->bufs.size(), GCN_CS_MAX_BUFS));
+            for (uint32_t b = 0; b < nbuf; ++b) {
+                for (int k = 0; k < 4; ++k) {
+                    const int sl = cprog->bufs[b].cs_slot[k];
+                    cs_bufs[b][k] = (sl >= 0 && static_cast<size_t>(sl) < s_cs_slots.size()) ? s_cs_slots[sl] : 0u;
+                }
+            }
+            gpu_ok = active_render_backend().dispatch_compute(
+                gx, gy, gz, cprog, s_cs_slots.data(),
+                static_cast<uint32_t>(s_cs_slots.size()), cs_bufs, nbuf);
+        }
+    }
+    if (!gpu_ok) {
+        GcnVm::run_compute_shader(state, cs_pc, gx, gy, gz);
+    }
+    g_gnm_prof.cs_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - ct0).count());
+    ++g_gnm_prof.cs_cnt;
+}
+
 void GnmProcessor::handle_type3(uint8_t opcode, uint32_t header, const uint32_t* payload, uint32_t count) {
     (void)header;
     switch (opcode) {
@@ -698,9 +740,21 @@ void GnmProcessor::handle_type3(uint8_t opcode, uint32_t header, const uint32_t*
             break;
         }
 
-        case 0x46:   // EVENT_WRITE (flush de caches, statistiques)
+        case 0x46: { // EVENT_WRITE (flush de caches, statistiques, occlusion ZPASS_DONE)
             LOG_TRACE(PM4, "%s count=%u", OrbisNames::pm4_opcode_name(opcode), count);
+            if (count >= 3) {
+                const uint32_t event_idx = (payload[0] >> 8) & 0xFU;
+                if (event_idx == 1U || event_idx == 2U) {
+                    const uint64_t addr = static_cast<uint64_t>(payload[1] & ~7U) |
+                                          (static_cast<uint64_t>(payload[2] & 0xFFFFU) << 32);
+                    if (addr && is_writable_gpu_ptr(addr, 8)) {
+                        const uint64_t val = 1000ULL;
+                        std::memcpy(reinterpret_cast<void*>(addr), &val, 8);
+                    }
+                }
+            }
             break;
+        }
         case 0x58: { // ACQUIRE_MEM (synchronisation / invalidation de caches sur plage memoire)
             LOG_TRACE(PM4, "%s count=%u", OrbisNames::pm4_opcode_name(opcode), count);
             if (count >= 5) {
@@ -786,11 +840,29 @@ void GnmProcessor::handle_type3(uint8_t opcode, uint32_t header, const uint32_t*
                                  (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_LO_CS]) << 8);
                 LOG_DEBUG(PM4, "DISPATCH_DIRECT (%u, %u, %u) cs_pc=0x%llX",
                           payload[0], payload[1], payload[2], static_cast<unsigned long long>(cs_pc));
-                if (cs_pc != 0) {
-                    auto ct0 = std::chrono::steady_clock::now();
-                    GcnVm::run_compute_shader(m_state, cs_pc, payload[0], payload[1], payload[2]);
-                    g_gnm_prof.cs_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - ct0).count());
-                    ++g_gnm_prof.cs_cnt;
+                dispatch_compute_common(m_state, cs_pc, payload[0], payload[1], payload[2]);
+            }
+            break;
+        }
+
+        case IT_SET_PREDICATION:
+            break;
+
+        case IT_DISPATCH_INDIRECT: {
+            if (count >= 2) {
+                const uint64_t addr = static_cast<uint64_t>(payload[0] & ~3U) |
+                                      (static_cast<uint64_t>(payload[1] & 0xFFFFU) << 32);
+                if (addr && is_valid_gpu_ptr(addr, 12)) {
+                    uint32_t dims[3]{};
+                    std::memcpy(dims, reinterpret_cast<const void*>(addr), 12);
+                    if (dims[0] && dims[1] && dims[2]) {
+                        uint64_t cs_pc = (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_HI_CS] & 0xFFU) << 40) |
+                                         (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_LO_CS]) << 8);
+                        if (cs_pc) {
+                            ++m_state.total_dispatches;
+                            dispatch_compute_common(m_state, cs_pc, dims[0], dims[1], dims[2]);
+                        }
+                    }
                 }
             }
             break;
@@ -1163,11 +1235,11 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
             } else {
                 s_rt_dims.emplace(cb0_base, std::make_pair(rt_w, rt_h));
             }
-            uint64_t mrt_bases[4]{};
-            uint32_t mrt_infos[4]{};
+            uint64_t mrt_bases[8]{};
+            uint32_t mrt_infos[8]{};
             uint32_t mrt_cnt = 0;
             const uint32_t col_fmt_reg = m_state.context_regs[0x1C5];
-            for (uint32_t r = 0; r < 4; ++r) {
+            for (uint32_t r = 0; r < 8; ++r) {
                 const uint64_t rb = static_cast<uint64_t>(m_state.context_regs[CTX_CB_COLOR0_BASE + r * 15]) << 8;
                 const uint32_t ri = m_state.context_regs[CTX_CB_COLOR0_INFO + r * 15];
                 const uint32_t rf = (ri >> 2) & 0x1FU;
@@ -1483,9 +1555,10 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
     // Quad List (19), Quad Strip (20) ou Polygon (21). Les quads etaient rejetes : Unity
     // s'en sert pour la copie finale camera -> ecran (ecran vide sauf l'interface).
     const uint32_t prim = m_state.primitive_type;
-    const bool prim_ok = (prim == 4 || prim == 5 || prim == 6 || prim == 17 ||
-                          prim == 19 || prim == 20 || prim == 21);
-    if (!prim_ok || index_count < 3 || (prim == 19 && index_count < 4) || (prim == 20 && index_count < 4)) {
+    const bool prim_ok = (prim == 1 || prim == 2 || prim == 3 || prim == 4 || prim == 5 ||
+                          prim == 6 || prim == 17 || prim == 19 || prim == 20 || prim == 21);
+    const uint32_t min_idx = (prim == 1) ? 1U : (prim == 2 || prim == 3) ? 2U : (prim == 19 || prim == 20) ? 4U : 3U;
+    if (!prim_ok || index_count < min_idx) {
         ++s_rstats.skipped_prim;
         return;
     }
@@ -1802,7 +1875,11 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
         return compute_vert(v_idx, s_rstats.vm_ok_verts, s_rstats.vm_fail_verts, cur_inst_id);
     };
 
-    if (use_vs_vm && index_count >= 64 && !s_vcache.empty()) {
+    bool vs_vm_prepass_done = false;
+    auto run_vs_vm_prepass = [&]() {
+        if (vs_vm_prepass_done) return;
+        vs_vm_prepass_done = true;
+        if (use_vs_vm && index_count >= 64 && !s_vcache.empty()) {
         static std::vector<uint32_t> s_qstamp;
         static std::vector<uint32_t> s_uniq;
         if (s_qstamp.size() < s_vcache.size()) s_qstamp.resize(s_vcache.size(), 0);
@@ -1887,7 +1964,8 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 s_rstats.vm_fail_verts += wfail[w];
             }
         }
-    }
+        }
+    };
 
     uint32_t h = static_cast<uint32_t>(m_state.total_draws * 2654435761U);
     uint8_t base_r = 80 + ((h >> 0) & 0x9F);
@@ -1924,7 +2002,10 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
         };
     };
 
-    const uint32_t raw_tris = (prim == 4)  ? (index_count / 3U)
+    const uint32_t raw_tris = (prim == 1)  ? (index_count * 2U)
+                            : (prim == 2)  ? ((index_count / 2U) * 2U)
+                            : (prim == 3)  ? ((index_count - 1U) * 2U)
+                            : (prim == 4)  ? (index_count / 3U)
                             : (prim == 17) ? ((index_count / 3U) * 2U)
                             : (prim == 19) ? ((index_count / 4U) * 2U)
                             : (prim == 20) ? (((index_count - 2U) / 2U) * 2U)
@@ -2034,7 +2115,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
 
             const uint32_t inst_count = std::min<uint32_t>(std::max<uint32_t>(m_state.num_instances, 1u), 4096u);
             static const bool s_gcn_vs = []() { const char* e = std::getenv("ORBIS_GCN_VS"); return !(e && *e == '0'); }();
-            if (s_gcn_vs && prim != 17 && num_tris > 0) {
+            if (s_gcn_vs && prim > 3 && prim != 17 && num_tris > 0) {
                 GcnVsConfig vcfg;
                 vcfg.num_ps_attrs = std::min<uint32_t>(prog->num_attrs, GCN_VS_MAX_ATTRS);
                 for (uint32_t n = 0; n < vcfg.num_ps_attrs; ++n) vcfg.ps_attr_cntl[n] = attr_src[n];
@@ -2104,6 +2185,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
             }
 
             // Construction des sommets (position clip + attributs remappes par SPI_PS_INPUT_CNTL)
+            run_vs_vm_prepass();
             static std::vector<GcnVertex> s_gv;
             static std::vector<uint32_t> s_gidx;
             static std::vector<uint32_t> s_vremap;
@@ -2238,10 +2320,11 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
         }
     }
 
-    // Fast-path GPU matériel Direct3D 11
+    // Fast-path GPU matériel Direct3D 12
     if (use_d3d) {
+        run_vs_vm_prepass();
         const uint32_t inst_count = std::min<uint32_t>(std::max<uint32_t>(m_state.num_instances, 1u), 4096u);
-        static std::vector<D3D11Vertex> s_d3d_verts;
+        static std::vector<RenderVertex> s_d3d_verts;
         s_d3d_verts.clear();
         s_d3d_verts.reserve(static_cast<size_t>(num_tris) * 3U * inst_count);
 
@@ -2291,6 +2374,45 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                     s_d3d_verts.push_back({b.x, b.y, b.z, b.w, b.u, b.v, b.r, b.g, b.b, b.a, 0.0f, 0.0f, 0.0f});
                     s_d3d_verts.push_back({v3.x, v3.y, v3.z, v3.w, v3.u, v3.v, v3.r, v3.g, v3.b, v3.a, 0.0f, 0.0f, 0.0f});
                     s_d3d_verts.push_back({c.x, c.y, c.z, c.w, c.u, c.v, c.r, c.g, c.b, c.a, 0.0f, 0.0f, 0.0f});
+                }
+            } else if (prim == 1 || prim == 2 || prim == 3) {
+                // Expand POINTLIST / LINELIST / LINESTRIP to thin screen-space quads (2 tris each)
+                auto push_sv = [&](const SimpleVert& sv, float dx, float dy) {
+                    float z = gl_clip_z ? (sv.z + sv.w) * 0.5f : sv.z;
+                    float r = sv.r, g = sv.g, b = sv.b;
+                    if (!tsharp_ptr) { r *= dr; g *= dg; b *= db; }
+                    s_d3d_verts.push_back({sv.x + dx * sv.w, sv.y + dy * sv.w, z, sv.w,
+                                           sv.u, sv.v, r, g, b, sv.a, sv.nx, sv.ny, sv.nz});
+                };
+                if (prim == 1) {
+                    const uint32_t np = std::min<uint32_t>(index_count, 500000U);
+                    const float hw = 1.5f / 1280.0f, hh = 1.5f / 720.0f;
+                    for (uint32_t p = 0; p < np; ++p) {
+                        uint32_t i0 = fetch_index(p);
+                        if (i0 >= vb_num_records) continue;
+                        SimpleVert v0 = transform_vert(i0);
+                        push_sv(v0, -hw, -hh); push_sv(v0,  hw, -hh); push_sv(v0,  hw,  hh);
+                        push_sv(v0, -hw, -hh); push_sv(v0,  hw,  hh); push_sv(v0, -hw,  hh);
+                    }
+                } else {
+                    const uint32_t nl = (prim == 2) ? (index_count / 2U) : (index_count - 1U);
+                    const uint32_t cap = std::min<uint32_t>(nl, 500000U);
+                    for (uint32_t l = 0; l < cap; ++l) {
+                        uint32_t i0 = fetch_index(prim == 2 ? l * 2U : l);
+                        uint32_t i1 = fetch_index(prim == 2 ? l * 2U + 1U : l + 1U);
+                        if (i0 >= vb_num_records || i1 >= vb_num_records) continue;
+                        SimpleVert a = transform_vert(i0), b = transform_vert(i1);
+                        float ax = (std::fabs(a.w) > 1e-6f) ? (a.x / a.w) : a.x;
+                        float ay = (std::fabs(a.w) > 1e-6f) ? (a.y / a.w) : a.y;
+                        float bx = (std::fabs(b.w) > 1e-6f) ? (b.x / b.w) : b.x;
+                        float by = (std::fabs(b.w) > 1e-6f) ? (b.y / b.w) : b.y;
+                        float ex = bx - ax, ey = by - ay;
+                        float len = std::sqrt(ex * ex + ey * ey);
+                        float nx = (len > 1e-6f) ? (-ey / len) * (1.5f / 1280.0f) : 0.0f;
+                        float ny = (len > 1e-6f) ? ( ex / len) * (1.5f / 720.0f) : (1.5f / 720.0f);
+                        push_sv(a, -nx, -ny); push_sv(b, -nx, -ny); push_sv(b,  nx,  ny);
+                        push_sv(a, -nx, -ny); push_sv(b,  nx,  ny); push_sv(a,  nx,  ny);
+                    }
                 }
             } else {
                 for (uint32_t t = 0; t < num_tris; ++t) {
@@ -2593,7 +2715,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
             raster_tri(a, b, c, i0, i1, i2);
             raster_tri(b, v3, c, i1, i2, i0);
         }
-    } else {
+    } else if (prim > 3) {
         for (uint32_t t = 0; t < num_tris; ++t) {
             uint32_t i0 = 0, i1 = 0, i2 = 0;
             get_tri_indices(t, i0, i1, i2);

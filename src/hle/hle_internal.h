@@ -7,7 +7,7 @@
 
 #include "core/syscalls.h"
 #include "gpu/display.h"
-#include "gpu/backends/d3d11_backend.h"
+#include "gpu/render_backend.h"
 #include "gpu/gnm.h"
 #include "video/videodec.h"
 #include "loader/elf.h"
@@ -180,7 +180,6 @@ void register_sce_dialog(SyscallManager& mgr);
 void register_sce_font(SyscallManager& mgr);
 void register_sce_fiber(SyscallManager& mgr);
 void register_sce_videodec(SyscallManager& mgr);
-void register_sce_vr(SyscallManager& mgr);
 void register_sce_misc(SyscallManager& mgr);
 void register_kernel_libc_ext(SyscallManager& mgr);
 void register_sce_system_ext(SyscallManager& mgr);

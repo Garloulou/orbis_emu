@@ -479,6 +479,71 @@ static int SYSV_ABI hle_pthread_rwlock_destroy(void* rw) {
     return 0;
 }
 
+// =========================================================================
+// pthread_barrier / scePthreadBarrier
+// =========================================================================
+struct BarrierObj {
+    std::mutex mtx;
+    std::condition_variable cv;
+    uint32_t count = 1;
+    uint32_t arrived = 0;
+    uint64_t generation = 0;
+};
+static std::unordered_map<void*, std::shared_ptr<BarrierObj>> g_barrier_map;
+
+static int SYSV_ABI hle_pthread_barrierattr_init(void* attr) { if (!attr) return 22; *reinterpret_cast<int32_t*>(attr) = 0; return 0; }
+static int SYSV_ABI hle_pthread_barrierattr_destroy(void* attr) { (void)attr; return 0; }
+
+static int SYSV_ABI hle_pthread_barrier_init(void* barrier, const void* attr, uint32_t count) {
+    (void)attr;
+    if (!barrier || count == 0) return 22;
+    auto obj = std::make_shared<BarrierObj>();
+    obj->count = count;
+    std::lock_guard<std::mutex> lk(g_sync_map_mutex);
+    g_barrier_map[barrier] = obj;
+    return 0;
+}
+
+static int SYSV_ABI hle_scePthreadBarrierInit(void* barrier, const void* attr, uint32_t count, const char* name) {
+    (void)name;
+    return hle_pthread_barrier_init(barrier, attr, count) == 0 ? 0 : -0x7FFDFFEA;
+}
+
+static int SYSV_ABI hle_pthread_barrier_destroy(void* barrier) {
+    if (!barrier) return 22;
+    std::lock_guard<std::mutex> lk(g_sync_map_mutex);
+    g_barrier_map.erase(barrier);
+    return 0;
+}
+
+static int SYSV_ABI hle_scePthreadBarrierDestroy(void* barrier) {
+    return hle_pthread_barrier_destroy(barrier) == 0 ? 0 : -0x7FFDFFEA;
+}
+
+static int SYSV_ABI hle_pthread_barrier_wait(void* barrier) {
+    if (!barrier) return 22;
+    std::shared_ptr<BarrierObj> obj;
+    {
+        std::lock_guard<std::mutex> lk(g_sync_map_mutex);
+        auto it = g_barrier_map.find(barrier);
+        if (it == g_barrier_map.end()) return 22;
+        obj = it->second;
+    }
+    std::unique_lock<std::mutex> ulk(obj->mtx);
+    uint64_t gen = obj->generation;
+    if (++obj->arrived >= obj->count) {
+        obj->arrived = 0;
+        ++obj->generation;
+        ulk.unlock();
+        obj->cv.notify_all();
+        restore_current_tcb_fs();
+        return -1; // PTHREAD_BARRIER_SERIAL_THREAD
+    }
+    obj->cv.wait(ulk, [&]() { return obj->generation != gen; });
+    restore_current_tcb_fs();
+    return 0;
+}
+
 // -------------------------------------------------------------------------
 // Enregistrement des symboles HLE de ce module
 // -------------------------------------------------------------------------
@@ -535,6 +600,17 @@ void register_kernel_pthread_sync(SyscallManager& mgr) {
     REG_HLE("scePthreadRwlockUnlock", hle_pthread_rwlock_unlock);
     REG_HLE("pthread_rwlock_destroy", hle_pthread_rwlock_destroy);
     REG_HLE("scePthreadRwlockDestroy", hle_pthread_rwlock_destroy);
+
+    REG_HLE("pthread_barrierattr_init", hle_pthread_barrierattr_init);
+    REG_HLE("scePthreadBarrierattrInit", hle_pthread_barrierattr_init);
+    REG_HLE("pthread_barrierattr_destroy", hle_pthread_barrierattr_destroy);
+    REG_HLE("scePthreadBarrierattrDestroy", hle_pthread_barrierattr_destroy);
+    REG_HLE("pthread_barrier_init", hle_pthread_barrier_init);
+    REG_HLE("scePthreadBarrierInit", hle_scePthreadBarrierInit);
+    REG_HLE("pthread_barrier_wait", hle_pthread_barrier_wait);
+    REG_HLE("scePthreadBarrierWait", hle_pthread_barrier_wait);
+    REG_HLE("pthread_barrier_destroy", hle_pthread_barrier_destroy);
+    REG_HLE("scePthreadBarrierDestroy", hle_scePthreadBarrierDestroy);
 }
 
 } // namespace Kernel

@@ -431,7 +431,6 @@ void SyscallManager::register_sce_libraries() {
     register_sce_font(*this);
     register_sce_fiber(*this);
     register_sce_videodec(*this);
-    register_sce_vr(*this);
     register_sce_misc(*this);
     register_sce_system_ext(*this);
     register_sce_np_ext(*this);

@@ -52,6 +52,34 @@ bool gcn_is_valid_ptr(uint64_t addr, size_t size) {
 #endif
 }
 
+static bool gcn_is_writable_ptr(uint64_t addr, size_t size) {
+    if (addr < 0x400000ULL || addr > 0x7FFFFFFFFFFFULL || size == 0) return false;
+#ifdef _WIN32
+    struct RegionCache { uintptr_t b, e; };
+    static thread_local RegionCache s_wcache[8]{};
+    static thread_local int s_wnext = 0;
+    for (int i = 0; i < 8; ++i) {
+        if (addr >= s_wcache[i].b && addr + size <= s_wcache[i].e) return true;
+    }
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi)) == 0) return false;
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_GUARD) != 0) return false;
+    uintptr_t b = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    uintptr_t e = b + mbi.RegionSize;
+    if (addr + size > e) return false;
+    DWORD p = mbi.Protect & 0xFF;
+    if (p == PAGE_READWRITE || p == PAGE_EXECUTE_READWRITE || p == PAGE_WRITECOPY || p == PAGE_EXECUTE_WRITECOPY) {
+        s_wcache[s_wnext] = {b, e};
+        s_wnext = (s_wnext + 1) & 7;
+        return true;
+    }
+    return false;
+#else
+    (void)size;
+    return true;
+#endif
+}
+
 static inline float f16_to_f32(uint16_t h) {
     uint32_t sign = (h & 0x8000U) << 16;
     uint32_t exp  = (h >> 10) & 0x1FU;
@@ -932,6 +960,8 @@ static const CompiledShader* get_or_compile_shader(uint64_t entry_pc) {
             } else if (enc6 == 0x3CU) {
                 di.kind = GcnInstKind::MIMG;
                 di.len_dw = 2;
+                const uint32_t mop = (inst >> 18) & 0x7FU;
+                if (mop >= 8 && mop <= 11) cs.has_store = true; // IMAGE_STORE_*
             } else if (enc6 == 0x3EU) {
                 di.kind = GcnInstKind::EXP;
                 di.len_dw = 2;
@@ -1687,7 +1717,7 @@ struct GcnThread {
                         uint64_t addr = base + static_cast<uint64_t>(vindex) * stride +
                                         static_cast<uint64_t>(offset) + static_cast<uint64_t>(voff) +
                                         static_cast<uint64_t>(s_off);
-                        if (addr >= 0x100000000ULL && addr < 0x2000000000ULL) {
+                        if (gcn_is_writable_ptr(addr, static_cast<size_t>(count) * 4U)) {
                             auto* dst = reinterpret_cast<uint32_t*>(addr);
                             for (uint32_t i = 0; i < count; ++i) {
                                 dst[i] = vgpr[(vdata + i) & 0xFFU];
@@ -1891,7 +1921,6 @@ void GcnVm::run_compute_shader(const GpuState& state,
                                uint32_t tg_z) {
     if (cs_pc == 0 || tg_x == 0 || tg_y == 0 || tg_z == 0) return;
     const CompiledShader* cs = get_or_compile_shader(cs_pc);
-    if (!cs || !cs->has_store) return;
 
     uint32_t ntx = state.sh_regs[0x207] & 0xFFFFU;
     uint32_t nty = state.sh_regs[0x208] & 0xFFFFU;
@@ -1905,7 +1934,32 @@ void GcnVm::run_compute_shader(const GpuState& state,
     if (user_sgpr == 0 || user_sgpr > 16) user_sgpr = 16;
 
     const uint64_t total64 = static_cast<uint64_t>(tg_x) * tg_y * tg_z * ntx * nty * ntz;
-    if (total64 > 262144U) return; // Garde-fou anti-boucle infinie
+    static const bool s_trace_cs = std::getenv("ORBIS_TRACE_CS") != nullptr;
+    if (s_trace_cs && cs) {
+        static std::mutex s_cs_log_mtx;
+        static std::unordered_set<uint64_t> s_cs_seen;
+        std::lock_guard<std::mutex> lk(s_cs_log_mtx);
+        if (s_cs_seen.insert(cs_pc).second) {
+            uint32_t n_mubuf = 0, n_mimg = 0, n_ds = 0, n_bar = 0, n_br = 0;
+            for (const auto& di : cs->insts) {
+                if (di.len_dw == 0) continue;
+                if (di.kind == GcnInstKind::MUBUF) ++n_mubuf;
+                else if (di.kind == GcnInstKind::MIMG) ++n_mimg;
+                else if (di.kind == GcnInstKind::SOPP && di.op == 10) ++n_bar;
+                else if (di.kind == GcnInstKind::SOPP && (di.op >= 2 && di.op <= 9)) ++n_br;
+                else if (di.kind == GcnInstKind::UNKNOWN && ((di.raw0 >> 26) & 0x3FU) == 0x36U) ++n_ds;
+            }
+            std::cout << "[CS_INFO] pc=0x" << std::hex << cs_pc << std::dec
+                      << " tg=(" << tg_x << "," << tg_y << "," << tg_z << ")"
+                      << " nt=(" << ntx << "," << nty << "," << ntz << ")"
+                      << " total=" << total64 << " has_store=" << cs->has_store
+                      << " insts=" << cs->insts.size()
+                      << " mubuf=" << n_mubuf << " mimg=" << n_mimg
+                      << " ds=" << n_ds << " bar=" << n_bar << " br=" << n_br << "\n";
+        }
+    }
+    if (!cs || !cs->has_store) return;
+    if (total64 > 4194304U) return; // Garde-fou anti-boucle infinie (chemin CPU, jusqu'a ~2048x2048)
     const uint32_t total_threads = static_cast<uint32_t>(total64);
 
     uint32_t user_regs[16];

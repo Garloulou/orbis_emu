@@ -445,6 +445,191 @@ static int SYSV_ABI hle_sceAjmBatchStartBuffer(uint32_t ctx, const void* buf, si
     return hle_sceAjmBatchStart(ctx, const_cast<void*>(buf), static_cast<uint32_t>(prio), err, batch_id);
 }
 static int SYSV_ABI hle_sceAjmBatchCancel(uint32_t ctx, uint32_t batch_id) { (void)ctx; (void)batch_id; return 0; } // lots deja termines
+
+// -------------------------------------------------------------------------
+// libSceNgs2 : synthese/mixage audio base sur racks/voix et allocation guest
+// -------------------------------------------------------------------------
+struct SceNgs2ContextBufferInfo {
+    void*     hostBuffer;
+    uint64_t  hostBufferSize;
+    uintptr_t userData;
+};
+
+using SceNgs2AllocHandler = int32_t (SYSV_ABI *)(SceNgs2ContextBufferInfo* info);
+using SceNgs2FreeHandler  = int32_t (SYSV_ABI *)(SceNgs2ContextBufferInfo* info);
+
+struct SceNgs2BufferAllocator {
+    SceNgs2AllocHandler allocHandler;
+    SceNgs2FreeHandler  freeHandler;
+    uintptr_t           userData;
+};
+
+struct SceNgs2RenderBufferInfo {
+    void*    buffer;
+    uint64_t bufferSize;
+    uint32_t waveformType;
+    uint32_t numChannels;
+};
+
+struct Ngs2HandleState {
+    SceNgs2ContextBufferInfo buf_info{};
+    SceNgs2FreeHandler       free_handler = nullptr;
+    bool                     is_rack = false;
+};
+
+static std::mutex g_ngs2_mtx;
+static std::atomic<uint64_t> g_ngs2_next_handle{0x4E470001ULL};
+static std::unordered_map<uint64_t, Ngs2HandleState> g_ngs2_objects;
+
+static int SYSV_ABI hle_sceNgs2SystemQueryBufferSize(const void* opt, SceNgs2ContextBufferInfo* info) {
+    (void)opt;
+    if (!info) return static_cast<int>(0x804a0202); // SCE_NGS2_ERROR_INVALID_ARG
+    info->hostBufferSize = 64u * 1024u;
+    return 0;
+}
+
+static int SYSV_ABI hle_sceNgs2SystemCreate(const void* opt, const SceNgs2ContextBufferInfo* bufInfo, uint64_t* outSys) {
+    (void)opt; (void)bufInfo;
+    if (!outSys) return static_cast<int>(0x804a0202);
+    uint64_t h = g_ngs2_next_handle.fetch_add(1);
+    {
+        std::lock_guard<std::mutex> lk(g_ngs2_mtx);
+        Ngs2HandleState st{};
+        if (bufInfo) st.buf_info = *bufInfo;
+        g_ngs2_objects[h] = st;
+    }
+    *outSys = h;
+    return 0;
+}
+
+static int SYSV_ABI hle_sceNgs2SystemCreateWithAllocator(const void* opt, const SceNgs2BufferAllocator* alloc, uint64_t* outSys) {
+    (void)opt;
+    if (!outSys) return static_cast<int>(0x804a0202);
+    Ngs2HandleState st{};
+    if (alloc && alloc->allocHandler) {
+        st.buf_info.hostBuffer = nullptr;
+        st.buf_info.hostBufferSize = 64u * 1024u;
+        st.buf_info.userData = alloc->userData;
+        int rc = alloc->allocHandler(&st.buf_info);
+        if (rc < 0) return rc;
+        st.free_handler = alloc->freeHandler;
+    }
+    uint64_t h = g_ngs2_next_handle.fetch_add(1);
+    {
+        std::lock_guard<std::mutex> lk(g_ngs2_mtx);
+        g_ngs2_objects[h] = st;
+    }
+    *outSys = h;
+    return 0;
+}
+
+static int SYSV_ABI hle_sceNgs2SystemDestroy(uint64_t sys, const SceNgs2ContextBufferInfo* freeInfo) {
+    (void)freeInfo;
+    if (!sys) return 0;
+    Ngs2HandleState st{};
+    {
+        std::lock_guard<std::mutex> lk(g_ngs2_mtx);
+        auto it = g_ngs2_objects.find(sys);
+        if (it == g_ngs2_objects.end()) return 0;
+        st = it->second;
+        g_ngs2_objects.erase(it);
+    }
+    if (st.free_handler && st.buf_info.hostBuffer) {
+        st.free_handler(&st.buf_info);
+    }
+    return 0;
+}
+
+static int SYSV_ABI hle_sceNgs2SystemRender(uint64_t sys, SceNgs2RenderBufferInfo* buffers, uint32_t numBuffers) {
+    (void)sys;
+    if (buffers && numBuffers > 0 && numBuffers <= 64) {
+        for (uint32_t i = 0; i < numBuffers; ++i) {
+            if (buffers[i].buffer && buffers[i].bufferSize > 0 && buffers[i].bufferSize <= (4u * 1024u * 1024u)) {
+                std::memset(buffers[i].buffer, 0, static_cast<size_t>(buffers[i].bufferSize));
+            }
+        }
+    }
+    return 0;
+}
+
+static int SYSV_ABI hle_sceNgs2RackQueryBufferSize(uint32_t rackId, const void* opt, SceNgs2ContextBufferInfo* info) {
+    (void)rackId; (void)opt;
+    if (!info) return static_cast<int>(0x804a0202);
+    info->hostBufferSize = 64u * 1024u;
+    return 0;
+}
+
+static int SYSV_ABI hle_sceNgs2RackCreate(uint64_t sys, uint32_t rackId, const void* opt, const SceNgs2ContextBufferInfo* bufInfo, uint64_t* outRack) {
+    (void)sys; (void)rackId; (void)opt;
+    if (!outRack) return static_cast<int>(0x804a0202);
+    uint64_t h = g_ngs2_next_handle.fetch_add(1);
+    {
+        std::lock_guard<std::mutex> lk(g_ngs2_mtx);
+        Ngs2HandleState st{};
+        st.is_rack = true;
+        if (bufInfo) st.buf_info = *bufInfo;
+        g_ngs2_objects[h] = st;
+    }
+    *outRack = h;
+    return 0;
+}
+
+static int SYSV_ABI hle_sceNgs2RackCreateWithAllocator(uint64_t sys, uint32_t rackId, const void* opt, const SceNgs2BufferAllocator* alloc, uint64_t* outRack) {
+    (void)sys; (void)rackId; (void)opt;
+    if (!outRack) return static_cast<int>(0x804a0202);
+    Ngs2HandleState st{};
+    st.is_rack = true;
+    if (alloc && alloc->allocHandler) {
+        st.buf_info.hostBuffer = nullptr;
+        st.buf_info.hostBufferSize = 64u * 1024u;
+        st.buf_info.userData = alloc->userData;
+        int rc = alloc->allocHandler(&st.buf_info);
+        if (rc < 0) return rc;
+        st.free_handler = alloc->freeHandler;
+    }
+    uint64_t h = g_ngs2_next_handle.fetch_add(1);
+    {
+        std::lock_guard<std::mutex> lk(g_ngs2_mtx);
+        g_ngs2_objects[h] = st;
+    }
+    *outRack = h;
+    return 0;
+}
+
+static int SYSV_ABI hle_sceNgs2RackDestroy(uint64_t rack, const SceNgs2ContextBufferInfo* freeInfo) {
+    return hle_sceNgs2SystemDestroy(rack, freeInfo);
+}
+
+static int SYSV_ABI hle_sceNgs2RackGetVoiceHandle(uint64_t rack, uint32_t voiceIndex, uint64_t* outVoice) {
+    if (!outVoice) return static_cast<int>(0x804a0202);
+    *outVoice = (rack << 16) ^ (0x564F0000ULL + voiceIndex);
+    return 0;
+}
+
+static int SYSV_ABI hle_sceNgs2VoiceControl(uint64_t voice, const void* param) {
+    (void)voice; (void)param;
+    return 0;
+}
+
+static int SYSV_ABI hle_sceNgs2VoiceGetState(uint64_t voice, void* state, size_t stateSize) {
+    (void)voice;
+    if (state && stateSize > 0) std::memset(state, 0, stateSize);
+    return 0;
+}
+
+static int SYSV_ABI hle_sceNgs2VoiceGetStateFlags(uint64_t voice, uint32_t* flags) {
+    (void)voice;
+    if (flags) *flags = 0;
+    return 0;
+}
+
+static int SYSV_ABI hle_sceNgs2ParseWaveformData(const void* data, size_t size, void* outInfo) {
+    (void)data; (void)size;
+    if (outInfo) std::memset(outInfo, 0, 64);
+    return 0;
+}
+
+static int SYSV_ABI hle_sceNgs2Ret0() { return 0; }
 // -------------------------------------------------------------------------
 // Enregistrement des symboles HLE de ce module
 // -------------------------------------------------------------------------
@@ -484,6 +669,29 @@ void register_sce_audio(SyscallManager& mgr) {
     REG_HLE("sceAjmBatchWait", hle_sceAjmBatchWait);
     REG_HLE("sceAjmBatchCancel", hle_sceAjmBatchCancel);
     REG_HLE("sceAjmBatchJobControlBufferRa", hle_sceAjmBatchJobControlBufferRa);
+
+    // libSceNgs2
+    REG_HLE("sceNgs2SystemQueryBufferSize", hle_sceNgs2SystemQueryBufferSize);
+    REG_HLE("sceNgs2SystemCreate", hle_sceNgs2SystemCreate);
+    REG_HLE("sceNgs2SystemCreateWithAllocator", hle_sceNgs2SystemCreateWithAllocator);
+    REG_HLE("sceNgs2SystemDestroy", hle_sceNgs2SystemDestroy);
+    REG_HLE("sceNgs2SystemRender", hle_sceNgs2SystemRender);
+    REG_HLE("sceNgs2SystemLock", hle_sceNgs2Ret0);
+    REG_HLE("sceNgs2SystemUnlock", hle_sceNgs2Ret0);
+    REG_HLE("sceNgs2RackQueryBufferSize", hle_sceNgs2RackQueryBufferSize);
+    REG_HLE("sceNgs2RackCreate", hle_sceNgs2RackCreate);
+    mgr.register_symbol("sceNgs2RackCreate", Loader::decode_ps4_b64_nid("cLV4aiT9JpA"), reinterpret_cast<uintptr_t>(&hle_sceNgs2RackCreate));
+    REG_HLE("sceNgs2RackCreateWithAllocator", hle_sceNgs2RackCreateWithAllocator);
+    REG_HLE("sceNgs2RackDestroy", hle_sceNgs2RackDestroy);
+    REG_HLE("sceNgs2RackGetVoiceHandle", hle_sceNgs2RackGetVoiceHandle);
+    REG_HLE("sceNgs2RackLock", hle_sceNgs2Ret0);
+    REG_HLE("sceNgs2RackUnlock", hle_sceNgs2Ret0);
+    REG_HLE("sceNgs2VoiceControl", hle_sceNgs2VoiceControl);
+    REG_HLE("sceNgs2VoiceGetState", hle_sceNgs2VoiceGetState);
+    REG_HLE("sceNgs2VoiceGetStateFlags", hle_sceNgs2VoiceGetStateFlags);
+    REG_HLE("sceNgs2ParseWaveformData", hle_sceNgs2ParseWaveformData);
+    REG_HLE("sceNgs2ReportRegisterHandler", hle_sceNgs2Ret0);
+    REG_HLE("sceNgs2ReportUnregisterHandler", hle_sceNgs2Ret0);
 }
 
 } // namespace Kernel

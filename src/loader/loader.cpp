@@ -705,8 +705,8 @@ bool ElfLoader::process_rela_table(LoadedModule& mod, uintptr_t table_addr, size
                     if (sym.st_shndx != 0) {
                         const uintptr_t val = mod.load_bias + sym.st_value;
                         *reinterpret_cast<uint64_t*>(target_patch_addr) = val;
-                        LOG_TRACE(LOADER, "%s rela[%zu] GLOB/JMP internal sym=%s -> 0x%llX",
-                                  mod.name.c_str(), i, strtab ? (strtab + sym.st_name) : "?",
+                        LOG_TRACE(LOADER, "%s rela[%llu] GLOB/JMP internal sym=%s -> 0x%llX",
+                                  mod.name.c_str(), static_cast<unsigned long long>(i), strtab ? (strtab + sym.st_name) : "?",
                                   static_cast<unsigned long long>(val));
                         resolved_count++;
                     } else if (strtab) {

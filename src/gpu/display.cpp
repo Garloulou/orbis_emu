@@ -1,6 +1,5 @@
 #include "gpu/display.h"
 #include "gpu/render_backend.h"
-#include "gpu/backends/opengl_backend.h"
 #include <iostream>
 #include <chrono>
 #include <thread>
@@ -478,8 +477,7 @@ void DisplayManager::ui_thread_func(int width, int height, const char* title) {
 
     if (hwnd) {
         if (!active_render_backend().initialize(hwnd, width, height)) {
-            set_prefer_opengl_backend(true);
-            OpenGLBackend::instance().initialize(hwnd, width, height);
+            std::cerr << "[Display] Echec initialisation D3D12.\n";
         }
     }
 

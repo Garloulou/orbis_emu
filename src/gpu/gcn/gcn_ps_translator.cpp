@@ -194,8 +194,6 @@ struct Walker {
     void line(const std::string& l) { if (emit) body << "    " << l << "\n"; }
 };
 
-static float u2f(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
-
 // Lecture memoire invitee (evaluation des SMRD)
 static uint32_t guest_dword(uint64_t addr) {
     if (!gcn_is_valid_ptr(addr, 4)) return 0;
@@ -553,7 +551,14 @@ static bool walk(uint64_t pc, Walker& w) {
                         }
                     }
                 } else if (op == 9) {
-                    w.fail = "branchement (S_CBRANCH_EXECNZ)"; return false;
+                    if (target > pc && (target - pc) <= 4096 && w.vcc_ifs.size() < 4 && (w.loops.empty() || target <= w.loops.back().exit)) {
+                        if (!w.exec_expr.empty()) {
+                            w.vcc_ifs.push_back({target, w.exec_expr});
+                            w.set_exec("(" + w.exec_expr + " && !(" + w.exec_expr + "))");
+                        }
+                    } else {
+                        w.fail = "branchement (S_CBRANCH_EXECNZ)"; return false;
+                    }
                 }
                 // S_CBRANCH_EXECZ (8) : jamais pris (les instructions sont predicatees par EXEC)
             } else if (top9 == 0x17DU) {                           // ---- SOP1
@@ -608,8 +613,11 @@ static bool walk(uint64_t pc, Walker& w) {
                     if (!w.sread_ok(s0)) return false;
                     switch (op) {
                         case 3: if (!w.swrite(sdst, w.ssrc(s0, inst1))) return false; break;
-                        case 4: if (!w.swrite64(sdst, static_cast<uint64_t>(w.ssrc(s0, inst1)) |
-                                                       (static_cast<uint64_t>(s0 < 104 ? w.sval(s0 + 1) : 0) << 32))) return false; break;
+                        case 4:
+                            if (!w.swrite64(sdst, static_cast<uint64_t>(w.ssrc(s0, inst1)) |
+                                                  (static_cast<uint64_t>(s0 < 104 ? w.sval(s0 + 1) : 0) << 32)))
+                                return false;
+                            break;
                         case 7: { uint32_t r = ~w.ssrc(s0, inst1); w.scc = r != 0; if (!w.swrite(sdst, r)) return false; break; }
                         case 9: case 10: if (!w.swrite(sdst, w.ssrc(s0, inst1))) return false; if (op == 10 && !w.swrite(sdst + 1, s0 < 104 ? w.sval(s0 + 1) : 0)) return false; break;
                         case 31: if (!w.swrite64(sdst, pc + 4)) return false; break; // S_GETPC_B64
@@ -959,7 +967,7 @@ static bool walk(uint64_t pc, Walker& w) {
                     else w.line("xp = true;");
                     w.has_any_exp = true;
                 }
-                if (w.emit && target <= 3) {
+                if (w.emit && target <= 7) {
                     w.has_any_exp = true;
                     const std::string mvar = "mrt" + std::to_string(target);
                     if (target > w.max_mrt) w.max_mrt = target;
