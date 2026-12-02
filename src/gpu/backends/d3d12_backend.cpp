@@ -288,8 +288,16 @@ const D3D12_INPUT_ELEMENT_DESC kGcnLayout[] = {
     {"ATTR",     5, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 96,  D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
     {"ATTR",     6, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 112, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
     {"ATTR",     7, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 128, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+    {"ATTR",     8, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 144, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+    {"ATTR",     9, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 160, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+    {"ATTR",    10, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 176, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+    {"ATTR",    11, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 192, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+    {"ATTR",    12, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 208, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+    {"ATTR",    13, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 224, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+    {"ATTR",    14, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 240, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+    {"ATTR",    15, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 256, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
 };
-static_assert(sizeof(GcnVertex) == 144, "layout GcnVertex inattendu");
+static_assert(sizeof(GcnVertex) == 272, "layout GcnVertex inattendu");
 
 } // namespace
 
@@ -340,10 +348,12 @@ struct D3D12Backend::Impl {
         Tex12*   tex = nullptr;
         uint32_t w = 0, h = 0, dfmt = 0, tile = 0;
         uint64_t content_hash = 0;
+        uint64_t checked_frame = 0;
         bool     is_bc4_native = false;
     };
     std::unordered_map<uint64_t, CachedTex> tex_cache;
     std::vector<Tex12*> frame_temps;
+    uint64_t cur_frame = 1;
 
     struct OffscreenRT {
         Tex12*          color = nullptr;
@@ -917,7 +927,19 @@ Tex12* D3D12Backend::Impl::resolve_tsharp(const uint32_t* ts, const uint32_t* ts
     uint32_t       pitch_t = ((ts[4] >> 13) & 0x3FFFU) + 1U;
     if (pitch_t < w_t) pitch_t = w_t;
     const bool is_dyn_yuv = ((tsharp_uv != nullptr || gcn_raw) && (dfmt_t == 1 || dfmt_t == 3) && (tile_t == 8 || tile_t == 31));
-    const bool is_dyn_tex = is_dyn_yuv || (dfmt_t == 16 && (tile_t == 8 || tile_t == 31));
+    const bool is_dyn_tex = is_dyn_yuv;
+
+    if (!is_dyn_tex) {
+        auto it = tex_cache.find(key);
+        if (it != tex_cache.end()) {
+            auto& c = it->second;
+            if (c.w == w_t && c.h == h_t && c.dfmt == dfmt_t && c.tile == tile_t && c.checked_frame == cur_frame) {
+                if (out_is_bc4) *out_is_bc4 = c.is_bc4_native;
+                return c.tex;
+            }
+        }
+    }
+
     const bool check_hash = !is_dyn_tex;
     uint64_t cur_hash = 0;
     if (check_hash) {
@@ -953,9 +975,10 @@ Tex12* D3D12Backend::Impl::resolve_tsharp(const uint32_t* ts, const uint32_t* ts
     if (!is_dyn_tex) {
         auto it = tex_cache.find(key);
         if (it != tex_cache.end()) {
-            const auto& c = it->second;
+            auto& c = it->second;
             if (c.w == w_t && c.h == h_t && c.dfmt == dfmt_t && c.tile == tile_t &&
                 (!check_hash || cur_hash == 0 || c.content_hash == cur_hash)) {
+                c.checked_frame = cur_frame;
                 if (out_is_bc4) *out_is_bc4 = c.is_bc4_native;
                 return c.tex;
             }
@@ -1007,7 +1030,7 @@ Tex12* D3D12Backend::Impl::resolve_tsharp(const uint32_t* ts, const uint32_t* ts
                     if (upload_sub(t, 0, bc_data.data(), row_pitch)) {
                         transition(t, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                         const bool is_bc4_native = (fmt == DXGI_FORMAT_BC4_UNORM);
-                        tex_cache[key] = { t, w_t, h_t, dfmt_t, tile_t, cur_hash, is_bc4_native };
+                        tex_cache[key] = { t, w_t, h_t, dfmt_t, tile_t, cur_hash, cur_frame, is_bc4_native };
                         if (out_is_bc4) *out_is_bc4 = is_bc4_native;
                         return t;
                     }
@@ -1047,7 +1070,7 @@ Tex12* D3D12Backend::Impl::resolve_tsharp(const uint32_t* ts, const uint32_t* ts
     }
     if (!ok) { destroy_tex(t); return nullptr; }
     transition(t, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    tex_cache[key] = { t, w_t, h_t, dfmt_t, tile_t, cur_hash, false };
+    tex_cache[key] = { t, w_t, h_t, dfmt_t, tile_t, cur_hash, cur_frame, false };
     return t;
 }
 
@@ -1656,7 +1679,8 @@ bool D3D12Backend::draw_gcn(const GcnVertex* verts, uint32_t vert_count, const G
                   << " rt=0x" << std::hex << I.active_rt_base << std::dec << " tex=" << p.num_tex
                   << " blend=" << p.blend_en << " b0=0x" << std::hex << p.blend0_reg << std::dec << " cw=" << p.color_write_mask
                   << " cull=" << p.cull_mode << " z=" << p.z_test_en << "/" << p.z_write_en << " zf=" << p.z_func << "\n";
-        if (s_gdbg_n <= 3) {
+        static std::unordered_set<uint64_t> s_dumped;
+        if (s_dumped.insert(p.prog->key).second) {
             std::ofstream hf("gcn_ps_debug.hlsl", std::ios::app);
             hf << "// ===== key=0x" << std::hex << p.prog->key << std::dec << "\n" << p.prog->hlsl << "\n";
         }
@@ -1763,6 +1787,7 @@ void D3D12Backend::present(uint32_t fps_x10) {
     if (!m_initialized.load(std::memory_order_relaxed) || !m_impl) return;
     Impl& I = *m_impl;
     const uint64_t fc = m_frame_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    I.cur_frame = fc + 1;
     if (fc == 1 || (fc % 300 == 0)) {
         std::cout << "[D3D12_LOG frame=" << fc << "] tex_cache=" << I.tex_cache.size()
                   << " offscreen_rts=" << I.offscreen_rts.size()

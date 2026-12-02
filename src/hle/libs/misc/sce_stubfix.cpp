@@ -12,6 +12,7 @@
 
 #include "hle/hle_internal.h"
 #include "common/emu_config.h"
+#include "gpu/gcn/gcn_vm.h"
 
 #include <filesystem>
 
@@ -255,9 +256,25 @@ static int SYSV_ABI hle_gnm_cmd(uint32_t* cmd, uint32_t numdw) { return gnm_nop(
 // Soul Hackers 2 avec (Request&, Response*)). Un retour >= 0 laisse la reponse "en attente" pour
 // toujours (chargement infini apres l'ecran titre) ; hors ligne, la requete echoue aussitot.
 static int SYSV_ABI hle_nptk_request_signed_out() { return static_cast<int>(0x80550006); } // SCE_NP_ERROR_SIGNED_OUT
+static int SYSV_ABI hle_stub_ret0() { return 0; }
+// nu4a0-arQis (libkernel) : copie 48 octets d'infos cache/materiel dans RDI
+static int SYSV_ABI hle_kernel_hw_info_48(void* dst) {
+    if (!dst || !gcn_is_valid_ptr(reinterpret_cast<uint64_t>(dst), 48)) return -0x7FFDFFEA;
+    static const uint32_t kInfo[12] = {
+        0x20, 0x20, 1, 0x100000, 0x100000, 0x20,
+        0x20, 1, 0x100000, 0x100000, 0x20, 0x20
+    };
+    std::memcpy(dst, kInfo, sizeof(kInfo));
+    return 0;
+}
 
 void register_sce_stubfix(SyscallManager& mgr) {
     mgr.register_symbol("buMmdpEwRuM#nptk", Loader::decode_ps4_b64_nid("buMmdpEwRuM"), reinterpret_cast<uintptr_t>(&hle_nptk_request_signed_out));
+    mgr.register_symbol("nid_nu4a0_arQis", Loader::decode_ps4_b64_nid("nu4a0-arQis"), reinterpret_cast<uintptr_t>(&hle_kernel_hw_info_48));
+    for (const char* nid : {"8zLSfEfW5AU", "fFkhOgztiCA", "vYU8P9Td2Zo", "2SKEx6bSq-4",
+                            "fJgP+wqifno", "ioKMruft1ek", "0GnN4QCgIfs"}) {
+        mgr.register_symbol(std::string("nid_") + nid, Loader::decode_ps4_b64_nid(nid), reinterpret_cast<uintptr_t>(&hle_stub_ret0));
+    }
     REG_HLE("sceKernelPrintBacktraceWithModuleInfo", hle_sceKernelPrintBacktraceWithModuleInfo);
     REG_HLE("sceKernelCheckReachability", hle_sceKernelCheckReachability);
     REG_HLE("sceKernelSetProcessProperty", hle_sceKernelSetProcessProperty);

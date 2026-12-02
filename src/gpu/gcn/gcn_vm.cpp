@@ -813,6 +813,7 @@ struct PreDecodedInst {
 
 struct CompiledShader {
     uint64_t base_pc = 0;
+    bool has_store = false;
     std::vector<PreDecodedInst> insts; // Indexé par (pc - base_pc) / 4
 };
 
@@ -921,6 +922,13 @@ static const CompiledShader* get_or_compile_shader(uint64_t entry_pc) {
             } else if (enc6 == 0x38U || enc6 == 0x3AU) {
                 di.kind = GcnInstKind::MUBUF;
                 di.len_dw = 2;
+                if (enc6 == 0x3AU) {
+                    const uint32_t mop = (inst >> 16) & 0x7U;
+                    if (mop >= 4 && mop <= 7) cs.has_store = true;
+                } else {
+                    const uint32_t mop = (inst >> 18) & 0x7FU;
+                    if ((mop >= 4 && mop <= 7) || (mop >= 28 && mop <= 31)) cs.has_store = true;
+                }
             } else if (enc6 == 0x3CU) {
                 di.kind = GcnInstKind::MIMG;
                 di.len_dw = 2;
@@ -967,6 +975,23 @@ struct GcnThread {
     PsOutput* ps_out = nullptr;
     const float (*ps_params)[4] = nullptr;
     uint32_t ps_num_params = 0;
+
+    // Cache 2 pages 4 Ko en ligne pour eviter gcn_is_valid_ptr a chaque lecture buffer/SMRD
+    uint64_t pg_b[2]{};
+    uint64_t pg_e[2]{};
+    int      pg_next = 0;
+    inline bool fast_valid_ptr(uint64_t addr, size_t size) {
+        if ((addr >= pg_b[0] && addr + size <= pg_e[0]) ||
+            (addr >= pg_b[1] && addr + size <= pg_e[1])) return true;
+        const uint64_t p0 = addr & ~0xFFFULL;
+        if (addr + size <= p0 + 0x1000ULL && gcn_is_valid_ptr(p0, 0x1000ULL)) {
+            pg_b[pg_next] = p0;
+            pg_e[pg_next] = p0 + 0x1000ULL;
+            pg_next ^= 1;
+            return true;
+        }
+        return gcn_is_valid_ptr(addr, size);
+    }
 
     uint32_t read_src(uint32_t src, uint32_t literal, bool* used_lit = nullptr) const {
         if (src < 104) return sgpr[src];
@@ -1036,7 +1061,7 @@ struct GcnThread {
         // Formats V# courants:
         // dfmt 14 = 32_32_32_32, 13 = 32_32_32, 11 = 32_32, 4 = 32, 10 = 8_8_8_8, 12 = 16_16_16_16
         if (dfmt == 10 /* 8_8_8_8 */) {
-            if (gcn_is_valid_ptr(addr, 4)) {
+            if (fast_valid_ptr(addr, 4)) {
                 const uint8_t* p = reinterpret_cast<const uint8_t*>(addr);
                 for (uint32_t c = 0; c < count && c < 4; ++c) {
                     uint32_t out_v = 0;
@@ -1053,7 +1078,7 @@ struct GcnThread {
         }
         if (dfmt == 12 /* 16_16_16_16 */ || dfmt == 5 /* 16_16 */ || dfmt == 2 /* 16 */) {
             uint32_t ncomp = (dfmt == 12) ? 4 : ((dfmt == 5) ? 2 : 1);
-            if (gcn_is_valid_ptr(addr, ncomp * 2)) {
+            if (fast_valid_ptr(addr, ncomp * 2)) {
                 const uint16_t* p = reinterpret_cast<const uint16_t*>(addr);
                 for (uint32_t c = 0; c < count && c < ncomp; ++c) {
                     uint32_t out_v = 0;
@@ -1075,7 +1100,7 @@ struct GcnThread {
         // Formats 32-bit par canal : dfmt 14 = 32_32_32_32, 13 = 32_32_32, 11 = 32_32, 4 = 32
         uint32_t ncomp = (dfmt == 13) ? 3U : ((dfmt == 11) ? 2U : ((dfmt == 4) ? 1U : 4U));
         uint32_t nread = std::min(count, ncomp);
-        if (gcn_is_valid_ptr(addr, nread * 4)) {
+        if (fast_valid_ptr(addr, nread * 4)) {
             const uint32_t* p = reinterpret_cast<const uint32_t*>(addr);
             for (uint32_t c = 0; c < nread; ++c) {
                 vgpr[(vdata + c) & 0xFF] = p[c];
@@ -1424,7 +1449,7 @@ struct GcnThread {
                            (static_cast<uint64_t>(sgpr[sbase + 1]) << 32);
                 }
                 uint64_t addr = base + byte_off;
-                if (gcn_is_valid_ptr(addr, dwords * 4)) {
+                if (fast_valid_ptr(addr, dwords * 4)) {
                     const uint32_t* p = reinterpret_cast<const uint32_t*>(addr);
                     for (uint32_t d = 0; d < dwords && (sdst + d) < 104; ++d) {
                         sgpr[sdst + d] = p[d];
@@ -1849,7 +1874,8 @@ static void compute_pool_parallel_for(uint32_t total, Fn& fn) {
 }
 
 void GcnVm::trace_compute_shader(const GpuState& state, uint64_t cs_pc) {
-    if (!get_or_compile_shader(cs_pc)) return;
+    const CompiledShader* cs = get_or_compile_shader(cs_pc);
+    if (!cs || !cs->has_store) return;
     GcnThread th;
     th.pc = cs_pc;
     th.is_ps = false;
@@ -1864,7 +1890,8 @@ void GcnVm::run_compute_shader(const GpuState& state,
                                uint32_t tg_y,
                                uint32_t tg_z) {
     if (cs_pc == 0 || tg_x == 0 || tg_y == 0 || tg_z == 0) return;
-    if (!get_or_compile_shader(cs_pc)) return;
+    const CompiledShader* cs = get_or_compile_shader(cs_pc);
+    if (!cs || !cs->has_store) return;
 
     uint32_t ntx = state.sh_regs[0x207] & 0xFFFFU;
     uint32_t nty = state.sh_regs[0x208] & 0xFFFFU;
@@ -1919,7 +1946,7 @@ void GcnVm::run_compute_shader(const GpuState& state,
 
     // Les invocations sont independantes (la VM n'emule ni LDS ni barrieres) : on les
     // repartit sur tous les coeurs. Avant, tout tournait sur un seul thread.
-    if (total_threads < 512U) {
+    if (total_threads < 64U) {
         run_range(0, total_threads);
         return;
     }

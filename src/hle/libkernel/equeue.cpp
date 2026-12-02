@@ -85,7 +85,7 @@ static int SYSV_ABI hle_sceKernelWaitEqueue(int eq, SceKernelEvent* ev, int num,
 
     auto deadline = timeoutUs
         ? (std::chrono::steady_clock::now() + std::chrono::microseconds(*timeoutUs))
-        : (std::chrono::steady_clock::now() + std::chrono::milliseconds(16));
+        : std::chrono::steady_clock::time_point::max();
 
     auto t_eq0 = std::chrono::steady_clock::now();
     std::unique_lock<std::mutex> lk(obj->mtx);
@@ -98,7 +98,11 @@ static int SYSV_ABI hle_sceKernelWaitEqueue(int eq, SceKernelEvent* ev, int num,
         }
         {
             ScopedWaitGuard wg([obj]() { obj->cv.notify_all(); });
-            obj->cv.wait_until(lk, deadline, [&]() { return !obj->events.empty() || has_pending_exception(); });
+            if (timeoutUs) {
+                obj->cv.wait_until(lk, deadline, [&]() { return !obj->events.empty() || has_pending_exception(); });
+            } else {
+                obj->cv.wait(lk, [&]() { return !obj->events.empty() || has_pending_exception(); });
+            }
         }
         if (has_pending_exception()) {
             lk.unlock();
@@ -106,7 +110,7 @@ static int SYSV_ABI hle_sceKernelWaitEqueue(int eq, SceKernelEvent* ev, int num,
             lk.lock();
             continue;
         }
-        if (std::chrono::steady_clock::now() >= deadline) {
+        if (timeoutUs && std::chrono::steady_clock::now() >= deadline) {
             break;
         }
     }
@@ -118,15 +122,9 @@ static int SYSV_ABI hle_sceKernelWaitEqueue(int eq, SceKernelEvent* ev, int num,
             std::cout << "[EQUEUE_TIMEOUT] eq=0x" << std::hex << eq << std::dec
                       << " dt=" << dt_eq << "ms has_timeout=" << (timeoutUs ? 1 : 0) << "\n";
         }
-        if (timeoutUs) {
-            if (out) *out = 0;
-            restore_current_tcb_fs();
-            return -0x7FFDFFC4; // ETIMEDOUT
-        }
-        if (ev && num > 0) std::memset(ev, 0, sizeof(SceKernelEvent));
-        if (out) *out = 1;
+        if (out) *out = 0;
         restore_current_tcb_fs();
-        return 0;
+        return -0x7FFDFFC4; // ETIMEDOUT
     }
 
     int count = std::min<int>(num > 0 ? num : 1, static_cast<int>(obj->events.size()));

@@ -55,9 +55,9 @@ if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
 else()
     add_compile_options(-Wall -Wextra)
     if(MINGW)
-        # GCC 16 + MinGW (regression SEH) : les fonctions sysv_abi omettent .seh_proc mais
-        # emettent .seh_handlerdata. Le code n'utilise pas d'exceptions C++.
-        add_compile_options(-fno-exceptions)
+        # GCC 15/16 + MinGW (regression SEH) : les fonctions sysv_abi omettent .seh_proc mais
+        # emettent .seh_handlerdata / crashent choose_baseaddr. Le code n'utilise pas d'exceptions C++.
+        add_compile_options(-fno-exceptions -fno-asynchronous-unwind-tables)
     endif()
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         # Bruit sans consequence avec Clang

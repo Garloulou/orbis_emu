@@ -79,6 +79,8 @@ struct Walker {
     // Boucles structurees (branche arriere S_BRANCH / S_CBRANCH_EXECNZ vers un en-tete)
     struct LoopCtx { uint64_t header, back, exit; std::string var; int id; };
     std::vector<LoopCtx> loops;
+    struct VccIfCtx { uint64_t end_pc; std::string saved_exec; };
+    std::vector<VccIfCtx> vcc_ifs;
     std::map<uint64_t, uint64_t> loop_back;  // en-tete -> pc de la branche arriere
     int loop_count = 0;
     std::string ex_and(const std::string& c) const {
@@ -377,6 +379,11 @@ static bool walk(uint64_t pc, Walker& w) {
         }
     }
     for (int step = 0; step < 4096; ++step) {
+        while (!w.vcc_ifs.empty() && pc >= w.vcc_ifs.back().end_pc) {
+            w.line("}");
+            w.exec_expr = w.vcc_ifs.back().saved_exec;
+            w.vcc_ifs.pop_back();
+        }
         // Entree dans une boucle
         if (!w.loop_back.empty()) {
             auto lb = w.loop_back.find(pc);
@@ -438,7 +445,14 @@ static bool walk(uint64_t pc, Walker& w) {
             const uint32_t enc6 = (inst >> 26) & 0x3FU;
             if (top9 == 0x17FU) {                                  // ---- SOPP
                 const uint32_t op = (inst >> 16) & 0x7FU;
-                if (op == 1) break;                                  // S_ENDPGM
+                if (op == 1) {                                       // S_ENDPGM
+                    while (!w.vcc_ifs.empty()) {
+                        w.line("}");
+                        w.exec_expr = w.vcc_ifs.back().saved_exec;
+                        w.vcc_ifs.pop_back();
+                    }
+                    break;
+                }
                 const uint64_t target = pc + 4 + static_cast<int64_t>(static_cast<int16_t>(inst & 0xFFFFU)) * 4;
                 if (!w.loops.empty() && target == w.loops.back().header && pc == w.loops.back().back && (op == 2 || op == 9)) {
                     // Fin d'iteration : EXEC courant -> variable de boucle ; sortie si plus aucun pixel actif
@@ -461,24 +475,55 @@ static bool walk(uint64_t pc, Walker& w) {
                     w.exec_expr = L.var;
                 }
                 if (op == 2) {                                       // S_BRANCH
+                    if (!w.vcc_ifs.empty() && pc + 4 == w.vcc_ifs.back().end_pc && target > pc + 4 &&
+                        (w.loops.empty() || target <= w.loops.back().exit)) {
+                        w.line("} else {");
+                        w.vcc_ifs.back().end_pc = target;
+                        w.exec_expr = w.vcc_ifs.back().saved_exec;
+                        pc += 4;
+                        continue;
+                    }
                     if (target <= pc && !w.loops.empty()) { w.fail = "branche arriere non structuree"; return false; }
                     if (target <= pc) { w.fail = "boucle non reconnue"; return false; }
                     pc = target; continue;
                 }
-                if ((op >= 4 && op <= 7) && !w.loops.empty()) { w.fail = "branche scalaire dans une boucle"; return false; }
                 if (op == 4 || op == 5 || op == 6 || op == 7) {      // SCC0 / SCC1 / VCCZ / VCCNZ
-                    bool ev = false;
-                    if (op == 4 || op == 5) ev = (op == 4) ? (w.scc == 0) : (w.scc != 0);
-                    else {
-                        if (w.vector_mask_sgpr.count(106) || w.saved_exec.count(106)) {
+                    const bool is_vec_vcc = (op == 6 || op == 7) && (w.vector_mask_sgpr.count(106) || w.saved_exec.count(106));
+                    if (is_vec_vcc) {
+                        if (!w.loops.empty() && target >= w.loops.back().exit) {
+                            w.used_mask.insert(106);
+                            w.line(std::string("if (") + (op == 6 ? "!" : "") + "m106) break;");
+                        } else if (target > pc && w.vcc_ifs.size() < 4 && (w.loops.empty() || target <= w.loops.back().exit)) {
+                            w.used_mask.insert(106);
+                            w.line(std::string("if (") + (op == 6 ? "" : "!") + "m106) {");
+                            w.vcc_ifs.push_back({target, w.exec_expr});
+                        } else {
                             w.fail = "branchement sur vcc vectoriel"; return false;
                         }
-                        const bool z = (w.sval(106) | w.sval(107)) == 0;
-                        ev = (op == 6) ? z : !z;
+                    } else {
+                        if (target <= pc && !w.loops.empty()) { w.fail = "branche arriere non structuree"; return false; }
+                        bool ev = false;
+                        if (op == 4 || op == 5) ev = (op == 4) ? (w.scc == 0) : (w.scc != 0);
+                        else {
+                            const bool z = (w.sval(106) | w.sval(107)) == 0;
+                            ev = (op == 6) ? z : !z;
+                        }
+                        bool taken = false;
+                        if (!w.decide(ev, taken)) return false;
+                        if (taken) {
+                            if (!w.loops.empty() && target >= w.loops.back().exit) {
+                                while (!w.vcc_ifs.empty() && w.vcc_ifs.back().end_pc <= w.loops.back().exit) {
+                                    w.line("}");
+                                    w.exec_expr = w.vcc_ifs.back().saved_exec;
+                                    w.vcc_ifs.pop_back();
+                                }
+                                w.line("}");
+                                w.exec_expr = w.loops.back().var;
+                                w.loops.pop_back();
+                            }
+                            pc = target; continue;
+                        }
                     }
-                    bool taken = false;
-                    if (!w.decide(ev, taken)) return false;
-                    if (taken) { pc = target; continue; }
                 } else if (op == 9) {
                     w.fail = "branchement (S_CBRANCH_EXECNZ)"; return false;
                 }
@@ -662,7 +707,7 @@ static bool walk(uint64_t pc, Walker& w) {
             } else if (enc6 == 0x32U) {                            // ---- VINTRP
                 const uint32_t vdst = (inst >> 18) & 0xFFU, op = (inst >> 16) & 0x3U;
                 const uint32_t attr = (inst >> 10) & 0x3FU, chan = (inst >> 8) & 0x3U;
-                if (attr >= GCN_PS_MAX_ATTRS) { w.fail = "attribut >= 8"; return false; }
+                if (attr >= GCN_PS_MAX_ATTRS) { w.fail = "attribut >= " + std::to_string(GCN_PS_MAX_ATTRS); return false; }
                 w.num_attrs = std::max(w.num_attrs, attr + 1);
                 if (w.emit && op != 0) {                            // P1 : rien (P2 ecrit le resultat)
                     static const char* ch = "xyzw";
@@ -721,6 +766,10 @@ static bool walk(uint64_t pc, Walker& w) {
                         case 331: e = "asuint(mad(" + F(a) + ", " + F(b) + ", " + F(c) + "))"; break;
                         case 322: e = "asuint(((asint(" + ia + ") << 8) >> 8) * ((asint(" + ib + ") << 8) >> 8) + asint(" + ic + "))"; is_float = false; break;
                         case 323: e = "((" + ia + " & 0xFFFFFFu) * (" + ib + " & 0xFFFFFFu) + " + ic + ")"; is_float = false; break;
+                        case 324: e = "asuint(gcn_cubeid(" + F(a) + ", " + F(b) + ", " + F(c) + "))"; break;
+                        case 325: e = "asuint(gcn_cubesc(" + F(a) + ", " + F(b) + ", " + F(c) + "))"; break;
+                        case 326: e = "asuint(gcn_cubetc(" + F(a) + ", " + F(b) + ", " + F(c) + "))"; break;
+                        case 327: e = "asuint(2.0f * max(abs(" + F(a) + "), max(abs(" + F(b) + "), abs(" + F(c) + "))))"; break;
                         case 328: e = "((" + ib + " & 31u) == 0u && (" + ic + " & 31u) == 0u ? 0u : (" + ia + " >> (" + ib + " & 31u)) & (((" + ic + " & 31u) == 0u) ? 0u : ((1u << (" + ic + " & 31u)) - 1u)))"; is_float = false; break;
                         case 329: e = "((" + ic + " & 31u) == 0u ? 0u : asuint((asint(" + ia + ") << (32u - (" + ib + " & 31u) - (" + ic + " & 31u))) >> (32u - (" + ic + " & 31u))))"; is_float = false; break;
                         case 330: e = "((" + ia + " & " + ib + ") | (~" + ia + " & " + ic + "))"; is_float = false; break;
@@ -759,18 +808,20 @@ static bool walk(uint64_t pc, Walker& w) {
                 const bool is_sample = (op >= 0x20 && op <= 0x3F);
                 const bool is_gather = (op >= 0x40 && op <= 0x5F);
                 if (!(is_load || is_resinfo || is_sample || is_gather)) { w.fail = "MIMG op " + std::to_string(op); return false; }
-                if (da) { w.fail = "texture tableau"; return false; }
+                const bool is_array = (da != 0);
                 if (srsrc + 8 > 104) { w.fail = "srsrc invalide"; return false; }
                 GcnPsTexBinding b{};
                 for (int d = 0; d < 8; ++d) b.ts_slot[d] = w.cur[srsrc + d];
                 const bool no_sampler = is_load || is_resinfo;
                 for (int d = 0; d < 4; ++d) b.ss_slot[d] = no_sampler ? -1 : w.cur[ssamp + d];
                 b.is_load = no_sampler;
+                b.is_array = is_array;
                 if (b.ts_slot[0] < 0 || b.ts_slot[1] < 0 || b.ts_slot[2] < 0) { w.fail = "T# non defini"; return false; }
                 int ti = -1;
                 for (size_t k = 0; k < w.tex.size(); ++k) {
                     if (std::memcmp(w.tex[k].ts_slot, b.ts_slot, sizeof(b.ts_slot)) == 0 &&
-                        std::memcmp(w.tex[k].ss_slot, b.ss_slot, sizeof(b.ss_slot)) == 0 && w.tex[k].is_load == no_sampler) { ti = static_cast<int>(k); break; }
+                        std::memcmp(w.tex[k].ss_slot, b.ss_slot, sizeof(b.ss_slot)) == 0 &&
+                        w.tex[k].is_load == no_sampler && w.tex[k].is_array == is_array) { ti = static_cast<int>(k); break; }
                 }
                 if (ti < 0) {
                     if (w.tex.size() >= GCN_PS_MAX_TEX) { w.fail = "plus de 8 textures"; return false; }
@@ -784,26 +835,33 @@ static bool walk(uint64_t pc, Walker& w) {
                     const std::string swz = "SWZ[" + std::to_string(ti >> 2) + "][" + std::to_string(ti & 3) + "]";
                     static const char* ch = "xyzw";
                     if (is_resinfo) {
-                        // IMAGE_GET_RESINFO : largeur, hauteur, profondeur, nombre de mips
-                        w.line("uint " + tv + "w, " + tv + "h, " + tv + "m; " + T + ".GetDimensions(asuint(" + w.vreg(vaddr) + "), " + tv + "w, " + tv + "h, " + tv + "m);");
-                        const std::string vals[4] = {tv + "w", tv + "h", "1u", tv + "m"};
+                        // IMAGE_GET_RESINFO : largeur, hauteur, profondeur/elements, nombre de mips
+                        if (is_array) {
+                            w.line("uint " + tv + "w, " + tv + "h, " + tv + "e, " + tv + "m; " + T + ".GetDimensions(asuint(" + w.vreg(vaddr) + "), " + tv + "w, " + tv + "h, " + tv + "e, " + tv + "m);");
+                        } else {
+                            w.line("uint " + tv + "w, " + tv + "h, " + tv + "m; " + T + ".GetDimensions(asuint(" + w.vreg(vaddr) + "), " + tv + "w, " + tv + "h, " + tv + "m);");
+                        }
+                        const std::string vals[4] = {tv + "w", tv + "h", is_array ? (tv + "e") : std::string("1u"), tv + "m"};
                         uint32_t o = 0;
                         for (int c = 0; c < 4; ++c) if (dmask & (1u << c)) { w.vset(vdata + o, vals[c]); ++o; }
                     } else if (is_load) {
-                        const std::string sample = T + ".Load(int3(asint(" + w.vreg(vaddr) + "), asint(" + w.vreg(vaddr + 1) + "), " +
-                                                   (op == 0x01 ? "asint(" + w.vreg(vaddr + 2) + ")" : std::string("0")) + "))";
+                        const std::string sample = is_array
+                            ? (T + ".Load(int4(asint(" + w.vreg(vaddr) + "), asint(" + w.vreg(vaddr + 1) + "), asint(" + w.vreg(vaddr + 2) + "), " +
+                               (op == 0x01 ? "asint(" + w.vreg(vaddr + 3) + ")" : std::string("0")) + "))")
+                            : (T + ".Load(int3(asint(" + w.vreg(vaddr) + "), asint(" + w.vreg(vaddr + 1) + "), " +
+                               (op == 0x01 ? "asint(" + w.vreg(vaddr + 2) + ")" : std::string("0")) + "))");
                         w.line("float4 " + tv + " = gcn_swz(" + sample + ", " + swz + ");");
                         uint32_t o = 0;
                         for (int c = 0; c < 4; ++c) if (dmask & (1u << c)) { w.vset(vdata + o, "asuint(" + tv + "." + ch[c] + ")"); ++o; }
                     } else {
                         // Echantillonnage generique. Ordre des VGPR d'adresse (ISA SI) :
-                        // [offset] [biais] [z de comparaison] [derivees] s t [lod | clamp]
+                        // [offset] [biais] [z de comparaison] [derivees] s t [slice] [lod | clamp]
                         const uint32_t grp = op & 0x1F;             // variante dans le groupe SAMPLE / GATHER4
                         const bool has_o = (grp & 0x10) != 0;       // _O
                         const bool has_c = (grp & 0x08) != 0;       // _C
                         const uint32_t kind = grp & 0x7;            // 0 -,1 CL,2 D,3 D_CL,4 L,5 B,6 B_CL,7 LZ
                         uint32_t a = vaddr;
-                        std::string off_expr, bias_expr, ref_expr, ddx, ddy, lod_expr;
+                        std::string off_expr, bias_expr, ref_expr, ddx, ddy, lod_expr, slice_expr;
                         if (has_o) off_expr = w.vreg(a++);
                         if (kind == 5 || kind == 6) bias_expr = fr(a++ - vaddr);
                         if (has_c) ref_expr = fr(a++ - vaddr);
@@ -814,13 +872,19 @@ static bool walk(uint64_t pc, Walker& w) {
                         }
                         std::string uv = "float2(" + fr(a - vaddr) + ", " + fr(a + 1 - vaddr) + ")";
                         a += 2;
+                        if (is_array) slice_expr = "round(" + fr(a++ - vaddr) + ")";
                         if (kind == 4) lod_expr = fr(a - vaddr);
                         if (has_o) {
                             // Offset texel signe (6 bits par axe) : converti en UV (les offsets HLSL doivent etre constants)
-                            w.line("uint " + tv + "w, " + tv + "h; " + T + ".GetDimensions(" + tv + "w, " + tv + "h);");
+                            if (is_array) {
+                                w.line("uint " + tv + "w, " + tv + "h, " + tv + "e; " + T + ".GetDimensions(" + tv + "w, " + tv + "h, " + tv + "e);");
+                            } else {
+                                w.line("uint " + tv + "w, " + tv + "h; " + T + ".GetDimensions(" + tv + "w, " + tv + "h);");
+                            }
                             w.line("float2 " + tv + "o = float2(float(asint(" + off_expr + " << 26) >> 26), float(asint(" + off_expr + " << 18) >> 26)) / float2(max(" + tv + "w, 1u), max(" + tv + "h, 1u));");
                             uv = "(" + uv + " + " + tv + "o)";
                         }
+                        if (is_array) uv = "float3(" + uv + ", " + slice_expr + ")";
                         std::string sample;
                         if (is_gather) {
                             int comp = 0;
@@ -975,7 +1039,7 @@ const GcnPsProgram* gcn_get_ps_program(uint64_t pc, const GcnPsConfig& cfg, cons
         s << "// PS GCN traduit @0x" << std::hex << pc << " hash=0x" << h << std::dec << "\n";
         s << "cbuffer GcnCB : register(b0) { uint4 S[" << (GCN_PS_MAX_SLOTS / 4) << "]; uint4 SWZ[2]; };\n";
         for (size_t k = 0; k < w.tex.size(); ++k) {
-            s << "Texture2D T" << k << " : register(t" << k << ");\n";
+            s << (w.tex[k].is_array ? "Texture2DArray T" : "Texture2D T") << k << " : register(t" << k << ");\n";
             s << "SamplerState SS" << k << " : register(s" << k << ");\n";
         }
         s << "struct PSIn {\n    float4 pos : SV_Position;\n";
@@ -993,6 +1057,21 @@ const GcnPsProgram* gcn_get_ps_program(uint64_t pc, const GcnPsConfig& cfg, cons
              "  else if (f == 0.0f) r = r || ((m & ((v >> 31) != 0u ? 32u : 64u)) != 0u);\n"
              "  else r = r || ((m & (f < 0 ? 8u : 256u)) != 0u);\n"
              "  return r; }\n";
+        s << "float gcn_cubeid(float x, float y, float z) {\n"
+             "  float ax = abs(x), ay = abs(y), az = abs(z);\n"
+             "  if (az >= ax && az >= ay) return z < 0.0f ? 5.0f : 4.0f;\n"
+             "  if (ay >= ax) return y < 0.0f ? 3.0f : 2.0f;\n"
+             "  return x < 0.0f ? 1.0f : 0.0f; }\n";
+        s << "float gcn_cubesc(float x, float y, float z) {\n"
+             "  float ax = abs(x), ay = abs(y), az = abs(z);\n"
+             "  if (az >= ax && az >= ay) return z < 0.0f ? -x : x;\n"
+             "  if (ay >= ax) return x;\n"
+             "  return x < 0.0f ? z : -z; }\n";
+        s << "float gcn_cubetc(float x, float y, float z) {\n"
+             "  float ax = abs(x), ay = abs(y), az = abs(z);\n"
+             "  if (az >= ax && az >= ay) return -y;\n"
+             "  if (ay >= ax) return y < 0.0f ? -z : z;\n"
+             "  return -y; }\n";
         const bool multi_out = w.has_mrtz || w.max_mrt > 0;
         if (multi_out) {
             s << "struct PSOut {\n";

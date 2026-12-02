@@ -14,10 +14,10 @@ struct D3D11Vertex {
 
 using RenderVertex = D3D11Vertex;
 
-// Sommet du pipeline "GCN" : position clip + 8 attributs interpoles (sorties PARAM du VS)
+// Sommet du pipeline "GCN" : position clip + 16 attributs interpoles (sorties PARAM du VS)
 struct GcnVertex {
     float pos[4];
-    float attr[8][4];
+    float attr[16][4];
 };
 
 struct GcnPsProgram;

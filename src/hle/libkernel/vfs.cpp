@@ -110,6 +110,9 @@ static std::string translate_ps4_path(const char* path) {
         }
     }
     if (p == "/app0" || p.rfind("/app0/", 0) == 0)         return map_sub("/app0", "");
+    if (p == "/archive/mount/point" || p.rfind("/archive/mount/point/", 0) == 0) {
+        return map_sub("/archive/mount/point", "");
+    }
     if (p == "/download0" || p.rfind("/download0/", 0) == 0) return map_sub("/download0", "download0");
     if (p == "/temp0" || p.rfind("/temp0/", 0) == 0)         return map_sub("/temp0", "temp0");
     if (p == "/savedata0" || p.rfind("/savedata0/", 0) == 0) return map_sub("/savedata0", "savedata0");
@@ -347,7 +350,7 @@ static int64_t SYSV_ABI hle_read(int fd, void* buf, size_t count) {
     TRACE_WAIT("read", fd);
     TRACE_TICK("read");
     if (!buf || count == 0) return 0;
-    std::lock_guard<std::mutex> lock(g_vfs_mutex);
+    std::unique_lock<std::mutex> lock(g_vfs_mutex);
     auto dev_it = g_dev_fds.find(fd);
     if (dev_it != g_dev_fds.end()) {
         if (dev_it->second == VirtualDevType::Null) {
@@ -377,12 +380,22 @@ static int64_t SYSV_ABI hle_read(int fd, void* buf, size_t count) {
         return -1;
     }
 #ifdef _WIN32
-    const unsigned int chunk = static_cast<unsigned int>(std::min<size_t>(count, 0x7FFFFFFFu));
-    int64_t res = _read(fd, buf, chunk);
+    int64_t res = -1;
+    {
+        ScopedWaitGuard wg([]() {});
+        const unsigned int chunk = static_cast<unsigned int>(std::min<size_t>(count, 0x7FFFFFFFu));
+        res = _read(fd, buf, chunk);
+    }
 #else
-    int64_t res = ::read(fd, buf, count);
+    int64_t res = -1;
+    {
+        ScopedWaitGuard wg([]() {});
+        res = ::read(fd, buf, count);
+    }
 #endif
     if (res < 0) t_errno = errno ? errno : 9;
+    lock.unlock();
+    if (has_pending_exception()) deliver_pending_exception_on_current_thread();
     restore_current_tcb_fs();
     return res;
 }
@@ -439,10 +452,15 @@ static int64_t SYSV_ABI hle_pread(int fd, void* buf, size_t count, int64_t offse
         ov.OffsetHigh = static_cast<DWORD>(static_cast<uint64_t>(offset) >> 32);
         ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         DWORD got = 0;
-        BOOL ok = ReadFile(ph, buf, static_cast<DWORD>(std::min<size_t>(count, 0x7FFFF000u)), &got, &ov);
-        if (!ok && GetLastError() == ERROR_IO_PENDING) ok = GetOverlappedResult(ph, &ov, &got, TRUE);
+        BOOL ok = FALSE;
+        {
+            ScopedWaitGuard wg([]() {});
+            ok = ReadFile(ph, buf, static_cast<DWORD>(std::min<size_t>(count, 0x7FFFF000u)), &got, &ov);
+            if (!ok && GetLastError() == ERROR_IO_PENDING) ok = GetOverlappedResult(ph, &ov, &got, TRUE);
+        }
         const DWORD err = ok ? 0 : GetLastError();
         if (ov.hEvent) CloseHandle(ov.hEvent);
+        if (has_pending_exception()) deliver_pending_exception_on_current_thread();
         restore_current_tcb_fs();
         if (ok || err == ERROR_HANDLE_EOF) return static_cast<int64_t>(got);
         t_errno = 5; // EIO

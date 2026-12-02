@@ -639,7 +639,12 @@ static ps4_tm* SYSV_ABI hle_localtime(const int64_t* t) {
     const std::time_t tt = static_cast<std::time_t>(*t);
 #ifdef _WIN32
     if (localtime_s(&h, &tt) != 0) return nullptr;
-    long tz = 0; _get_timezone(&tz);
+    long tz = 0;
+#if defined(__MINGW32__) && !defined(_UCRT)
+    tz = _timezone;
+#else
+    _get_timezone(&tz);
+#endif
     const int64_t off = -static_cast<int64_t>(tz) + (h.tm_isdst > 0 ? 3600 : 0);
 #else
     if (!localtime_r(&tt, &h)) return nullptr;
