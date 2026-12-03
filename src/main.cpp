@@ -128,8 +128,17 @@ static LONG crash_handler_impl(EXCEPTION_POINTERS* ep, bool from_veh) {
     }
 
     if (code == EXCEPTION_STACK_OVERFLOW) {
-        std::cerr << "[VEH] STACK OVERFLOW RIP=0x" << std::hex << ep->ContextRecord->Rip << " RSP=0x" << ep->ContextRecord->Rsp << std::dec << "\n";
-        std::cerr.flush();
+        char buf[512];
+        int n = std::snprintf(buf, sizeof(buf),
+            "[VEH] STACK OVERFLOW TID=%lu RIP=0x%llX RSP=0x%llX RBP=0x%llX\n",
+            static_cast<unsigned long>(GetCurrentThreadId()),
+            static_cast<unsigned long long>(ep->ContextRecord->Rip),
+            static_cast<unsigned long long>(ep->ContextRecord->Rsp),
+            static_cast<unsigned long long>(ep->ContextRecord->Rbp));
+        if (n > 0) {
+            DWORD written = 0;
+            WriteFile(GetStdHandle(STD_ERROR_HANDLE), buf, static_cast<DWORD>(n), &written, nullptr);
+        }
     }
     // Restauration rapide et silencieuse de FS_BASE (aucune E/S ici)
     if (code == EXCEPTION_ACCESS_VIOLATION) {
@@ -655,6 +664,10 @@ int main(int argc, char** argv) {
 
 #ifdef _WIN32
     timeBeginPeriod(1);
+    {
+        ULONG guarantee = 65536;
+        SetThreadStackGuarantee(&guarantee);
+    }
     MAIN_LOG_INFO("Platform", "Systeme hote detecte : Windows (_WIN32, Timer 1ms actif)");
     AddVectoredExceptionHandler(1, veh_handler);
     SetUnhandledExceptionFilter(unhandled_filter);
@@ -823,7 +836,18 @@ int main(int argc, char** argv) {
     Kernel::restore_current_tcb_fs();
 
     Kernel::start_sampling_profiler_if_requested();
+#ifdef _WIN32
+    NT_TIB* tib = reinterpret_cast<NT_TIB*>(NtCurrentTeb());
+    PVOID orig_stack_base = tib->StackBase;
+    PVOID orig_stack_limit = tib->StackLimit;
+    tib->StackBase = reinterpret_cast<PVOID>(stack_top);
+    tib->StackLimit = stack_base;
+#endif
     int exit_code = run_ps4_binary(vm, loader.get_entry_point(), ps4_sp - 32, args_ptr);
+#ifdef _WIN32
+    tib->StackBase = orig_stack_base;
+    tib->StackLimit = orig_stack_limit;
+#endif
 
 #ifdef _WIN32
     timeEndPeriod(1);
