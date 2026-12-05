@@ -390,6 +390,16 @@ struct D3D12Backend::Impl {
     };
     std::unordered_map<uint64_t, OffscreenRT> offscreen_rts;
     std::unordered_map<uint64_t, uint64_t> z_base_to_rt;
+    // Depth buffers partages par adresse DB_Z (une meme surface de profondeur PS4 peut etre
+    // liee a plusieurs RT couleur et relue comme texture : un DS par RT la dedoublait).
+    struct DepthBuf {
+        ID3D12Resource* ds = nullptr;
+        UINT            dsv = kInvalid;
+        Tex12*          snap = nullptr;
+        uint32_t        w = 0, h = 0;
+    };
+    std::unordered_map<uint64_t, DepthBuf> depth_bufs;
+    uint64_t active_z_base = 0;
     uint64_t active_rt_base = 0;
     uint64_t active_rt_bases[kMaxMrts]{};
     uint32_t active_rt_count = 1;
@@ -677,6 +687,66 @@ struct D3D12Backend::Impl {
         frame_temps.clear();
     }
 
+    // Cree une surface D24S8 effacee a 1.0 (list doit etre ouverte)
+    bool create_depth(uint32_t w, uint32_t h, ID3D12Resource*& ds, UINT& dsv) {
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC d{};
+        d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        d.Width = w; d.Height = h; d.DepthOrArraySize = 1; d.MipLevels = 1;
+        d.Format = DXGI_FORMAT_R24G8_TYPELESS;
+        d.SampleDesc.Count = 1;
+        d.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        D3D12_CLEAR_VALUE cv{};
+        cv.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        cv.DepthStencil.Depth = 1.0f;
+        ds = nullptr;
+        dsv = kInvalid;
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                                                   &cv, IID_PPV_ARGS(&ds))) || !ds) {
+            ds = nullptr;
+            return false;
+        }
+        dsv = dsv_heap.alloc();
+        if (dsv == kInvalid) { safe_release(ds); return false; }
+        D3D12_DEPTH_STENCIL_VIEW_DESC dsvd{};
+        dsvd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        dsvd.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+        device->CreateDepthStencilView(ds, &dsvd, dsv_heap.cpu(dsv));
+        list->ClearDepthStencilView(dsv_heap.cpu(dsv), D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1.0f, 0, 0, nullptr);
+        return true;
+    }
+
+    void destroy_depth(DepthBuf& db) {
+        destroy_tex(db.snap);
+        dsv_heap.release(db.dsv);
+        db.dsv = kInvalid;
+        defer_release(db.ds);
+        db.ds = nullptr;
+        db.w = db.h = 0;
+    }
+
+    // Copie instantanee d'une surface de profondeur pour lecture en texture (R24_UNORM_X8)
+    Tex12* snapshot_depth(ID3D12Resource* ds, Tex12*& snap, uint32_t w, uint32_t h) {
+        if (!ds || w == 0 || h == 0) return nullptr;
+        if (!snap) snap = create_tex(w, h, 1, DXGI_FORMAT_R24G8_TYPELESS, false, D3D12_RESOURCE_STATE_COPY_DEST);
+        if (!snap) return nullptr;
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = ds;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        list->ResourceBarrier(1, &b);
+        transition(snap, D3D12_RESOURCE_STATE_COPY_DEST);
+        list->CopyResource(snap->res, ds);
+        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+        list->ResourceBarrier(1, &b);
+        transition(snap, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        return snap;
+    }
+
     void destroy_offscreen(OffscreenRT& rt) {
         destroy_tex(rt.color);
         destroy_tex(rt.snap);
@@ -856,6 +926,13 @@ struct D3D12Backend::Impl {
                 t.mrt_count = cnt;
                 t.has_dsv = it->second.dsv != kInvalid;
                 if (t.has_dsv) t.dsv = dsv_heap.cpu(it->second.dsv);
+                if (active_z_base != 0) {
+                    auto dit = depth_bufs.find(active_z_base);
+                    if (dit != depth_bufs.end() && dit->second.dsv != kInvalid) {
+                        t.has_dsv = true;
+                        t.dsv = dsv_heap.cpu(dit->second.dsv);
+                    }
+                }
                 t.w = it->second.w;
                 t.h = it->second.h;
                 return t;
@@ -1252,6 +1329,14 @@ Tex12* D3D12Backend::Impl::resolve_tsharp(const uint32_t* ts, const uint32_t* ts
     const bool is_dyn_yuv = ((tsharp_uv != nullptr || gcn_raw) && (dfmt_t == 1 || dfmt_t == 3) && (tile_t == 8 || tile_t == 31));
     const bool is_dyn_tex = is_dyn_yuv;
 
+    auto dbit = depth_bufs.find(key);
+    if (dbit != depth_bufs.end() && dbit->second.ds) {
+        auto& db = dbit->second;
+        if (Tex12* s = snapshot_depth(db.ds, db.snap, db.w, db.h)) {
+            if (out_is_rt) *out_is_rt = true;
+            return s;
+        }
+    }
     auto zit = z_base_to_rt.find(key);
     if (zit != z_base_to_rt.end()) {
         auto zrt = offscreen_rts.find(zit->second);
@@ -1749,6 +1834,9 @@ void D3D12Backend::shutdown_locked() {
     I.clear_frame_temps();
     for (auto& kv : I.offscreen_rts) I.destroy_offscreen(kv.second);
     I.offscreen_rts.clear();
+    for (auto& kv : I.depth_bufs) I.destroy_depth(kv.second);
+    I.depth_bufs.clear();
+    I.active_z_base = 0;
     I.destroy_tex(I.fps_tex);
     for (auto& kv : I.pso_cache) if (kv.second) kv.second->Release();
     I.pso_cache.clear();
@@ -1797,6 +1885,7 @@ void D3D12Backend::set_render_targets(const uint64_t* cb_bases, const uint32_t* 
     std::lock_guard<std::mutex> lock(m_mtx);
     if (!m_initialized.load(std::memory_order_relaxed) || !m_impl) return;
     Impl& I = *m_impl;
+    I.active_z_base = 0;   // re-lie par set_depth_target() pour ce draw
 
     if (count == 0 || !cb_bases || cb_bases[0] == 0 || width == 0 || height == 0) {
         I.active_rt_base = 0;
@@ -1913,9 +2002,25 @@ void D3D12Backend::set_depth_target(uint64_t db_z_base) {
     std::lock_guard<std::mutex> lock(m_mtx);
     if (!m_initialized.load(std::memory_order_relaxed) || !m_impl) return;
     Impl& I = *m_impl;
-    if (I.active_rt_base != 0) {
-        I.z_base_to_rt[db_z_base] = I.active_rt_base;
+    if (I.active_rt_base == 0) return;
+    I.z_base_to_rt[db_z_base] = I.active_rt_base;
+    const uint32_t w = I.active_rt_w, h = I.active_rt_h;
+    if (w == 0 || h == 0) return;
+    auto& db = I.depth_bufs[db_z_base];
+    // Taille fixee au premier RT lie ; recreee seulement si un RT bien plus grand l'utilise
+    // (les surfaces PS4 alignees 1080/1088 partagent la meme profondeur).
+    if (!db.ds || w > db.w + 64U || h > db.h + 64U) {
+        I.begin();
+        const uint32_t nw = std::max(w, db.w), nh = std::max(h, db.h);
+        I.destroy_depth(db);
+        if (!I.create_depth(nw, nh, db.ds, db.dsv)) {
+            I.depth_bufs.erase(db_z_base);
+            return;
+        }
+        db.w = nw;
+        db.h = nh;
     }
+    I.active_z_base = db_z_base;
 }
 
 void D3D12Backend::clear(float r, float g, float b, float a, float clear_z) {
@@ -2437,6 +2542,84 @@ bool D3D12Backend::dispatch_compute(uint32_t tg_x, uint32_t tg_y, uint32_t tg_z,
         total_up += bytes + 256ULL;
     }
 
+    // Remplissage d'un RT par compute (motif <= 16 octets -> surface couleur) : c'est un clear.
+    // Le RT vit sur le GPU (offscreen_rts) : un ClearRenderTargetView evite l'upload, le
+    // dispatch et la relecture CPU synchrone de plusieurs Mo par dispatch.
+    if (num_cs_bufs == 2 && !bound[0].is_write && bound[0].bytes <= 16 && bound[1].is_write) {
+        auto rit = I.offscreen_rts.find(bound[1].base);
+        if (rit != I.offscreen_rts.end() && rit->second.color && rit->second.color->rtv != kInvalid &&
+            bound[1].bytes * 2ULL >= static_cast<uint64_t>(rit->second.w) * rit->second.h * 4ULL) {
+            uint8_t pat[16]{};
+            std::memcpy(pat, reinterpret_cast<const void*>(bound[0].base), static_cast<size_t>(std::min<uint64_t>(bound[0].bytes, 16)));
+            bool all_zero = true;
+            for (uint8_t b : pat) all_zero = all_zero && b == 0;
+            float col[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            bool ok = all_zero;
+            const DXGI_FORMAT f = rit->second.color->fmt;
+            if (!ok && (f == DXGI_FORMAT_R8G8B8A8_UNORM || f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)) {
+                for (int k = 0; k < 4; ++k) col[k] = static_cast<float>(pat[k]) / 255.0f;
+                ok = true;
+            } else if (!ok && f == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+                for (int k = 0; k < 4; ++k) {
+                    const uint16_t hv = static_cast<uint16_t>(pat[k * 2] | (pat[k * 2 + 1] << 8));
+                    const uint32_t sgn = (hv >> 15) & 1u, ex = (hv >> 10) & 0x1Fu, man = hv & 0x3FFu;
+                    float v = (ex == 0) ? std::ldexp(static_cast<float>(man), -24)
+                            : (ex == 31) ? (man ? NAN : INFINITY)
+                            : std::ldexp(static_cast<float>(man | 0x400u), static_cast<int>(ex) - 25);
+                    col[k] = sgn ? -v : v;
+                }
+                ok = true;
+            } else if (!ok && f == DXGI_FORMAT_R32G32B32A32_FLOAT) {
+                std::memcpy(col, pat, 16);
+                ok = true;
+            }
+            if (ok) {
+                I.transition(rit->second.color, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                I.list->ClearRenderTargetView(I.rtv_heap.cpu(rit->second.color->rtv), col, 0, nullptr);
+                return true;
+            }
+        }
+        // Meme shader de remplissage (B1[i] = B0[i & S[4].y], i < S[4].x) vers une surface non-RT :
+        // execution directe sur le CPU, sans aller-retour GPU synchrone.
+        const std::string& h = cs_prog->hlsl;
+        auto count_of = [&](const char* needle) {
+            size_t n = 0;
+            for (size_t pos = h.find(needle); pos != std::string::npos; pos = h.find(needle, pos + 1)) ++n;
+            return n;
+        };
+        if (cs_slots && cs_num_slots > 17 && cs_prog->nty == 1 && cs_prog->ntz == 1 && tg_y == 1 && tg_z == 1 &&
+            h.find("(S[4][0] > v0)") != std::string::npos && h.find("(S[4][1] & v0)") != std::string::npos &&
+            count_of(".Load") == 1 && count_of(".Store") == 1 && count_of("B0.Load(") == 1 && count_of("B1.Store(") == 1) {
+            const uint32_t count = cs_slots[16], mask = cs_slots[17];
+            const uint32_t st0 = (cs_bufs[0][1] >> 16) & 0x3FFFu, st1 = (cs_bufs[1][1] >> 16) & 0x3FFFu;
+            const uint64_t threads = static_cast<uint64_t>(tg_x) * cs_prog->ntx;
+            const uint64_t n = std::min<uint64_t>(count, threads);
+            const uint64_t need0 = static_cast<uint64_t>(mask) * st0 + 4ULL;
+            const uint64_t need1 = n ? (n - 1ULL) * st1 + 4ULL : 0ULL;
+            if (st1 == 4 && need0 <= bound[0].bytes && need1 <= bound[1].bytes) {
+                const uint8_t* src = reinterpret_cast<const uint8_t*>(bound[0].base);
+                uint32_t* dst = reinterpret_cast<uint32_t*>(bound[1].base);
+                if (mask == 0) {
+                    uint32_t v;
+                    std::memcpy(&v, src, 4);
+                    std::fill_n(dst, static_cast<size_t>(n), v);
+                } else {
+                    for (uint64_t i = 0; i < n; ++i) std::memcpy(&dst[i], src + static_cast<uint64_t>(i & mask) * st0, 4);
+                }
+                const uint64_t lo = bound[1].base, hi = lo + n * 4ULL;
+                for (auto it = I.vb_cache.begin(); it != I.vb_cache.end(); ) {
+                    if (it->first < hi && (it->first + it->second.bytes) > lo) { I.destroy_tex(it->second.buf); it = I.vb_cache.erase(it); }
+                    else ++it;
+                }
+                for (auto it = I.tex_cache.begin(); it != I.tex_cache.end(); ) {
+                    if (it->first >= lo && it->first < hi) { I.destroy_tex(it->second.tex); it = I.tex_cache.erase(it); }
+                    else ++it;
+                }
+                return true;
+            }
+        }
+    }
+
     I.reserve(total_up, 0);
     if (I.srv_ring_pos + kTableSize > kSrvRingPerFrame) I.flush_and_wait();
 
@@ -2716,7 +2899,7 @@ void D3D12Backend::invalidate_texture_range(uint64_t addr, size_t size) {
         }
     }
     for (auto it = I.vb_cache.begin(); it != I.vb_cache.end(); ) {
-        if (it->first >= addr && (it->first - addr) < static_cast<uint64_t>(size)) {
+        if (it->first < addr + size && it->first + it->second.bytes > addr) { // chevauchement
             I.destroy_tex(it->second.buf);
             it = I.vb_cache.erase(it);
         } else {

@@ -456,21 +456,20 @@ void GnmProcessor::submit_command_buffers(uint32_t count,
     m_drawn_rts_this_submit.clear();
     auto t0 = std::chrono::steady_clock::now();
 
+    // Chaque DCB s'execute avec son CCB (Constant Engine) : le CE avance a la demande
+    // (WAIT_ON_CE_COUNTER du DE), puis ce qui reste du CCB est vide en fin de DCB.
+    m_ce_count = 0;
+    m_de_count = 0;
     for (uint32_t i = 0; i < count; ++i) {
-        if (!dcb_addrs[i] || dcb_sizes[i] < 4) continue;
-        uint64_t ptr = reinterpret_cast<uint64_t>(dcb_addrs[i]);
-        if (!is_valid_gpu_ptr(ptr, dcb_sizes[i])) continue;
-
-        process_dcb(static_cast<const uint32_t*>(dcb_addrs[i]), dcb_sizes[i] / 4U, 0);
-    }
-    if (ccb_addrs && ccb_sizes) {
-        for (uint32_t i = 0; i < count; ++i) {
-            if (!ccb_addrs[i] || ccb_sizes[i] < 4) continue;
-            uint64_t ptr = reinterpret_cast<uint64_t>(ccb_addrs[i]);
-            if (!is_valid_gpu_ptr(ptr, ccb_sizes[i])) continue;
-
-            process_dcb(static_cast<const uint32_t*>(ccb_addrs[i]), ccb_sizes[i] / 4U, 0);
+        m_ce_stack.clear();
+        if (ccb_addrs && ccb_sizes && ccb_addrs[i] && ccb_sizes[i] >= 4 &&
+            is_valid_gpu_ptr(reinterpret_cast<uint64_t>(ccb_addrs[i]), ccb_sizes[i])) {
+            m_ce_stack.push_back({static_cast<const uint32_t*>(ccb_addrs[i]), ccb_sizes[i] / 4U, 0U});
         }
+        if (dcb_addrs[i] && dcb_sizes[i] >= 4 && is_valid_gpu_ptr(reinterpret_cast<uint64_t>(dcb_addrs[i]), dcb_sizes[i])) {
+            process_dcb(static_cast<const uint32_t*>(dcb_addrs[i]), dcb_sizes[i] / 4U, 0);
+        }
+        run_ce(false);
     }
 
     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
@@ -495,6 +494,62 @@ void GnmProcessor::submit_command_buffers(uint32_t count,
                   static_cast<unsigned long long>(cb0_base),
                   static_cast<unsigned long long>(vs_addr),
                   static_cast<unsigned long long>(ps_addr));
+    }
+}
+
+void GnmProcessor::run_ce(bool until_ahead) {
+    while (!m_ce_stack.empty()) {
+        if (until_ahead && m_ce_count > m_de_count) return;
+        CeFrame& f = m_ce_stack.back();
+        if (f.i >= f.n) { m_ce_stack.pop_back(); continue; }
+        const uint32_t hdr = f.dw[f.i];
+        const uint32_t ptype = (hdr >> 30) & 0x3U;
+        if (hdr == 0 || ptype == 1 || ptype == 2) { ++f.i; continue; }
+        const uint32_t cnt = ((hdr >> 16) & 0x3FFFU) + 1U;
+        if (1ULL + cnt > static_cast<uint64_t>(f.n - f.i)) { f.i = f.n; continue; }
+        const uint32_t* p = f.dw + f.i + 1;
+        f.i += 1U + cnt;
+        if (ptype == 0) continue;
+        const uint8_t op = static_cast<uint8_t>((hdr >> 8) & 0xFFU);
+        uint32_t* ram = m_ce_ram.data();
+        const uint32_t ram_dw = static_cast<uint32_t>(m_ce_ram.size());
+        switch (op) {
+            case 0x33:   // INDIRECT_BUFFER_CONST
+            case IT_INDIRECT_BUFFER: {
+                if (cnt < 3 || m_ce_stack.size() > 4) break;
+                const uint64_t ib = static_cast<uint64_t>(p[0] & ~3U) | (static_cast<uint64_t>(p[1] & 0xFFFFU) << 32);
+                const uint32_t nd = p[2] & 0xFFFFFU;
+                if (nd > 0 && is_valid_gpu_ptr(ib, static_cast<size_t>(nd) * 4U))
+                    m_ce_stack.push_back({reinterpret_cast<const uint32_t*>(ib), nd, 0U}); // f invalide apres push
+                break;
+            }
+            case 0x80: { // LOAD_CONST_RAM : memoire -> CE RAM
+                if (cnt < 4) break;
+                const uint64_t src = static_cast<uint64_t>(p[0]) | (static_cast<uint64_t>(p[1] & 0xFFFFU) << 32);
+                const uint32_t nd = p[2] & 0x7FFFU, off = (p[3] & 0xFFFFU) >> 2;
+                if (nd == 0 || off + nd > ram_dw || !is_valid_gpu_ptr(src, static_cast<size_t>(nd) * 4U)) break;
+                std::memcpy(ram + off, reinterpret_cast<const void*>(src), static_cast<size_t>(nd) * 4U);
+                break;
+            }
+            case 0x81: { // WRITE_CONST_RAM : donnees immediates -> CE RAM
+                if (cnt < 2) break;
+                const uint32_t off = (p[0] & 0xFFFFU) >> 2, nd = cnt - 1U;
+                if (off + nd > ram_dw) break;
+                std::memcpy(ram + off, p + 1, static_cast<size_t>(nd) * 4U);
+                break;
+            }
+            case 0x83: { // DUMP_CONST_RAM : CE RAM -> memoire
+                if (cnt < 4) break;
+                const uint32_t off = (p[0] & 0xFFFFU) >> 2, nd = p[1] & 0x7FFFU;
+                const uint64_t dst = static_cast<uint64_t>(p[2]) | (static_cast<uint64_t>(p[3] & 0xFFFFU) << 32);
+                if (nd == 0 || off + nd > ram_dw || !is_writable_gpu_ptr(dst, static_cast<size_t>(nd) * 4U)) break;
+                std::memcpy(reinterpret_cast<void*>(dst), ram + off, static_cast<size_t>(nd) * 4U);
+                break;
+            }
+            case 0x84: ++m_ce_count; break; // INCREMENT_CE_COUNTER
+            case IT_NOP: handle_type3(op, hdr, p, cnt); break;
+            default: break; // WAIT_ON_DE_COUNTER_DIFF (0x88), SWITCH_BUFFER... : rien a faire en sequentiel
+        }
     }
 }
 
@@ -574,7 +629,12 @@ static void dispatch_compute_common(GpuState& state, uint64_t cs_pc, uint32_t gx
         }
     }
     if (!gpu_ok) {
+        uint64_t wr_lo = 0, wr_hi = 0;
+        GcnVm::take_cs_write_range(wr_lo, wr_hi); // remise a zero
         GcnVm::run_compute_shader(state, cs_pc, gx, gy, gz);
+        if (GcnVm::take_cs_write_range(wr_lo, wr_hi)) { // buffers/textures ecrits par le CPU : caches GPU perimes
+            active_render_backend().invalidate_texture_range(wr_lo, static_cast<size_t>(wr_hi - wr_lo));
+        }
     }
     g_gnm_prof.cs_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - ct0).count());
     ++g_gnm_prof.cs_cnt;
@@ -884,6 +944,11 @@ void GnmProcessor::handle_type3(uint8_t opcode, uint32_t header, const uint32_t*
             }
             break;
         }
+
+        case 0x85: ++m_de_count; break;          // INCREMENT_DE_COUNTER
+        case 0x86: run_ce(true); break;          // WAIT_ON_CE_COUNTER : le CE doit etre en avance
+        case 0x80: case 0x81: case 0x83: case 0x84: case 0x88: case 0x8B:
+            break;                               // paquets CE hors CCB : ignores
 
         default: {
             const char* opname = OrbisNames::pm4_opcode_name(opcode);

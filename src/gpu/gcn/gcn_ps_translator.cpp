@@ -733,7 +733,7 @@ static bool walk(uint64_t pc, Walker& w) {
                     default: w.fail = "SMRD op " + std::to_string(op); return false;
                 }
                 if (!w.sread_ok(sbase) || !w.sread_ok(sbase + 1)) return false;
-                uint64_t base = buf ? (static_cast<uint64_t>(w.sval(sbase)) | (static_cast<uint64_t>(w.sval(sbase + 1) & 0xFFFFU) << 32))
+                uint64_t base = buf ? (static_cast<uint64_t>(w.sval(sbase)) | (static_cast<uint64_t>(w.sval(sbase + 1) & 0xFFFU) << 32))
                                     : (w.sval64(sbase) & 0xFFFFFFFFFFFFULL);
                 const uint64_t byte_off = imm ? static_cast<uint64_t>(off) * 4ULL : w.sval(off);
                 for (uint32_t d = 0; d < n; ++d) {

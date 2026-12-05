@@ -16,7 +16,7 @@
 
 namespace Kernel {
 
-static constexpr uint32_t GCN_CS_MAX_SLOTS = 512;
+static constexpr uint32_t GCN_CS_MAX_SLOTS = 4096;
 static constexpr uint32_t GCN_CS_MAX_BUFS  = 8;
 
 struct GcnCsConfig {

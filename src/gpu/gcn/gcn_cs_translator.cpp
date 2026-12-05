@@ -1,3 +1,4 @@
+#include <cstdio>
 #include "gpu/gcn/gcn_cs_translator.h"
 #include "gpu/gcn/gcn_vm.h"
 #include "common/log.h"
@@ -16,6 +17,7 @@ namespace {
 
 struct CsWalker {
     bool emit = false;
+    uint64_t start_pc = 0;
     std::vector<uint32_t>* vals = nullptr;
 
     int cur[128]{};
@@ -620,6 +622,62 @@ static bool cs_step(CsWalker& w, uint64_t& pc, bool& done) {
     // --- SOP2 ---
     if (((inst >> 30) & 0x3U) == 2U) {
         const uint32_t s0 = inst & 0xFFU, s1 = (inst >> 8) & 0xFFU, sd = (inst >> 16) & 0x7FU, op = (inst >> 23) & 0x7FU;
+        // Operations logiques 64 bits sur des masques par thread (EXEC / VCC / sauvegardes) :
+        // S_AND/OR/XOR/ANDN2/ORN2/NAND/NOR/XNOR_B64 (structures if/else, boucles)
+        const bool logic64 = (op >= 15 && op <= 29 && (op & 1U));
+        if (logic64 && (sd == 126 || sd == 127 || sd == 106 || sd < 104) &&
+            (sd == 126 || w.is_mask(s0) || w.is_mask(s1))) {
+            if (sd == 127) { pc += ilen * 4ULL; return true; }
+            const std::string a = w.mask_src(s0, lit), b = w.mask_src(s1, lit);
+            std::string r;
+            switch (op) {
+                case 15: r = "(" + a + " && " + b + ")"; break;
+                case 17: r = "(" + a + " || " + b + ")"; break;
+                case 19: r = "(" + a + " != " + b + ")"; break;
+                case 21: r = "(" + a + " && !" + b + ")"; break;
+                case 23: r = "(" + a + " || !" + b + ")"; break;
+                case 25: r = "!(" + a + " && " + b + ")"; break;
+                case 27: r = "!(" + a + " || " + b + ")"; break;
+                default: r = "(" + a + " == " + b + ")"; break;
+            }
+            if (sd == 126) {
+                w.set_exec(r);
+            } else {
+                w.saved_exec.erase(sd);
+                w.svec_sgpr.erase(sd);
+                if (sd < 104) { w.vector_mask_sgpr.insert(sd); w.vector_mask_sgpr.insert(sd + 1); w.cur[sd] = -1; }
+                else w.vector_mask_sgpr.insert(sd);
+                w.used_mask.insert(sd);
+                w.line("m" + std::to_string(sd) + " = " + r + ";");
+            }
+            w.scc = 1;
+            pc += ilen * 4ULL;
+            return true;
+        }
+        if ((op == 11 || (op >= 15 && op <= 29 && (op & 1U)) || op == 31 || op == 33) &&
+            !w.has_svec(s0) && !w.has_svec(s1) && sd < 104) {
+            // Variante scalaire uniforme 64 bits
+            const uint64_t a = (s0 < 104) ? w.eval_s64(s0) : static_cast<uint64_t>(w.eval_s(s0, lit));
+            const uint64_t b = (s1 < 104) ? w.eval_s64(s1) : static_cast<uint64_t>(w.eval_s(s1, lit));
+            uint64_t r = 0;
+            switch (op) {
+                case 11: r = w.scc ? a : b; break;
+                case 15: r = a & b; w.scc = r != 0; break;
+                case 17: r = a | b; w.scc = r != 0; break;
+                case 19: r = a ^ b; w.scc = r != 0; break;
+                case 21: r = a & ~b; w.scc = r != 0; break;
+                case 23: r = a | ~b; w.scc = r != 0; break;
+                case 25: r = ~(a & b); w.scc = r != 0; break;
+                case 27: r = ~(a | b); w.scc = r != 0; break;
+                case 29: r = ~(a ^ b); w.scc = r != 0; break;
+                case 31: r = a << (b & 63U); w.scc = r != 0; break;
+                case 33: r = a >> (b & 63U); w.scc = r != 0; break;
+                default: break;
+            }
+            if (!w.write_s64(sd, r)) return false;
+            pc += ilen * 4ULL;
+            return true;
+        }
         // Si au moins un operande vient de gid (svec), evaluer en HLSL dans sv<sd>
         if (w.has_svec(s0) || w.has_svec(s1)) {
             const std::string sa = w.ssrc(s0, lit), sb = w.ssrc(s1, lit);
@@ -698,12 +756,19 @@ static bool cs_step(CsWalker& w, uint64_t& pc, bool& done) {
             w.fail = "SMRD sur gid non uniforme";
             return false;
         }
+        // S_BUFFER_LOAD (op >= 8) : sbase est un V#, adresse haute sur 12 bits (bits 16+ = stride...)
+        // S_LOAD (op <= 4) : pointeur 64 bits (48 bits utiles)
+        const uint32_t hi_mask = (op >= 8) ? 0xFFFU : 0xFFFFU;
         const uint64_t base = static_cast<uint64_t>(w.eval_s(sbase, 0)) |
-                              (static_cast<uint64_t>(w.eval_s(sbase + 1, 0) & 0xFFFFU) << 32);
+                              (static_cast<uint64_t>(w.eval_s(sbase + 1, 0) & hi_mask) << 32);
         const uint64_t byte_off = imm ? (static_cast<uint64_t>(off) * 4ULL)
                                       : static_cast<uint64_t>(w.eval_s(off, 0));
         if (!gcn_is_valid_ptr(base + byte_off, count * 4ULL)) {
-            w.fail = "SMRD CS pointeur invalide";
+            char buf[160];
+            std::snprintf(buf, sizeof(buf), "SMRD CS pointeur invalide (pc+0x%llx s%u base=0x%llx off=0x%llx cur=%d)",
+                          static_cast<unsigned long long>(pc - w.start_pc), sbase, static_cast<unsigned long long>(base),
+                          static_cast<unsigned long long>(byte_off), w.cur[sbase]);
+            w.fail = buf;
             return false;
         }
         for (uint32_t k = 0; k < count; ++k) {
@@ -937,11 +1002,12 @@ static GcnCsProgram translate_cs(uint64_t pc, const GcnCsConfig& cfg, const uint
     w.emit = true;
     w.vals = &eval_vals;
     w.dec_in = &prog.branch_dec;
+    w.start_pc = pc;
     if (!cs_walk(w, pc)) { prog.fail_reason = w.fail; return prog; }
     if (!w.has_store || w.bufs.empty()) { prog.fail_reason = "aucune ecriture buffer CS"; return prog; }
 
     std::ostringstream out;
-    out << "cbuffer GcnCsCB : register(b0) { uint4 S[128]; };\n";
+    out << "cbuffer GcnCsCB : register(b0) { uint4 S[" << (GCN_CS_MAX_SLOTS / 4) << "]; };\n";
     for (size_t i = 0; i < w.bufs.size(); ++i) {
         out << "RWByteAddressBuffer B" << i << " : register(u" << i << ");\n";
     }

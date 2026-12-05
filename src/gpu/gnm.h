@@ -191,6 +191,10 @@ private:
     void process_dcb(const uint32_t* dwords, uint32_t num_dwords, int depth = 0);
     void handle_type3(uint8_t opcode, uint32_t header, const uint32_t* payload, uint32_t count);
 
+    // Constant Engine (CCB) : execute en parallele du DE, synchronise par compteurs CE/DE.
+    // run_ce(true) avance le CE jusqu'a ce qu'il soit en avance sur le DE ; run_ce(false) le vide.
+    void run_ce(bool until_ahead);
+
     void exec_dma_data(const uint32_t* payload, uint32_t count);
     void exec_event_write_eop(const uint32_t* payload, uint32_t count);
     void exec_draw_index(uint32_t index_count, uint64_t index_addr, bool auto_index);
@@ -204,6 +208,12 @@ private:
     bool  m_has_const_ps_color = false;            // draw courant : couleur constante calculee par le PS
     float m_const_ps_color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     std::vector<uint64_t> m_zbuf_needs_init_rts;
+
+    struct CeFrame { const uint32_t* dw; uint32_t n; uint32_t i; };
+    std::vector<CeFrame> m_ce_stack;
+    std::vector<uint32_t> m_ce_ram = std::vector<uint32_t>(0x10000 / 4, 0u); // 64 Ko (offsets 16 bits)
+    uint64_t m_ce_count = 0;
+    uint64_t m_de_count = 0;
 };
 
 // =========================================================================

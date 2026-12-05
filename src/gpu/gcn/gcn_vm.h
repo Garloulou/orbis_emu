@@ -64,6 +64,10 @@ public:
 
     // Invalide les textures en cache dans une plage mémoire (ex: frames vidéo)
     static void invalidate_texture_range(uint64_t addr, size_t size);
+
+    // Plage memoire [lo, hi) ecrite par les stores des compute shaders VM depuis le dernier appel
+    // (remise a zero). Retourne false si rien n'a ete ecrit.
+    static bool take_cs_write_range(uint64_t& lo, uint64_t& hi);
 };
 
 // Helper de validation mémoire partagé

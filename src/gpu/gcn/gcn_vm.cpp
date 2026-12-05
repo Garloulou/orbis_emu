@@ -20,6 +20,16 @@
 
 namespace Kernel {
 
+// Plage ecrite par les stores des compute shaders VM (pour invalider les caches du backend)
+static std::atomic<uint64_t> s_cs_wr_lo{UINT64_MAX};
+static std::atomic<uint64_t> s_cs_wr_hi{0};
+static inline void note_cs_write(uint64_t lo, uint64_t hi) {
+    uint64_t cur = s_cs_wr_lo.load(std::memory_order_relaxed);
+    while (lo < cur && !s_cs_wr_lo.compare_exchange_weak(cur, lo, std::memory_order_relaxed)) {}
+    cur = s_cs_wr_hi.load(std::memory_order_relaxed);
+    while (hi > cur && !s_cs_wr_hi.compare_exchange_weak(cur, hi, std::memory_order_relaxed)) {}
+}
+
 bool gcn_is_valid_ptr(uint64_t addr, size_t size) {
     if (addr < 0x400000ULL || addr > 0x7FFFFFFFFFFFULL) return false;
 #ifdef _WIN32
@@ -703,6 +713,13 @@ const uint32_t* GcnVm::get_decoded_texture(const uint32_t tsharp[8], uint32_t& o
     out_w = it->second.width;
     out_h = it->second.height;
     return it->second.pixels.data();
+}
+
+
+bool GcnVm::take_cs_write_range(uint64_t& lo, uint64_t& hi) {
+    lo = s_cs_wr_lo.exchange(UINT64_MAX, std::memory_order_relaxed);
+    hi = s_cs_wr_hi.exchange(0, std::memory_order_relaxed);
+    return hi > lo;
 }
 
 void GcnVm::invalidate_texture_range(uint64_t addr, size_t size) {
@@ -1472,8 +1489,9 @@ struct GcnThread {
 
                 uint64_t base = 0;
                 if (is_buf) {
+                    // V# : BASE_ADDRESS_HI sur 12 bits (bits 16+ = STRIDE / swizzle)
                     base = static_cast<uint64_t>(sgpr[sbase]) |
-                           (static_cast<uint64_t>(sgpr[sbase + 1] & 0xFFFFU) << 32);
+                           (static_cast<uint64_t>(sgpr[sbase + 1] & 0xFFFU) << 32);
                 } else {
                     base = static_cast<uint64_t>(sgpr[sbase]) |
                            (static_cast<uint64_t>(sgpr[sbase + 1]) << 32);
@@ -1718,6 +1736,7 @@ struct GcnThread {
                                         static_cast<uint64_t>(offset) + static_cast<uint64_t>(voff) +
                                         static_cast<uint64_t>(s_off);
                         if (gcn_is_writable_ptr(addr, static_cast<size_t>(count) * 4U)) {
+                            note_cs_write(addr, addr + static_cast<uint64_t>(count) * 4U);
                             auto* dst = reinterpret_cast<uint32_t*>(addr);
                             for (uint32_t i = 0; i < count; ++i) {
                                 dst[i] = vgpr[(vdata + i) & 0xFFU];
