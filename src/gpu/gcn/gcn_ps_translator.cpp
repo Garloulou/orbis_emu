@@ -832,7 +832,7 @@ static bool walk(uint64_t pc, Walker& w) {
                         const uint32_t ttype = (w.sval(srsrc + 3) >> 28) & 0xFu;
                         if (ttype == 8u) b.dim = GcnTexDim::Tex1D;
                         else if (ttype == 10u) b.dim = GcnTexDim::Tex3D;
-                        else if (ttype == 12u || ttype == 13u || ttype == 14u) b.dim = GcnTexDim::Tex2DArray;
+                        else if (ttype == 11u || ttype == 12u || ttype == 13u || ttype == 14u) b.dim = GcnTexDim::Tex2DArray;
                         else if (ttype == 9u) b.dim = GcnTexDim::Tex2D;
                         else b.dim = is_array ? GcnTexDim::Tex2DArray : GcnTexDim::Tex2D;
                     } else if (w.tex.size() < w.tex_dims_hint.size()) {

@@ -1,6 +1,7 @@
 #include "gpu/gcn/gcn_isa_hlsl.h"
 #include "gpu/gcn/gcn_vs_translator.h"
 #include "gpu/gcn/gcn_ps_translator.h"
+#include "gpu/gcn/gcn_vm.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -394,6 +395,90 @@ static void test_ps_front_face_and_vpos() {
     }
 }
 
+static void test_untile_bcn_multimip_and_bc6h() {
+    using namespace Kernel;
+    // 32x32 BC1 (dfmt=19), 3 mips (0: 32x32=8x8 blks, 1: 16x16=4x4 blks, 2: 8x8=2x2 blks), tile_mode=8 (linear)
+    alignas(256) uint8_t mem[4096]{};
+    // Mip 0: 8x8 blocks * 8B = 512B; aligned to 256 -> offset 0
+    mem[0] = 0xA1;
+    // Mip 1: 4x4 blocks * 8B = 128B -> starts at offset 512
+    mem[512] = 0xB2;
+    // Mip 2: 2x2 blocks * 8B = 32B -> aligned mip1 to 256 => 512 + 256 = 768
+    mem[768] = 0xC3;
+
+    uint32_t ts[8]{};
+    const uint64_t addr = reinterpret_cast<uint64_t>(mem);
+    ts[0] = static_cast<uint32_t>(addr >> 8);
+    ts[1] = static_cast<uint32_t>((addr >> 40) & 0x3Fu) | (19u << 20);
+    ts[2] = 31u | (31u << 14);
+    ts[3] = (0u << 12) | (2u << 16) | (8u << 20) | (9u << 28);
+    ts[4] = (31u << 13);
+
+    std::vector<uint8_t> out;
+    uint32_t w = 0, h = 0, pitch = 0, dfmt = 0, nfmt = 0;
+    CHECK(GcnVm::untile_subresource(ts, 0, 0, out, w, h, pitch, dfmt, nfmt));
+    CHECK(w == 32 && h == 32 && pitch == 64 && !out.empty() && out[0] == 0xA1);
+    CHECK(GcnVm::untile_subresource(ts, 1, 0, out, w, h, pitch, dfmt, nfmt));
+    CHECK(w == 16 && h == 16 && pitch == 32 && !out.empty() && out[0] == 0xB2);
+    CHECK(GcnVm::untile_subresource(ts, 2, 0, out, w, h, pitch, dfmt, nfmt));
+    CHECK(w == 8 && h == 8 && pitch == 16 && !out.empty() && out[0] == 0xC3);
+
+    // BC6H (dfmt=40, 16x16, linear)
+    ts[1] = static_cast<uint32_t>((addr >> 40) & 0x3Fu) | (40u << 20);
+    ts[2] = 15u | (15u << 14);
+    ts[3] = (8u << 20) | (9u << 28);
+    ts[4] = (15u << 13);
+    CHECK(GcnVm::untile_subresource(ts, 0, 0, out, w, h, pitch, dfmt, nfmt));
+    CHECK(dfmt == 40u && w == 16 && h == 16 && pitch == 64u);
+}
+
+static void test_untile_cubemap_and_hdr_cube_type() {
+    using namespace Kernel;
+    // Cubemap TYPE=11, 8x8 RGBA16F (dfmt=12, 8 bytes/px, linear), 6 slices (6 * 8 * 8 * 8 = 3072 bytes)
+    alignas(256) uint8_t mem[4096]{};
+    const size_t slice_bytes = 512; // 8*8*8 = 512 (already 256-aligned)
+    for (uint32_t s = 0; s < 6; ++s) {
+        mem[s * slice_bytes] = static_cast<uint8_t>(0x10u + s);
+    }
+    uint32_t ts[8]{};
+    const uint64_t addr = reinterpret_cast<uint64_t>(mem);
+    ts[0] = static_cast<uint32_t>(addr >> 8);
+    ts[1] = static_cast<uint32_t>((addr >> 40) & 0x3Fu) | (12u << 20) | (7u << 26);
+    ts[2] = 7u | (7u << 14);
+    ts[3] = (8u << 20) | (11u << 28) | 0xFACu;
+    ts[4] = (5u) | (7u << 13);
+    ts[5] = 0u | (5u << 13);
+
+    for (uint32_t s = 0; s < 6; ++s) {
+        std::vector<uint8_t> out;
+        uint32_t w = 0, h = 0, pitch = 0, dfmt = 0, nfmt = 0;
+        CHECK(GcnVm::untile_subresource(ts, 0, s, out, w, h, pitch, dfmt, nfmt));
+        CHECK(w == 8 && h == 8 && pitch == 64 && dfmt == 12u && nfmt == 7u);
+        CHECK(!out.empty() && out[0] == static_cast<uint8_t>(0x10u + s));
+    }
+
+    // Verify PS translator classifies TYPE=11 as Tex2DArray
+    alignas(16) uint32_t tsharp_buf[8];
+    std::memcpy(tsharp_buf, ts, 32);
+    std::vector<uint32_t> code;
+    code.push_back((0x18u << 27) | (3u << 22) | (16u << 15) | (0u << 9) | (1u << 8) | 0u);
+    code.push_back((0x3Cu << 26) | (0x20u << 18) | (1u << 14) | (0xFu << 8));
+    code.push_back(0u | (4u << 8) | (4u << 16) | (1u << 21));
+    push_exp_mrt0(code, 4, 5, 6, 7);
+    code.push_back(enc_sopp(1, 0));
+    uint32_t ud[16]{};
+    const uint64_t tp = reinterpret_cast<uint64_t>(tsharp_buf);
+    ud[0] = static_cast<uint32_t>(tp); ud[1] = static_cast<uint32_t>(tp >> 32);
+    GcnPsConfig cfg{};
+    const GcnPsProgram* prog = gcn_get_ps_program(reinterpret_cast<uint64_t>(code.data()), cfg, ud);
+    CHECK(prog && prog->ok && prog->tex.size() == 1);
+    if (prog && prog->ok && !prog->tex.empty()) {
+        CHECK(prog->tex[0].dim == GcnTexDim::Tex2DArray);
+        CHECK(prog->hlsl.find("Texture2DArray T0") != std::string::npos);
+        compile_hlsl_check(prog->hlsl, "PSMain", "ps_5_0");
+    }
+}
+
 int main() {
     test_sop2_scalar();
     test_sopk_scalar();
@@ -406,6 +491,8 @@ int main() {
     test_ps_mubuf_buffer_load();
     test_ps_tex_dims_and_16_tex();
     test_ps_front_face_and_vpos();
+    test_untile_bcn_multimip_and_bc6h();
+    test_untile_cubemap_and_hdr_cube_type();
     if (g_failures == 0) {
         std::printf("ALL GPU PIPELINE TESTS PASSED\n");
         return 0;

@@ -735,6 +735,168 @@ void GcnVm::invalidate_texture_range(uint64_t addr, size_t size) {
     }
 }
 
+static uint32_t ps4_next_pow2(uint32_t v) {
+    if (v <= 1U) return 1U;
+    --v;
+    v |= v >> 1;
+    v |= v >> 2;
+    v |= v >> 4;
+    v |= v >> 8;
+    v |= v >> 16;
+    return v + 1U;
+}
+
+// Calcule l'encombrement d'une slice pour un niveau mip donne en elements (blocs BCn ou pixels).
+static void ps4_mip_layout(uint32_t ew, uint32_t eh, uint32_t bpp_bits, uint32_t tile_mode,
+                           uint32_t& aligned_ew, uint32_t& aligned_eh, uint64_t& slice_bytes) {
+    const uint32_t bytes_per_elem = bpp_bits >> 3;
+    if (tile_mode == 8 || tile_mode == 31) {
+        aligned_ew = ew;
+        aligned_eh = eh;
+        const uint64_t raw = static_cast<uint64_t>(aligned_ew) * aligned_eh * bytes_per_elem;
+        slice_bytes = (raw + 255ULL) & ~255ULL;
+        return;
+    }
+
+    const bool is_macro = (tile_mode <= 4 || tile_mode == 6 || tile_mode == 7 ||
+                           tile_mode == 10 || tile_mode == 12 ||
+                           tile_mode == 14 || tile_mode == 15 || tile_mode == 17 || tile_mode == 18 ||
+                           tile_mode == 20 || tile_mode == 21 || (tile_mode >= 23 && tile_mode <= 26));
+
+    uint32_t macro_pitch = 0, macro_height = 0;
+    if (is_macro) {
+        const uint32_t sample_split = (tile_mode == 10 || tile_mode == 11 || tile_mode == 12 ||
+                                       (tile_mode >= 14 && tile_mode <= 18)) ? 2U : 1U;
+        const uint32_t tile_bytes_1x = bpp_bits * 8U;
+        const uint32_t tile_split = std::min(1024U, std::max(256U, sample_split * tile_bytes_1x));
+        const uint32_t tile_bytes = std::min(tile_split, tile_bytes_1x);
+        uint32_t bank_h = 1, num_banks = 16, aspect = 2;
+        if (tile_bytes <= 64U)       { bank_h = 4; num_banks = 16; aspect = 4; }
+        else if (tile_bytes <= 128U) { bank_h = 2; num_banks = 16; aspect = 2; }
+        else if (tile_bytes <= 512U) { bank_h = 1; num_banks = 16; aspect = 2; }
+        else                         { bank_h = 1; num_banks = 8;  aspect = 1; }
+        macro_pitch  = (8U * 1U * 8U) * aspect;
+        macro_height = (8U * bank_h * num_banks) / aspect;
+    }
+
+    if (is_macro && ew >= macro_pitch && eh >= macro_height) {
+        aligned_ew = (ew + macro_pitch - 1U) & ~(macro_pitch - 1U);
+        aligned_eh = (eh + macro_height - 1U) & ~(macro_height - 1U);
+    } else {
+        aligned_ew = (ew + 7U) & ~7U;
+        aligned_eh = (eh + 7U) & ~7U;
+    }
+    const uint64_t raw = static_cast<uint64_t>(aligned_ew) * aligned_eh * bytes_per_elem;
+    slice_bytes = (raw + 255ULL) & ~255ULL;
+}
+
+bool GcnVm::untile_subresource(const uint32_t tsharp[8],
+                               uint32_t mip,
+                               uint32_t slice,
+                               std::vector<uint8_t>& out_data,
+                               uint32_t& out_w,
+                               uint32_t& out_h,
+                               uint32_t& out_row_pitch,
+                               uint32_t& out_dfmt,
+                               uint32_t& out_nfmt) {
+    if (!tsharp) return false;
+    const uint64_t base_addr = (static_cast<uint64_t>(tsharp[0]) << 8) |
+                               (static_cast<uint64_t>(tsharp[1] & 0x3FU) << 40);
+    const uint32_t dfmt      = (tsharp[1] >> 20) & 0x3FU;
+    const uint32_t nfmt      = (tsharp[1] >> 26) & 0xFU;
+    const uint32_t width     = (tsharp[2] & 0x3FFFU) + 1U;
+    const uint32_t height    = ((tsharp[2] >> 14) & 0x3FFFU) + 1U;
+    const uint32_t tile_mode = (tsharp[3] >> 20) & 0x1FU;
+    const bool pow2_pad      = ((tsharp[3] >> 25) & 1U) != 0;
+    const uint32_t ttype     = (tsharp[3] >> 28) & 0xFU;
+    const uint32_t depth_t4  = (tsharp[4] & 0x1FFFU) + 1U;
+    uint32_t pitch_t4        = ((tsharp[4] >> 13) & 0x3FFFU) + 1U;
+    if (pitch_t4 < width) pitch_t4 = width;
+    const uint32_t base_array = tsharp[5] & 0x1FFFU;
+    const uint32_t last_array = (tsharp[5] >> 13) & 0x1FFFU;
+
+    if (base_addr == 0 || width == 0 || height == 0 || width > 16384 || height > 16384 || mip > 15U) {
+        return false;
+    }
+
+    uint32_t blk_w = 1U, blk_h = 1U, bpp = 0U;
+    switch (dfmt) {
+        case 19: case 35: case 38: blk_w = 4U; blk_h = 4U; bpp = 8U; break;                       // BC1 / BC4
+        case 20: case 21: case 36: case 37: case 39: case 40: case 41:
+            blk_w = 4U; blk_h = 4U; bpp = 16U; break;                                             // BC2/3/5/6H/7
+        case 1: bpp = 1U; break;                                                                  // 8
+        case 2: case 3: case 16: bpp = 2U; break;                                                 // 16 / 8_8 / 5_6_5
+        case 4: case 5: case 7: case 8: case 9: case 10: bpp = 4U; break;                         // 32 / 16_16 / 10_11_11 / 10_10_10_2 / 8_8_8_8
+        case 11: case 12: bpp = 8U; break;                                                        // 32_32 / 16_16_16_16
+        case 14: bpp = 16U; break;                                                                // 32_32_32_32
+        default: return false;
+    }
+    if (!gcn_is_valid_ptr(base_addr, bpp)) return false;
+
+    const bool is_bc = (blk_w == 4U);
+    uint32_t total_slices = 1U;
+    uint32_t abs_slice = slice;
+    if (ttype == 10U) {
+        total_slices = depth_t4;
+    } else if (ttype == 11U || ttype == 12U || ttype == 13U || ttype == 14U) {
+        const uint32_t view_slices = (last_array >= base_array && last_array > 0)
+                                         ? (last_array - base_array + 1U)
+                                         : (ttype == 11U ? std::max(6U, depth_t4) : depth_t4);
+        total_slices = std::max(view_slices, depth_t4);
+        abs_slice = base_array + slice;
+    }
+
+    uint64_t mip_offset = 0;
+    uint32_t mip_src_ew = 1U, mip_src_eh = 1U;
+    uint64_t mip_slice_bytes = 0;
+    for (uint32_t m = 0; m <= mip; ++m) {
+        const uint32_t mw = std::max(1U, width >> m);
+        const uint32_t mh = std::max(1U, height >> m);
+        const uint32_t lw = (m == 0) ? (pow2_pad ? ps4_next_pow2(std::max(mw, pitch_t4)) : std::max(mw, pitch_t4))
+                                     : (pow2_pad ? ps4_next_pow2(mw) : mw);
+        const uint32_t lh = pow2_pad ? ps4_next_pow2(mh) : mh;
+        const uint32_t ew = (lw + blk_w - 1U) / blk_w;
+        const uint32_t eh = (lh + blk_h - 1U) / blk_h;
+        uint32_t aew = 0, aeh = 0;
+        uint64_t sbytes = 0;
+        ps4_mip_layout(ew, eh, bpp * 8U, tile_mode, aew, aeh, sbytes);
+        if (m == mip) {
+            mip_src_ew = (tile_mode == 8 || tile_mode == 31) ? ew : aew;
+            mip_src_eh = eh;
+            mip_slice_bytes = sbytes;
+        } else {
+            const uint32_t m_slices = (ttype == 10U) ? std::max(1U, depth_t4 >> m) : total_slices;
+            mip_offset += sbytes * m_slices;
+        }
+    }
+
+    const uint32_t mw = std::max(1U, width >> mip);
+    const uint32_t mh = std::max(1U, height >> mip);
+    out_w = is_bc ? ((mw + 3U) & ~3U) : mw;
+    out_h = is_bc ? ((mh + 3U) & ~3U) : mh;
+    const uint32_t ew_out = is_bc ? (out_w >> 2) : out_w;
+    const uint32_t eh_out = is_bc ? (out_h >> 2) : out_h;
+    out_dfmt = dfmt;
+    out_nfmt = nfmt;
+    out_row_pitch = ew_out * bpp;
+    out_data.assign(static_cast<size_t>(eh_out) * out_row_pitch, 0);
+
+    const uint64_t slice_base = base_addr + mip_offset + static_cast<uint64_t>(abs_slice) * mip_slice_bytes;
+    const bool range_ok = mip_slice_bytes > 0 && mip_slice_bytes < (1ULL << 31) &&
+                          gcn_is_valid_ptr(slice_base, static_cast<size_t>(mip_slice_bytes));
+    if (!range_ok && !gcn_is_valid_ptr(slice_base, bpp)) return false;
+
+    for (uint32_t ey = 0; ey < eh_out; ++ey) {
+        for (uint32_t ex = 0; ex < ew_out; ++ex) {
+            const uint64_t ptr = slice_base + ps4_tiled_byte_offset(ex, ey, mip_src_ew, mip_src_eh, bpp * 8U, tile_mode);
+            if (!range_ok && !gcn_is_valid_ptr(ptr, bpp)) continue;
+            std::memcpy(&out_data[(static_cast<size_t>(ey) * ew_out + ex) * bpp],
+                        reinterpret_cast<const void*>(ptr), bpp);
+        }
+    }
+    return true;
+}
+
 bool GcnVm::untile_bc_texture(const uint32_t tsharp[8],
                               std::vector<uint8_t>& out_data,
                               uint32_t& out_w,
@@ -743,47 +905,12 @@ bool GcnVm::untile_bc_texture(const uint32_t tsharp[8],
                               uint32_t& out_nfmt,
                               uint32_t& out_row_pitch) {
     if (!tsharp) return false;
-    uint64_t base_addr = (static_cast<uint64_t>(tsharp[0]) << 8) |
-                         (static_cast<uint64_t>(tsharp[1] & 0x3FU) << 40);
-    uint32_t dfmt      = (tsharp[1] >> 20) & 0x3FU;
-    uint32_t nfmt      = (tsharp[1] >> 26) & 0xFU;
-    uint32_t width     = (tsharp[2] & 0x3FFFU) + 1U;
-    uint32_t height    = ((tsharp[2] >> 14) & 0x3FFFU) + 1U;
-    uint32_t tile_mode = (tsharp[3] >> 20) & 0x1FU;
-    uint32_t pitch     = ((tsharp[4] >> 13) & 0x3FFFU) + 1U;
-    if (pitch < width) pitch = width;
-
-    bool is_bc = (dfmt == 19 || dfmt == 20 || dfmt == 21 ||
-                  dfmt == 35 || dfmt == 36 || dfmt == 37 ||
-                  dfmt == 38 || dfmt == 39 || dfmt == 41);
-    if (!is_bc || base_addr == 0 || width == 0 || height == 0 || width > 16384 || height > 16384) {
-        return false;
-    }
-    // FIX #5 : plus de refus NPOT -> on aligne a 4 et on remplit le reste
-
-    uint32_t bpp = (dfmt == 19 || dfmt == 35 || dfmt == 38) ? 8U : 16U;
-    const uint32_t aligned_w = (width + 3U) & ~3U;
-    const uint32_t aligned_h = (height + 3U) & ~3U;
-    uint32_t bw = aligned_w >> 2;
-    uint32_t bh = aligned_h >> 2;
-    uint32_t bpitch = (pitch + 3U) >> 2;
-
-    out_w = aligned_w;
-    out_h = aligned_h;
-    out_dfmt = dfmt;
-    out_nfmt = nfmt;
-    out_row_pitch = bw * bpp;
-    out_data.assign(static_cast<size_t>(bh) * out_row_pitch, 0);
-
-    for (uint32_t by = 0; by < bh; ++by) {
-        for (uint32_t bx = 0; bx < bw; ++bx) {
-            uint64_t ptr = base_addr + ps4_tiled_byte_offset(bx, by, bpitch, bh, bpp * 8U, tile_mode);
-            if (!t_tex_range_ok && !gcn_is_valid_ptr(ptr, bpp)) continue;
-            std::memcpy(&out_data[(static_cast<size_t>(by) * bw + bx) * bpp],
-                        reinterpret_cast<const void*>(ptr), bpp);
-        }
-    }
-    return true;
+    const uint32_t dfmt = (tsharp[1] >> 20) & 0x3FU;
+    const bool is_bc = (dfmt == 19 || dfmt == 20 || dfmt == 21 ||
+                        dfmt == 35 || dfmt == 36 || dfmt == 37 ||
+                        dfmt == 38 || dfmt == 39 || dfmt == 40 || dfmt == 41);
+    if (!is_bc) return false;
+    return untile_subresource(tsharp, 0U, 0U, out_data, out_w, out_h, out_row_pitch, out_dfmt, out_nfmt);
 }
 
 void GcnVm::sample_texture_2d(const uint32_t tsharp[8], float u, float v, float out_rgba[4]) {

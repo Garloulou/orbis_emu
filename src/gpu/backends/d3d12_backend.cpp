@@ -111,7 +111,7 @@ struct CpuDescHeap {
     void destroy() { safe_release(heap); free_list.clear(); next = 0; cap = 0; }
 };
 
-// Texture 2D (ou backbuffer) avec suivi d'etat pour les barrieres
+// Texture 1D/2D/2DArray/3D (ou backbuffer) avec suivi d'etat pour les barrieres
 struct Tex12 {
     ID3D12Resource*       res = nullptr;
     D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
@@ -119,7 +119,9 @@ struct Tex12 {
     UINT                  rtv = kInvalid;
     UINT                  uav = kInvalid;
     DXGI_FORMAT           fmt = DXGI_FORMAT_UNKNOWN;
-    uint32_t              w = 0, h = 0, mips = 1;
+    uint32_t              w = 0, h = 0, depth = 1, mips = 1;
+    Kernel::GcnTexDim     dim = Kernel::GcnTexDim::Tex2D;
+    bool                  cpu_swizzled = false;
 };
 
 // Cle de cache des PSO (tous les champs a 0 par defaut, comparaison binaire)
@@ -370,7 +372,7 @@ struct D3D12Backend::Impl {
 
     struct CachedTex {
         Tex12*   tex = nullptr;
-        uint32_t w = 0, h = 0, dfmt = 0, tile = 0;
+        uint32_t w = 0, h = 0, depth = 1, mips = 1, dim = 0, dfmt = 0, tile = 0;
         uint64_t content_hash = 0;
         uint64_t checked_frame = 0;
         bool     is_bc4_native = false;
@@ -555,16 +557,20 @@ struct D3D12Backend::Impl {
         }
     }
 
-    Tex12* create_tex(uint32_t w, uint32_t h, uint32_t mips, DXGI_FORMAT fmt, bool render_target,
-                      D3D12_RESOURCE_STATES initial) {
+    Tex12* create_tex_ex(uint32_t w, uint32_t h, uint32_t depth_or_slices, uint32_t mips,
+                         Kernel::GcnTexDim dim, DXGI_FORMAT fmt, bool render_target,
+                         D3D12_RESOURCE_STATES initial) {
+        const uint32_t d_slices = std::max(1u, depth_or_slices);
         D3D12_HEAP_PROPERTIES hp{};
         hp.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC d{};
-        d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        d.Dimension = (dim == Kernel::GcnTexDim::Tex1D) ? D3D12_RESOURCE_DIMENSION_TEXTURE1D
+                    : (dim == Kernel::GcnTexDim::Tex3D) ? D3D12_RESOURCE_DIMENSION_TEXTURE3D
+                                                        : D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         d.Width = w;
-        d.Height = h;
-        d.DepthOrArraySize = 1;
-        d.MipLevels = static_cast<UINT16>(mips);
+        d.Height = (dim == Kernel::GcnTexDim::Tex1D) ? 1u : h;
+        d.DepthOrArraySize = static_cast<UINT16>((dim == Kernel::GcnTexDim::Tex1D || dim == Kernel::GcnTexDim::Tex2D) ? 1u : d_slices);
+        d.MipLevels = static_cast<UINT16>(std::max(1u, mips));
         d.Format = fmt;
         d.SampleDesc.Count = 1;
         d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
@@ -583,9 +589,22 @@ struct D3D12Backend::Impl {
         }
         D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
         sd.Format = (fmt == DXGI_FORMAT_R24G8_TYPELESS) ? DXGI_FORMAT_R24_UNORM_X8_TYPELESS : fmt;
-        sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        sd.Texture2D.MipLevels = mips;
+        const UINT eff_mips = std::max(1u, mips);
+        if (dim == Kernel::GcnTexDim::Tex1D) {
+            sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
+            sd.Texture1D.MipLevels = eff_mips;
+        } else if (dim == Kernel::GcnTexDim::Tex3D) {
+            sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+            sd.Texture3D.MipLevels = eff_mips;
+        } else if (dim == Kernel::GcnTexDim::Tex2DArray) {
+            sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+            sd.Texture2DArray.MipLevels = eff_mips;
+            sd.Texture2DArray.ArraySize = d_slices;
+        } else {
+            sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            sd.Texture2D.MipLevels = eff_mips;
+        }
         device->CreateShaderResourceView(res, &sd, srv_cpu.cpu(srv));
         if (render_target) device->CreateRenderTargetView(res, nullptr, rtv_heap.cpu(rtv));
         Tex12* t = new (std::nothrow) Tex12();
@@ -596,11 +615,17 @@ struct D3D12Backend::Impl {
             return nullptr;
         }
         t->res = res; t->state = initial; t->srv = srv; t->rtv = rtv; t->fmt = fmt;
-        t->w = w; t->h = h; t->mips = mips;
+        t->w = w; t->h = (dim == Kernel::GcnTexDim::Tex1D) ? 1u : h; t->depth = d_slices;
+        t->mips = eff_mips; t->dim = dim;
         return t;
     }
 
-    // Copie un sous-ressource depuis la memoire CPU (pas source quelconque) via l'anneau d'upload
+    Tex12* create_tex(uint32_t w, uint32_t h, uint32_t mips, DXGI_FORMAT fmt, bool render_target,
+                      D3D12_RESOURCE_STATES initial) {
+        return create_tex_ex(w, h, 1u, mips, Kernel::GcnTexDim::Tex2D, fmt, render_target, initial);
+    }
+
+    // Copie un sous-ressource (2D ou 3D) depuis la memoire CPU via l'anneau d'upload
     bool upload_sub(Tex12* t, UINT sub, const uint8_t* src, size_t src_pitch) {
         if (!t || !t->res || !src) return false;
         const D3D12_RESOURCE_DESC d = t->res->GetDesc();
@@ -613,11 +638,15 @@ struct D3D12Backend::Impl {
         UINT64 off = 0;
         uint8_t* cpu = nullptr;
         if (!alloc_upload(total, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, &buf, &off, &cpu)) return false;
+        const UINT slices = std::max<UINT>(1u, fp.Footprint.Depth);
         const size_t copy = static_cast<size_t>(std::min<UINT64>(row_size, src_pitch));
-        for (UINT r = 0; r < rows; ++r) {
-            uint8_t* dst = cpu + static_cast<size_t>(r) * fp.Footprint.RowPitch;
-            std::memcpy(dst, src + static_cast<size_t>(r) * src_pitch, copy);
-            if (copy < row_size) std::memset(dst + copy, 0, static_cast<size_t>(row_size) - copy);
+        for (UINT z = 0; z < slices; ++z) {
+            for (UINT r = 0; r < rows; ++r) {
+                const size_t row_idx = static_cast<size_t>(z) * rows + r;
+                uint8_t* dst = cpu + row_idx * fp.Footprint.RowPitch;
+                std::memcpy(dst, src + row_idx * src_pitch, copy);
+                if (copy < row_size) std::memset(dst + copy, 0, static_cast<size_t>(row_size) - copy);
+            }
         }
         transition(t, D3D12_RESOURCE_STATE_COPY_DEST);
         D3D12_TEXTURE_COPY_LOCATION dl{};
@@ -1275,7 +1304,42 @@ struct D3D12Backend::Impl {
     Tex12* resolve_tsharp(const uint32_t* ts, const uint32_t* tsharp_uv, bool* out_is_rt, bool* out_is_bc4, bool gcn_raw);
 };
 
-// Resout le T# en texture D3D12 (RT hors ecran, cache, BCn, YUV...). Meme logique que D3D11.
+static DXGI_FORMAT gcn_tsharp_to_dxgi(uint32_t dfmt, uint32_t nfmt, bool raw_rgba) {
+    const bool srgb = (nfmt == 9U);
+    const bool snorm = (nfmt == 1U);
+    const bool uint_f = (nfmt == 4U);
+    const bool sint_f = (nfmt == 5U);
+    const bool unorm = (nfmt == 0U);
+    switch (dfmt) {
+        case 19: case 35: return srgb ? DXGI_FORMAT_BC1_UNORM_SRGB : DXGI_FORMAT_BC1_UNORM;
+        case 20: case 36: return srgb ? DXGI_FORMAT_BC2_UNORM_SRGB : DXGI_FORMAT_BC2_UNORM;
+        case 21: case 37: return srgb ? DXGI_FORMAT_BC3_UNORM_SRGB : DXGI_FORMAT_BC3_UNORM;
+        case 38: return snorm ? DXGI_FORMAT_BC4_SNORM : DXGI_FORMAT_BC4_UNORM;
+        case 39: return snorm ? DXGI_FORMAT_BC5_SNORM : DXGI_FORMAT_BC5_UNORM;
+        case 40: return (sint_f || snorm) ? DXGI_FORMAT_BC6H_SF16 : DXGI_FORMAT_BC6H_UF16;
+        case 41: return srgb ? DXGI_FORMAT_BC7_UNORM_SRGB : DXGI_FORMAT_BC7_UNORM;
+        case 14: return uint_f ? DXGI_FORMAT_R32G32B32A32_UINT : (sint_f ? DXGI_FORMAT_R32G32B32A32_SINT : DXGI_FORMAT_R32G32B32A32_FLOAT);
+        case 12: return unorm ? DXGI_FORMAT_R16G16B16A16_UNORM : (snorm ? DXGI_FORMAT_R16G16B16A16_SNORM : (uint_f ? DXGI_FORMAT_R16G16B16A16_UINT : (sint_f ? DXGI_FORMAT_R16G16B16A16_SINT : DXGI_FORMAT_R16G16B16A16_FLOAT)));
+        case 11: return uint_f ? DXGI_FORMAT_R32G32_UINT : (sint_f ? DXGI_FORMAT_R32G32_SINT : DXGI_FORMAT_R32G32_FLOAT);
+        case 7:  return DXGI_FORMAT_R11G11B10_FLOAT;
+        case 9:  return uint_f ? DXGI_FORMAT_R10G10B10A2_UINT : DXGI_FORMAT_R10G10B10A2_UNORM;
+        case 5:  return unorm ? DXGI_FORMAT_R16G16_UNORM : (snorm ? DXGI_FORMAT_R16G16_SNORM : (uint_f ? DXGI_FORMAT_R16G16_UINT : (sint_f ? DXGI_FORMAT_R16G16_SINT : DXGI_FORMAT_R16G16_FLOAT)));
+        case 4:  return uint_f ? DXGI_FORMAT_R32_UINT : (sint_f ? DXGI_FORMAT_R32_SINT : DXGI_FORMAT_R32_FLOAT);
+        case 2:  return unorm ? DXGI_FORMAT_R16_UNORM : (snorm ? DXGI_FORMAT_R16_SNORM : (uint_f ? DXGI_FORMAT_R16_UINT : (sint_f ? DXGI_FORMAT_R16_SINT : DXGI_FORMAT_R16_FLOAT)));
+        case 10:
+            if (!raw_rgba) return DXGI_FORMAT_UNKNOWN;
+            return srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : (snorm ? DXGI_FORMAT_R8G8B8A8_SNORM : (uint_f ? DXGI_FORMAT_R8G8B8A8_UINT : (sint_f ? DXGI_FORMAT_R8G8B8A8_SINT : DXGI_FORMAT_R8G8B8A8_UNORM)));
+        case 3:
+            if (!raw_rgba) return DXGI_FORMAT_UNKNOWN;
+            return snorm ? DXGI_FORMAT_R8G8_SNORM : (uint_f ? DXGI_FORMAT_R8G8_UINT : (sint_f ? DXGI_FORMAT_R8G8_SINT : DXGI_FORMAT_R8G8_UNORM));
+        case 1:
+            if (!raw_rgba) return DXGI_FORMAT_UNKNOWN;
+            return snorm ? DXGI_FORMAT_R8_SNORM : (uint_f ? DXGI_FORMAT_R8_UINT : (sint_f ? DXGI_FORMAT_R8_SINT : DXGI_FORMAT_R8_UNORM));
+        default: return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+// Resout le T# en texture D3D12 (RT hors ecran, DepthBuf, Cube/Array/3D/1D/HDR/BCn multi-mip...).
 Tex12* D3D12Backend::Impl::resolve_tsharp(const uint32_t* ts, const uint32_t* tsharp_uv,
                                           bool* out_is_rt, bool* out_is_bc4, bool gcn_raw) {
     if (!ts) return nullptr;
@@ -1287,11 +1351,10 @@ Tex12* D3D12Backend::Impl::resolve_tsharp(const uint32_t* ts, const uint32_t* ts
     if (rtit != offscreen_rts.end()) {
         auto& rt = rtit->second;
         bool is_active_rt = false;
-        for (uint32_t r = 0; r < active_rt_count && r < 4; ++r) {
+        for (uint32_t r = 0; r < active_rt_count && r < kMaxMrts; ++r) {
             if (key == active_rt_bases[r]) { is_active_rt = true; break; }
         }
         if (is_active_rt) {
-            // Lecture de la cible active : copie instantanee (snapshot)
             if (!rt.color) return nullptr;
             if (!rt.snap && rt.w > 0 && rt.h > 0) {
                 rt.snap = create_tex(rt.w, rt.h, 1, rt.fmt, false, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -1311,11 +1374,43 @@ Tex12* D3D12Backend::Impl::resolve_tsharp(const uint32_t* ts, const uint32_t* ts
     }
 
     const uint32_t dfmt_t  = (ts[1] >> 20) & 0x3FU;
+    const uint32_t nfmt_t  = (ts[1] >> 26) & 0xFU;
     const uint32_t tile_t  = (ts[3] >> 20) & 0x1FU;
     const uint32_t w_t     = (ts[2] & 0x3FFFU) + 1U;
     const uint32_t h_t     = ((ts[2] >> 14) & 0x3FFFU) + 1U;
     uint32_t       pitch_t = ((ts[4] >> 13) & 0x3FFFU) + 1U;
     if (pitch_t < w_t) pitch_t = w_t;
+    const uint32_t base_lvl = (ts[3] >> 12) & 0xFU;
+    const uint32_t last_lvl = (ts[3] >> 16) & 0xFU;
+    const uint32_t ttype    = (ts[3] >> 28) & 0xFU;
+    const uint32_t depth_t4 = (ts[4] & 0x1FFFU) + 1U;
+    const uint32_t base_arr = ts[5] & 0x1FFFU;
+    const uint32_t last_arr = (ts[5] >> 13) & 0x1FFFU;
+
+    Kernel::GcnTexDim dim_t = Kernel::GcnTexDim::Tex2D;
+    uint32_t depth_t = 1U;
+    if (ttype == 8U) {
+        dim_t = Kernel::GcnTexDim::Tex1D;
+    } else if (ttype == 10U) {
+        dim_t = Kernel::GcnTexDim::Tex3D;
+        depth_t = std::min<uint32_t>(depth_t4, 2048U);
+    } else if (ttype == 11U || ttype == 12U || ttype == 13U || ttype == 14U) {
+        dim_t = Kernel::GcnTexDim::Tex2DArray;
+        const uint32_t slices = (last_arr >= base_arr && last_arr > 0)
+                                    ? (last_arr - base_arr + 1U)
+                                    : (ttype == 11U ? std::max(6U, depth_t4) : depth_t4);
+        depth_t = std::min<uint32_t>(slices, 2048U);
+    }
+    const uint32_t view_w = std::max(1U, w_t >> base_lvl);
+    const uint32_t view_h = (dim_t == Kernel::GcnTexDim::Tex1D) ? 1U : std::max(1U, h_t >> base_lvl);
+    const uint32_t view_d = (dim_t == Kernel::GcnTexDim::Tex3D) ? std::max(1U, depth_t >> base_lvl) : depth_t;
+    uint32_t max_mips = 1U;
+    {
+        uint32_t mw = view_w, mh = view_h, md = (dim_t == Kernel::GcnTexDim::Tex3D) ? view_d : 1U;
+        while (mw > 1U || mh > 1U || md > 1U) { mw >>= 1; mh >>= 1; md >>= 1; ++max_mips; }
+    }
+    const uint32_t mip_req = (last_lvl >= base_lvl) ? std::min<uint32_t>(last_lvl - base_lvl + 1U, max_mips) : 1U;
+
     const bool is_dyn_yuv = ((tsharp_uv != nullptr || gcn_raw) && (dfmt_t == 1 || dfmt_t == 3) && (tile_t == 8 || tile_t == 31));
     const bool is_dyn_tex = is_dyn_yuv;
 
@@ -1328,23 +1423,13 @@ Tex12* D3D12Backend::Impl::resolve_tsharp(const uint32_t* ts, const uint32_t* ts
         }
     }
 
-    if (dfmt_t == 4) {
-        auto it = tex_cache.find(key);
-        if (it != tex_cache.end() && it->second.dfmt == 4) return it->second.tex;
-        Tex12* t = create_tex(1, 1, 1, DXGI_FORMAT_R32_FLOAT, false, D3D12_RESOURCE_STATE_COPY_DEST);
-        if (!t) return nullptr;
-        const float one = 1.0f;
-        if (!upload_sub(t, 0, reinterpret_cast<const uint8_t*>(&one), 4)) { destroy_tex(t); return nullptr; }
-        transition(t, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        tex_cache[key] = { t, w_t, h_t, dfmt_t, tile_t, 1ULL, cur_frame, false };
-        return t;
-    }
-
     if (!is_dyn_tex) {
         auto it = tex_cache.find(key);
         if (it != tex_cache.end()) {
             auto& c = it->second;
-            if (c.w == w_t && c.h == h_t && c.dfmt == dfmt_t && c.tile == tile_t && c.checked_frame == cur_frame) {
+            if (c.w == w_t && c.h == h_t && c.depth == depth_t && c.mips == mip_req &&
+                c.dim == static_cast<uint32_t>(dim_t) && c.dfmt == dfmt_t && c.tile == tile_t &&
+                c.checked_frame == cur_frame) {
                 if (out_is_bc4) *out_is_bc4 = c.is_bc4_native;
                 return c.tex;
             }
@@ -1387,7 +1472,8 @@ Tex12* D3D12Backend::Impl::resolve_tsharp(const uint32_t* ts, const uint32_t* ts
         auto it = tex_cache.find(key);
         if (it != tex_cache.end()) {
             auto& c = it->second;
-            if (c.w == w_t && c.h == h_t && c.dfmt == dfmt_t && c.tile == tile_t &&
+            if (c.w == w_t && c.h == h_t && c.depth == depth_t && c.mips == mip_req &&
+                c.dim == static_cast<uint32_t>(dim_t) && c.dfmt == dfmt_t && c.tile == tile_t &&
                 (!check_hash || cur_hash == 0 || c.content_hash == cur_hash)) {
                 c.checked_frame = cur_frame;
                 if (out_is_bc4) *out_is_bc4 = c.is_bc4_native;
@@ -1400,7 +1486,7 @@ Tex12* D3D12Backend::Impl::resolve_tsharp(const uint32_t* ts, const uint32_t* ts
         }
     }
 
-    // Plans video lineaires R8 / R8G8 (le pas reel des lignes peut etre inferieur a la largeur)
+    // Plans video lineaires R8 / R8G8
     const size_t yuv_bpp = (dfmt_t == 1) ? 1U : 2U;
     const uint32_t yuv_pitch = ((ts[4] >> 13) & 0x3FFFU) + 1U;
     const size_t yuv_bytes = static_cast<size_t>(yuv_pitch) * yuv_bpp * static_cast<size_t>(h_t - 1U) +
@@ -1418,39 +1504,96 @@ Tex12* D3D12Backend::Impl::resolve_tsharp(const uint32_t* ts, const uint32_t* ts
         }
     }
 
-    uint32_t tw = 0, th = 0, dfmt = 0, nfmt = 0, row_pitch = 0;
+    uint32_t tw = 0, th = 0;
     if (!is_dyn_yuv) {
-        std::vector<uint8_t> bc_data;
-        if (GcnVm::untile_bc_texture(ts, bc_data, tw, th, dfmt, nfmt, row_pitch)) {
-            DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
-            if (dfmt == 19 || dfmt == 35)      fmt = DXGI_FORMAT_BC1_UNORM;
-            else if (dfmt == 20 || dfmt == 36) fmt = DXGI_FORMAT_BC2_UNORM;
-            else if (dfmt == 21 || dfmt == 37) fmt = DXGI_FORMAT_BC3_UNORM;
-            else if (dfmt == 38)               fmt = DXGI_FORMAT_BC4_UNORM;
-            else if (dfmt == 39)               fmt = DXGI_FORMAT_BC5_UNORM;
-            else if (dfmt == 41)               fmt = DXGI_FORMAT_BC7_UNORM;
-
-            const uint32_t aligned_w = (tw + 3U) & ~3U;
-            const uint32_t aligned_h = (th + 3U) & ~3U;
-            const size_t min_bytes = static_cast<size_t>(row_pitch) * (aligned_h / 4U);
-            if (fmt != DXGI_FORMAT_UNKNOWN && aligned_w > 0 && aligned_h > 0 &&
-                aligned_w <= MAX_TEX_DIM && aligned_h <= MAX_TEX_DIM &&
-                row_pitch > 0 && bc_data.size() >= min_bytes) {
-                Tex12* t = create_tex(aligned_w, aligned_h, 1, fmt, false, D3D12_RESOURCE_STATE_COPY_DEST);
-                if (t) {
-                    if (upload_sub(t, 0, bc_data.data(), row_pitch)) {
-                        transition(t, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-                        const bool is_bc4_native = (fmt == DXGI_FORMAT_BC4_UNORM);
-                        tex_cache[key] = { t, w_t, h_t, dfmt_t, tile_t, cur_hash, cur_frame, is_bc4_native };
-                        if (out_is_bc4) *out_is_bc4 = is_bc4_native;
-                        return t;
+        const bool is_bc_fmt = (dfmt_t == 19 || dfmt_t == 20 || dfmt_t == 21 ||
+                                (dfmt_t >= 35 && dfmt_t <= 41));
+        const DXGI_FORMAT native_fmt = gcn_tsharp_to_dxgi(dfmt_t, nfmt_t, gcn_raw);
+        if (native_fmt != DXGI_FORMAT_UNKNOWN) {
+            const uint32_t up_w = is_bc_fmt ? ((view_w + 3U) & ~3U) : view_w;
+            const uint32_t up_h = (dim_t == Kernel::GcnTexDim::Tex1D) ? 1U : (is_bc_fmt ? ((view_h + 3U) & ~3U) : view_h);
+            const uint32_t array_slices = (dim_t == Kernel::GcnTexDim::Tex2DArray) ? view_d : 1U;
+            if (up_w > 0 && up_h > 0 && up_w <= MAX_TEX_DIM && up_h <= MAX_TEX_DIM) {
+                struct SubUpload { UINT sub; uint32_t row_pitch; std::vector<uint8_t> data; };
+                std::vector<SubUpload> subs;
+                uint32_t actual_mips = 0;
+                bool sub_ok = true;
+                for (uint32_t m = 0; m < mip_req && sub_ok; ++m) {
+                    if (dim_t == Kernel::GcnTexDim::Tex3D) {
+                        const uint32_t dm = std::max(1U, view_d >> m);
+                        uint32_t sw = 0, sh = 0, spitch = 0, od = 0, on = 0;
+                        std::vector<uint8_t> vol;
+                        for (uint32_t z = 0; z < dm; ++z) {
+                            std::vector<uint8_t> sdata;
+                            if (!GcnVm::untile_subresource(ts, base_lvl + m, z, sdata, sw, sh, spitch, od, on) || sdata.empty()) {
+                                sub_ok = false; break;
+                            }
+                            vol.insert(vol.end(), sdata.begin(), sdata.end());
+                        }
+                        if (sub_ok && !vol.empty()) {
+                            subs.push_back({m, spitch, std::move(vol)});
+                            ++actual_mips;
+                        }
+                    } else {
+                        std::vector<SubUpload> mip_subs;
+                        for (uint32_t s = 0; s < array_slices; ++s) {
+                            uint32_t sw = 0, sh = 0, spitch = 0, od = 0, on = 0;
+                            std::vector<uint8_t> sdata;
+                            if (!GcnVm::untile_subresource(ts, base_lvl + m, s, sdata, sw, sh, spitch, od, on) || sdata.empty()) {
+                                sub_ok = false; break;
+                            }
+                            mip_subs.push_back({m, spitch, std::move(sdata)});
+                        }
+                        if (sub_ok) {
+                            for (auto& ms : mip_subs) subs.push_back(std::move(ms));
+                            ++actual_mips;
+                        }
                     }
-                    destroy_tex(t);
+                    if (!sub_ok && actual_mips > 0) {
+                        // Mip > 0 non present en memoire : on s'arrete aux mips valides
+                        break;
+                    }
+                }
+                if (actual_mips > 0 && !subs.empty()) {
+                    // Remapper SubresourceIndex pour 2D/Array selon actual_mips (m + s * actual_mips)
+                    if (dim_t != Kernel::GcnTexDim::Tex3D) {
+                        for (uint32_t m = 0; m < actual_mips; ++m) {
+                            for (uint32_t s = 0; s < array_slices; ++s) {
+                                subs[static_cast<size_t>(m) * array_slices + s].sub = m + s * actual_mips;
+                            }
+                        }
+                    }
+                    Tex12* t = create_tex_ex(up_w, up_h, view_d, actual_mips, dim_t, native_fmt, false, D3D12_RESOURCE_STATE_COPY_DEST);
+                    if (t) {
+                        bool ok = true;
+                        for (const auto& su : subs) {
+                            if (!upload_sub(t, su.sub, su.data.data(), su.row_pitch)) { ok = false; break; }
+                        }
+                        if (ok) {
+                            transition(t, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                            t->cpu_swizzled = false;
+                            const bool is_bc4_native = (native_fmt == DXGI_FORMAT_BC4_UNORM || native_fmt == DXGI_FORMAT_BC4_SNORM);
+                            tex_cache[key] = { t, w_t, h_t, depth_t, mip_req, static_cast<uint32_t>(dim_t), dfmt_t, tile_t, cur_hash, cur_frame, is_bc4_native };
+                            if (out_is_bc4) *out_is_bc4 = is_bc4_native;
+                            return t;
+                        }
+                        destroy_tex(t);
+                    }
                 }
             }
         }
     } else {
         GcnVm::invalidate_texture_range(key, 4);
+    }
+
+    if (dfmt_t == 4) {
+        Tex12* t = create_tex(1, 1, 1, DXGI_FORMAT_R32_FLOAT, false, D3D12_RESOURCE_STATE_COPY_DEST);
+        if (!t) return nullptr;
+        const float one = 1.0f;
+        if (!upload_sub(t, 0, reinterpret_cast<const uint8_t*>(&one), 4)) { destroy_tex(t); return nullptr; }
+        transition(t, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        tex_cache[key] = { t, w_t, h_t, depth_t, mip_req, static_cast<uint32_t>(dim_t), dfmt_t, tile_t, 1ULL, cur_frame, false };
+        return t;
     }
 
     static const bool s_log_dec = std::getenv("ORBIS_LOG_TEX") != nullptr;
@@ -1463,11 +1606,12 @@ Tex12* D3D12Backend::Impl::resolve_tsharp(const uint32_t* ts, const uint32_t* ts
         if (!t) return nullptr;
         if (!upload_sub(t, 0, reinterpret_cast<const uint8_t*>(px), static_cast<size_t>(tw) * 4U)) { destroy_tex(t); return nullptr; }
         transition(t, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        t->cpu_swizzled = true;
         push_frame_temp(t);
         return t;
     }
 
-    // Texture en cache : chaine de mips complete (sauf textures lineaires dynamiques, ex: frames video)
+    // Texture en cache : chaine de mips complete (fallback CPU RGBA8)
     std::vector<std::vector<uint32_t>> mips;
     if (tile_t != 8 && tile_t != 31) build_mip_chain(px, tw, th, mips);
     const uint32_t mip_count = 1u + static_cast<uint32_t>(mips.size());
@@ -1481,7 +1625,8 @@ Tex12* D3D12Backend::Impl::resolve_tsharp(const uint32_t* ts, const uint32_t* ts
     }
     if (!ok) { destroy_tex(t); return nullptr; }
     transition(t, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    tex_cache[key] = { t, w_t, h_t, dfmt_t, tile_t, cur_hash, cur_frame, false };
+    t->cpu_swizzled = true;
+    tex_cache[key] = { t, w_t, h_t, 1U, mip_req, static_cast<uint32_t>(Kernel::GcnTexDim::Tex2D), dfmt_t, tile_t, cur_hash, cur_frame, false };
     return t;
 }
 
@@ -1941,11 +2086,10 @@ void D3D12Backend::set_depth_target(uint64_t db_z_base) {
     const uint32_t w = I.active_rt_w, h = I.active_rt_h;
     if (w == 0 || h == 0) return;
     auto& db = I.depth_bufs[db_z_base];
-    // Taille fixee au premier RT lie ; recreee seulement si un RT bien plus grand l'utilise
-    // (les surfaces PS4 alignees 1080/1088 partagent la meme profondeur).
-    if (!db.ds || w > db.w + 64U || h > db.h + 64U) {
+    // Recree si agrandie ou reduite de >64 px (les surfaces 1080/1088 continuent de partager).
+    if (!db.ds || w > db.w + 64U || h > db.h + 64U || w + 64U < db.w || h + 64U < db.h) {
         I.begin();
-        const uint32_t nw = std::max(w, db.w), nh = std::max(h, db.h);
+        const uint32_t nw = w, nh = h;
         I.destroy_depth(db);
         if (!I.create_depth(nw, nh, db.ds, db.dsv)) {
             I.depth_bufs.erase(db_z_base);
@@ -2204,15 +2348,9 @@ bool D3D12Backend::draw_gcn_indexed(const GcnVertex* verts, uint32_t vert_count,
     for (uint32_t t = 0; t < p.num_tex && t < 8u; ++t) {
         bool is_rt = false, is_bc4 = false;
         srvs[t] = I.resolve_tsharp(p.tsharp[t], nullptr, &is_rt, &is_bc4, true);
-        {
-            // Les decodeurs CPU (8, 8_8, 8_8_8_8, 5_6_5) appliquent deja le dst_sel : ne pas le refaire
-            const uint32_t df = (p.tsharp[t][1] >> 20) & 0x3Fu;
-            static const bool s_swz_all = std::getenv("ORBIS_GCN_SWZ_ALL") != nullptr;
-            const uint32_t tl = (p.tsharp[t][3] >> 20) & 0x1Fu;
-            const bool raw_plane = (df == 1 || df == 3) && (tl == 8 || tl == 31);
-            const bool cpu_swizzled = !s_swz_all && !is_rt && !raw_plane && (df == 1 || df == 3 || df == 10 || df == 16);
-            swz[t] = cpu_swizzled ? 0u : (p.tsharp[t][3] & 0xFFFu);
-        }
+        static const bool s_swz_all = std::getenv("ORBIS_GCN_SWZ_ALL") != nullptr;
+        const bool cpu_swizzled = !s_swz_all && srvs[t] && srvs[t]->cpu_swizzled;
+        swz[t] = cpu_swizzled ? 0u : (p.tsharp[t][3] & 0xFFFu);
         if (swz[t] == ((4u) | (5u << 3) | (6u << 6) | (7u << 9))) swz[t] = 0u; // identite
         const uint32_t* s = p.ssharp[t];
         const uint32_t cx = s[0] & 7u, cy = (s[0] >> 3) & 7u;
@@ -2344,11 +2482,8 @@ bool D3D12Backend::draw_gcn_gpu_vs(const uint32_t* indices, uint32_t index_count
     for (uint32_t t = 0; t < p.num_tex && t < 8u; ++t) {
         bool is_rt = false, is_bc4 = false;
         srvs[t] = I.resolve_tsharp(p.tsharp[t], nullptr, &is_rt, &is_bc4, true);
-        const uint32_t df = (p.tsharp[t][1] >> 20) & 0x3Fu;
         static const bool s_swz_all = std::getenv("ORBIS_GCN_SWZ_ALL") != nullptr;
-        const uint32_t tl = (p.tsharp[t][3] >> 20) & 0x1Fu;
-        const bool raw_plane = (df == 1 || df == 3) && (tl == 8 || tl == 31);
-        const bool cpu_swizzled = !s_swz_all && !is_rt && !raw_plane && (df == 1 || df == 3 || df == 10 || df == 16);
+        const bool cpu_swizzled = !s_swz_all && srvs[t] && srvs[t]->cpu_swizzled;
         swz[t] = cpu_swizzled ? 0u : (p.tsharp[t][3] & 0xFFFu);
         if (swz[t] == ((4u) | (5u << 3) | (6u << 6) | (7u << 9))) swz[t] = 0u;
         const uint32_t* s = p.ssharp[t];

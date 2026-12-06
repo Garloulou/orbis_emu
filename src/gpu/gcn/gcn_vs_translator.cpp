@@ -957,9 +957,9 @@ static bool vs_step(VsWalker& w, uint64_t& pc) {
         const uint32_t t3 = (srsrc + 3 < 104) ? w.eval_s(srsrc + 3, 0) : 0u;
         const uint32_t ttype = (t3 >> 28) & 0xFU;
         uint8_t dim = da ? 1u : 0u;
-        if (ttype == 13u) dim = 2u;
-        else if (ttype == 10u) dim = 3u;
-        else if (ttype == 12u) dim = 1u;
+        if (ttype == 10u) dim = 3u;
+        else if (ttype == 11u || ttype == 12u || ttype == 13u || ttype == 14u) dim = 1u;
+        else if (ttype == 9u || ttype == 8u) dim = da ? 1u : 0u;
         const int ti = w.register_tex(srsrc, ssamp, is_load || is_resinfo, dim);
         if (ti < 0) return false;
         if (w.emit) {
@@ -1137,9 +1137,8 @@ static GcnVsProgram translate_vs(uint64_t pc, const GcnVsConfig& cfg, const uint
         out << "ByteAddressBuffer VB" << i << " : register(t" << i << ");\n";
     }
     for (size_t i = 0; i < w.tex.size(); ++i) {
-        const char* ttype = (w.tex[i].dim == 2) ? "TextureCube"
-                          : (w.tex[i].dim == 3) ? "Texture3D"
-                          : (w.tex[i].dim == 1) ? "Texture2DArray"
+        const char* ttype = (w.tex[i].dim == 3) ? "Texture3D"
+                          : (w.tex[i].dim == 1 || w.tex[i].dim == 2) ? "Texture2DArray"
                           : "Texture2D";
         out << ttype << " VT" << i << " : register(t" << (8 + i) << ");\n";
         out << "SamplerState VS_S" << i << " : register(s" << (8 + i) << ");\n";

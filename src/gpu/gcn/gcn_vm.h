@@ -53,7 +53,7 @@ public:
     // Retourne un pointeur direct vers les pixels RGBA8888 pré-décodés (appelé 1 fois par draw)
     static const uint32_t* get_decoded_texture(const uint32_t tsharp[8], uint32_t& out_w, uint32_t& out_h);
 
-    // Détile les blocs BCn (BC1..BC7) en mémoire linéaire pour upload direct D3D11
+    // Détile les blocs BCn (BC1..BC7) en mémoire linéaire pour upload direct D3D11/D3D12
     static bool untile_bc_texture(const uint32_t tsharp[8],
                                   std::vector<uint8_t>& out_data,
                                   uint32_t& out_w,
@@ -61,6 +61,17 @@ public:
                                   uint32_t& out_dfmt,
                                   uint32_t& out_nfmt,
                                   uint32_t& out_row_pitch);
+
+    // Detile une sous-ressource (mip, slice) depuis un T# (BC1..BC7 dont BC6H, et formats bruts 8..128 bpp)
+    static bool untile_subresource(const uint32_t tsharp[8],
+                                   uint32_t mip,
+                                   uint32_t slice,
+                                   std::vector<uint8_t>& out_data,
+                                   uint32_t& out_w,
+                                   uint32_t& out_h,
+                                   uint32_t& out_row_pitch,
+                                   uint32_t& out_dfmt,
+                                   uint32_t& out_nfmt);
 
     // Invalide les textures en cache dans une plage mémoire (ex: frames vidéo)
     static void invalidate_texture_range(uint64_t addr, size_t size);
