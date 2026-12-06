@@ -2,6 +2,8 @@
 #include "gpu/gcn/gcn_vs_translator.h"
 #include "gpu/gcn/gcn_ps_translator.h"
 #include "gpu/gcn/gcn_vm.h"
+#include "gpu/render_backend.h"
+#include "gpu/gnm.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -479,6 +481,28 @@ static void test_untile_cubemap_and_hdr_cube_type() {
     }
 }
 
+static void test_gcn_draw_params_and_regs() {
+    using namespace Kernel;
+    GcnDrawParams gp{};
+    gp.tsharp[15][0] = 0x1234u;
+    gp.ps_bufs[7][0] = 0x5678u;
+    gp.vs_tsharp[7][0] = 0x9ABCu;
+    gp.mrt_blend_regs[7] = (1u << 30);
+    gp.cb_target_mask = 0x0000FFFFu;
+    gp.blend_factor[0] = 0.25f;
+    gp.vp_min_z = 1.0f;
+    gp.vp_max_z = 0.0f;
+    gp.depth_clip_en = false;
+    gp.depth_bias = -2;
+    gp.slope_depth_bias = 1.5f;
+    CHECK(gp.tsharp[15][0] == 0x1234u && gp.ps_bufs[7][0] == 0x5678u && gp.vs_tsharp[7][0] == 0x9ABCu);
+    CHECK(gp.mrt_blend_regs[7] == (1u << 30) && gp.cb_target_mask == 0xFFFFu);
+    CHECK(CTX_PA_SC_VPORT_ZMIN_0 == 0x0B4);
+    CHECK(CTX_CB_BLEND_RED == 0x105);
+    CHECK(CTX_PA_CL_CLIP_CNTL == 0x204);
+    CHECK(CTX_PA_SU_POLY_OFFSET_DB_FMT_CNTL == 0x2DE);
+}
+
 int main() {
     test_sop2_scalar();
     test_sopk_scalar();
@@ -493,6 +517,7 @@ int main() {
     test_ps_front_face_and_vpos();
     test_untile_bcn_multimip_and_bc6h();
     test_untile_cubemap_and_hdr_cube_type();
+    test_gcn_draw_params_and_regs();
     if (g_failures == 0) {
         std::printf("ALL GPU PIPELINE TESTS PASSED\n");
         return 0;
