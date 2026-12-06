@@ -1288,17 +1288,17 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 rt_w = w;
                 rt_h = h;
             }
-            static std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> s_rt_dims;
+            struct RtDimEntry { uint32_t rt_w, rt_h, surf_w, surf_h; };
+            static std::unordered_map<uint64_t, RtDimEntry> s_rt_dims;
             auto it_dim = s_rt_dims.find(cb0_base);
-            if (it_dim != s_rt_dims.end()) {
-                if (rt_w <= it_dim->second.first && rt_h <= it_dim->second.second) {
-                    rt_w = it_dim->second.first;
-                    rt_h = it_dim->second.second;
-                } else {
-                    it_dim->second = {rt_w, rt_h};
-                }
+            if (it_dim != s_rt_dims.end() &&
+                it_dim->second.surf_w == surf_w && it_dim->second.surf_h == surf_h) {
+                // Meme surface physique (ex: sous-viewport sur un RT existant) : conserver sa taille logique
+                rt_w = it_dim->second.rt_w;
+                rt_h = it_dim->second.rt_h;
             } else {
-                s_rt_dims.emplace(cb0_base, std::make_pair(rt_w, rt_h));
+                // Nouvelle surface ou adresse memoire reutilisee avec un pitch/slice different
+                s_rt_dims[cb0_base] = {rt_w, rt_h, surf_w, surf_h};
             }
             uint64_t mrt_bases[8]{};
             uint32_t mrt_infos[8]{};

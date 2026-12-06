@@ -381,15 +381,11 @@ struct D3D12Backend::Impl {
 
     struct OffscreenRT {
         Tex12*          color = nullptr;
-        ID3D12Resource* ds = nullptr;
-        UINT            dsv = kInvalid;
         Tex12*          snap = nullptr;
-        Tex12*          ds_snap = nullptr;
         uint32_t        w = 0, h = 0;
         DXGI_FORMAT     fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
     };
     std::unordered_map<uint64_t, OffscreenRT> offscreen_rts;
-    std::unordered_map<uint64_t, uint64_t> z_base_to_rt;
     // Depth buffers partages par adresse DB_Z (une meme surface de profondeur PS4 peut etre
     // liee a plusieurs RT couleur et relue comme texture : un DS par RT la dedoublait).
     struct DepthBuf {
@@ -750,11 +746,6 @@ struct D3D12Backend::Impl {
     void destroy_offscreen(OffscreenRT& rt) {
         destroy_tex(rt.color);
         destroy_tex(rt.snap);
-        destroy_tex(rt.ds_snap);
-        dsv_heap.release(rt.dsv);
-        rt.dsv = kInvalid;
-        defer_release(rt.ds);
-        rt.ds = nullptr;
         rt.w = rt.h = 0;
     }
 
@@ -924,8 +915,7 @@ struct D3D12Backend::Impl {
                     ++cnt;
                 }
                 t.mrt_count = cnt;
-                t.has_dsv = it->second.dsv != kInvalid;
-                if (t.has_dsv) t.dsv = dsv_heap.cpu(it->second.dsv);
+                t.has_dsv = false;
                 if (active_z_base != 0) {
                     auto dit = depth_bufs.find(active_z_base);
                     if (dit != depth_bufs.end() && dit->second.dsv != kInvalid) {
@@ -1335,33 +1325,6 @@ Tex12* D3D12Backend::Impl::resolve_tsharp(const uint32_t* ts, const uint32_t* ts
         if (Tex12* s = snapshot_depth(db.ds, db.snap, db.w, db.h)) {
             if (out_is_rt) *out_is_rt = true;
             return s;
-        }
-    }
-    auto zit = z_base_to_rt.find(key);
-    if (zit != z_base_to_rt.end()) {
-        auto zrt = offscreen_rts.find(zit->second);
-        if (zrt != offscreen_rts.end() && zrt->second.ds && zrt->second.w > 0 && zrt->second.h > 0) {
-            auto& rt = zrt->second;
-            if (!rt.ds_snap) {
-                rt.ds_snap = create_tex(rt.w, rt.h, 1, DXGI_FORMAT_R24G8_TYPELESS, false, D3D12_RESOURCE_STATE_COPY_DEST);
-            }
-            if (rt.ds_snap) {
-                D3D12_RESOURCE_BARRIER b[2]{};
-                b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                b[0].Transition.pResource = rt.ds;
-                b[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_DEPTH_WRITE;
-                b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-                list->ResourceBarrier(1, &b[0]);
-                transition(rt.ds_snap, D3D12_RESOURCE_STATE_COPY_DEST);
-                list->CopyResource(rt.ds_snap->res, rt.ds);
-                b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-                b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_DEPTH_WRITE;
-                list->ResourceBarrier(1, &b[0]);
-                transition(rt.ds_snap, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-                if (out_is_rt) *out_is_rt = true;
-                return rt.ds_snap;
-            }
         }
     }
 
@@ -1959,34 +1922,6 @@ void D3D12Backend::set_render_targets(const uint64_t* cb_bases, const uint32_t* 
             rt.h = height;
             const float zero_col[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             I.list->ClearRenderTargetView(I.rtv_heap.cpu(rt.color->rtv), zero_col, 0, nullptr);
-
-            if (slot == 0) {
-                D3D12_HEAP_PROPERTIES hp{};
-                hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-                D3D12_RESOURCE_DESC d{};
-                d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-                d.Width = width; d.Height = height; d.DepthOrArraySize = 1; d.MipLevels = 1;
-                d.Format = DXGI_FORMAT_R24G8_TYPELESS;
-                d.SampleDesc.Count = 1;
-                d.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-                D3D12_CLEAR_VALUE cv{};
-                cv.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
-                cv.DepthStencil.Depth = 1.0f;
-                if (SUCCEEDED(I.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_DEPTH_WRITE,
-                                                                &cv, IID_PPV_ARGS(&rt.ds))) && rt.ds) {
-                    rt.dsv = I.dsv_heap.alloc();
-                    if (rt.dsv != kInvalid) {
-                        D3D12_DEPTH_STENCIL_VIEW_DESC dsvd{};
-                        dsvd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
-                        dsvd.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
-                        I.device->CreateDepthStencilView(rt.ds, &dsvd, I.dsv_heap.cpu(rt.dsv));
-                        I.list->ClearDepthStencilView(I.dsv_heap.cpu(rt.dsv), D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
-                                                      1.0f, 0, 0, nullptr);
-                    } else {
-                        safe_release(rt.ds);
-                    }
-                }
-            }
         }
         I.active_rt_bases[bound++] = base;
     }
@@ -2003,7 +1938,6 @@ void D3D12Backend::set_depth_target(uint64_t db_z_base) {
     if (!m_initialized.load(std::memory_order_relaxed) || !m_impl) return;
     Impl& I = *m_impl;
     if (I.active_rt_base == 0) return;
-    I.z_base_to_rt[db_z_base] = I.active_rt_base;
     const uint32_t w = I.active_rt_w, h = I.active_rt_h;
     if (w == 0 || h == 0) return;
     auto& db = I.depth_bufs[db_z_base];
@@ -2547,7 +2481,9 @@ bool D3D12Backend::dispatch_compute(uint32_t tg_x, uint32_t tg_y, uint32_t tg_z,
     // dispatch et la relecture CPU synchrone de plusieurs Mo par dispatch.
     if (num_cs_bufs == 2 && !bound[0].is_write && bound[0].bytes <= 16 && bound[1].is_write) {
         auto rit = I.offscreen_rts.find(bound[1].base);
-        if (rit != I.offscreen_rts.end() && rit->second.color && rit->second.color->rtv != kInvalid &&
+        const bool is_offscreen_rt = (rit != I.offscreen_rts.end());
+        const bool is_depth_buf = (I.depth_bufs.find(bound[1].base) != I.depth_bufs.end());
+        if (is_offscreen_rt && rit->second.color && rit->second.color->rtv != kInvalid &&
             bound[1].bytes * 2ULL >= static_cast<uint64_t>(rit->second.w) * rit->second.h * 4ULL) {
             uint8_t pat[16]{};
             std::memcpy(pat, reinterpret_cast<const void*>(bound[0].base), static_cast<size_t>(std::min<uint64_t>(bound[0].bytes, 16)));
@@ -2555,23 +2491,86 @@ bool D3D12Backend::dispatch_compute(uint32_t tg_x, uint32_t tg_y, uint32_t tg_z,
             for (uint8_t b : pat) all_zero = all_zero && b == 0;
             float col[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             bool ok = all_zero;
+            auto fp16_to_f32 = [](uint16_t hv) -> float {
+                const uint32_t sgn = (hv >> 15) & 1u, ex = (hv >> 10) & 0x1Fu, man = hv & 0x3FFu;
+                const float v = (ex == 0) ? std::ldexp(static_cast<float>(man), -24)
+                              : (ex == 31) ? (man ? NAN : INFINITY)
+                              : std::ldexp(static_cast<float>(man | 0x400u), static_cast<int>(ex) - 25);
+                return sgn ? -v : v;
+            };
             const DXGI_FORMAT f = rit->second.color->fmt;
-            if (!ok && (f == DXGI_FORMAT_R8G8B8A8_UNORM || f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)) {
-                for (int k = 0; k < 4; ++k) col[k] = static_cast<float>(pat[k]) / 255.0f;
-                ok = true;
-            } else if (!ok && f == DXGI_FORMAT_R16G16B16A16_FLOAT) {
-                for (int k = 0; k < 4; ++k) {
-                    const uint16_t hv = static_cast<uint16_t>(pat[k * 2] | (pat[k * 2 + 1] << 8));
-                    const uint32_t sgn = (hv >> 15) & 1u, ex = (hv >> 10) & 0x1Fu, man = hv & 0x3FFu;
-                    float v = (ex == 0) ? std::ldexp(static_cast<float>(man), -24)
-                            : (ex == 31) ? (man ? NAN : INFINITY)
-                            : std::ldexp(static_cast<float>(man | 0x400u), static_cast<int>(ex) - 25);
-                    col[k] = sgn ? -v : v;
+            if (!ok) {
+                switch (f) {
+                    case DXGI_FORMAT_R8G8B8A8_UNORM:
+                    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+                        for (int k = 0; k < 4; ++k) col[k] = static_cast<float>(pat[k]) / 255.0f;
+                        ok = true;
+                        break;
+                    case DXGI_FORMAT_B8G8R8A8_UNORM:
+                    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+                        col[0] = static_cast<float>(pat[2]) / 255.0f;
+                        col[1] = static_cast<float>(pat[1]) / 255.0f;
+                        col[2] = static_cast<float>(pat[0]) / 255.0f;
+                        col[3] = static_cast<float>(pat[3]) / 255.0f;
+                        ok = true;
+                        break;
+                    case DXGI_FORMAT_R8_UNORM:
+                        col[0] = static_cast<float>(pat[0]) / 255.0f;
+                        ok = true;
+                        break;
+                    case DXGI_FORMAT_R8G8_UNORM:
+                        col[0] = static_cast<float>(pat[0]) / 255.0f;
+                        col[1] = static_cast<float>(pat[1]) / 255.0f;
+                        ok = true;
+                        break;
+                    case DXGI_FORMAT_R16_FLOAT:
+                        col[0] = fp16_to_f32(static_cast<uint16_t>(pat[0] | (pat[1] << 8)));
+                        ok = true;
+                        break;
+                    case DXGI_FORMAT_R16G16_FLOAT:
+                        for (int k = 0; k < 2; ++k) {
+                            col[k] = fp16_to_f32(static_cast<uint16_t>(pat[k * 2] | (pat[k * 2 + 1] << 8)));
+                        }
+                        ok = true;
+                        break;
+                    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+                        for (int k = 0; k < 4; ++k) {
+                            col[k] = fp16_to_f32(static_cast<uint16_t>(pat[k * 2] | (pat[k * 2 + 1] << 8)));
+                        }
+                        ok = true;
+                        break;
+                    case DXGI_FORMAT_R16G16B16A16_UNORM:
+                        for (int k = 0; k < 4; ++k) {
+                            const uint16_t uv = static_cast<uint16_t>(pat[k * 2] | (pat[k * 2 + 1] << 8));
+                            col[k] = static_cast<float>(uv) / 65535.0f;
+                        }
+                        ok = true;
+                        break;
+                    case DXGI_FORMAT_R32_FLOAT:
+                        std::memcpy(col, pat, 4);
+                        ok = true;
+                        break;
+                    case DXGI_FORMAT_R32G32_FLOAT:
+                        std::memcpy(col, pat, 8);
+                        ok = true;
+                        break;
+                    case DXGI_FORMAT_R32G32B32A32_FLOAT:
+                        std::memcpy(col, pat, 16);
+                        ok = true;
+                        break;
+                    case DXGI_FORMAT_R10G10B10A2_UNORM: {
+                        uint32_t packed = 0;
+                        std::memcpy(&packed, pat, 4);
+                        col[0] = static_cast<float>(packed & 0x3FFu) / 1023.0f;
+                        col[1] = static_cast<float>((packed >> 10) & 0x3FFu) / 1023.0f;
+                        col[2] = static_cast<float>((packed >> 20) & 0x3FFu) / 1023.0f;
+                        col[3] = static_cast<float>((packed >> 30) & 0x3u) / 3.0f;
+                        ok = true;
+                        break;
+                    }
+                    default:
+                        break;
                 }
-                ok = true;
-            } else if (!ok && f == DXGI_FORMAT_R32G32B32A32_FLOAT) {
-                std::memcpy(col, pat, 16);
-                ok = true;
             }
             if (ok) {
                 I.transition(rit->second.color, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -2581,13 +2580,15 @@ bool D3D12Backend::dispatch_compute(uint32_t tg_x, uint32_t tg_y, uint32_t tg_z,
         }
         // Meme shader de remplissage (B1[i] = B0[i & S[4].y], i < S[4].x) vers une surface non-RT :
         // execution directe sur le CPU, sans aller-retour GPU synchrone.
+        // Jamais utilise sur un OffscreenRT ou DepthBuf GPU pour eviter de desynchroniser la VRAM GPU.
         const std::string& h = cs_prog->hlsl;
         auto count_of = [&](const char* needle) {
             size_t n = 0;
             for (size_t pos = h.find(needle); pos != std::string::npos; pos = h.find(needle, pos + 1)) ++n;
             return n;
         };
-        if (cs_slots && cs_num_slots > 17 && cs_prog->nty == 1 && cs_prog->ntz == 1 && tg_y == 1 && tg_z == 1 &&
+        if (!is_offscreen_rt && !is_depth_buf &&
+            cs_slots && cs_num_slots > 17 && cs_prog->nty == 1 && cs_prog->ntz == 1 && tg_y == 1 && tg_z == 1 &&
             h.find("(S[4][0] > v0)") != std::string::npos && h.find("(S[4][1] & v0)") != std::string::npos &&
             count_of(".Load") == 1 && count_of(".Store") == 1 && count_of("B0.Load(") == 1 && count_of("B1.Store(") == 1) {
             const uint32_t count = cs_slots[16], mask = cs_slots[17];
@@ -2615,6 +2616,7 @@ bool D3D12Backend::dispatch_compute(uint32_t tg_x, uint32_t tg_y, uint32_t tg_z,
                     if (it->first >= lo && it->first < hi) { I.destroy_tex(it->second.tex); it = I.tex_cache.erase(it); }
                     else ++it;
                 }
+                if (hi > lo) GcnVm::invalidate_texture_range(lo, static_cast<size_t>(hi - lo));
                 return true;
             }
         }
