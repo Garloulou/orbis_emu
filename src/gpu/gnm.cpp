@@ -1288,17 +1288,17 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 rt_w = w;
                 rt_h = h;
             }
-            static std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> s_rt_dims;
+            struct RtDimEntry { uint32_t rt_w, rt_h, surf_w, surf_h; };
+            static std::unordered_map<uint64_t, RtDimEntry> s_rt_dims;
             auto it_dim = s_rt_dims.find(cb0_base);
-            if (it_dim != s_rt_dims.end()) {
-                if (rt_w <= it_dim->second.first && rt_h <= it_dim->second.second) {
-                    rt_w = it_dim->second.first;
-                    rt_h = it_dim->second.second;
-                } else {
-                    it_dim->second = {rt_w, rt_h};
-                }
+            if (it_dim != s_rt_dims.end() &&
+                it_dim->second.surf_w == surf_w && it_dim->second.surf_h == surf_h) {
+                // Meme surface physique (ex: sous-viewport sur un RT existant) : conserver sa taille logique
+                rt_w = it_dim->second.rt_w;
+                rt_h = it_dim->second.rt_h;
             } else {
-                s_rt_dims.emplace(cb0_base, std::make_pair(rt_w, rt_h));
+                // Nouvelle surface ou adresse memoire reutilisee avec un pitch/slice different
+                s_rt_dims[cb0_base] = {rt_w, rt_h, surf_w, surf_h};
             }
             uint64_t mrt_bases[8]{};
             uint32_t mrt_infos[8]{};
@@ -1534,37 +1534,27 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
         }
     }
 
-    // Clear initial uniquement par Render Target (les RECTLIST suivants avec texture sont des quads post-process/vidéo)
-    if (m_state.primitive_type == 17 && index_count == 3) {
-        uint32_t cb_mode = (m_state.context_regs[CTX_CB_COLOR_CONTROL] >> 4) & 0x7U;
-        // CB_COLOR_CONTROL.MODE = CB_DISABLE (registre programme, ex: 0xcc0000) : ce draw n'ecrit
-        // aucune couleur (passe depth/stencil). Le traiter comme un "clear" effacait la scene deja
-        // rendue (decor noir dans Persona 4 Dancing).
+    // Skip uniquement les passes materielles CB (CB_ELIMINATE_FAST_CLEAR / CB_RESOLVE / CB_DECOMPRESS)
+    const uint32_t cb_mode = (m_state.context_regs[CTX_CB_COLOR_CONTROL] >> 4) & 0x7U;
+    if (m_state.primitive_type == 17 && cb_mode >= 2 && !tsharp_ptr) {
+        return;
+    }
+
+    auto rectlist_clear_or_drop_fallback = [&]() -> bool {
+        if (!(m_state.primitive_type == 17 && index_count == 3)) return false;
         if (!tsharp_ptr && cb_mode == 0 && m_state.context_regs[CTX_CB_COLOR_CONTROL] != 0) {
-            return;
-        }
-        if (!tsharp_ptr && cb_mode >= 2) {
-            // CB_ELIMINATE_FAST_CLEAR / CB_RESOLVE / CB_DECOMPRESS / CB_FMASK_DECOMPRESS :
-            // passe de résolution matérielle en fin de RT, ne jamais effacer le contenu rendu !
-            return;
+            return true;
         }
         bool already_cleared = (std::find(m_cleared_rts_this_submit.begin(),
                                           m_cleared_rts_this_submit.end(),
                                           cb0_base) != m_cleared_rts_this_submit.end());
-        // Un RECTLIST sans texture APRES des draws reels dans ce RT n'est pas un clear initial
-        // (passe plein ecran dont la texture n'a pas ete detectee) : l'effacer detruisait la scene
-        // deja rendue (decor noir dans Persona 4 Dancing). On l'ignore plutot.
         const bool already_drawn = (std::find(m_drawn_rts_this_submit.begin(),
                                               m_drawn_rts_this_submit.end(),
                                               cb0_base) != m_drawn_rts_this_submit.end());
         static const bool s_skip_redraw_clear = std::getenv("ORBIS_SKIP_LATE_CLEAR") != nullptr;
         if (s_skip_redraw_clear && already_drawn && !tsharp_ptr) {
-            // Passe plein ecran a couleur calculee (fondu, teinte...) : on execute le PS une fois
-            // dans la VM et on dessine le quad avec cette couleur et le blending du jeu.
             const uint64_t ps_pc_c = (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_HI_PS] & 0xFFU) << 40) |
                                      (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_LO_PS]) << 8);
-            // Opt-in (ORBIS_CONST_PS=1) : la VM sans parametres interpoles donne de mauvaises
-            // couleurs sur certaines passes partielles (rectangles parasites dans Relic Hunter).
             static const bool s_const_ps = std::getenv("ORBIS_CONST_PS") != nullptr;
             if (s_const_ps && use_d3d && ps_pc_c != 0 && gcn_is_valid_ptr(ps_pc_c, 8)) {
                 static const float s_zero_params[16][4] = {};
@@ -1583,7 +1573,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 for (int k = 0; k < 16; ++k) std::cout << " " << m_state.sh_regs[SH_SPI_SHADER_USER_DATA_VS0 + k];
                 std::cout << std::dec << " constPS=" << m_has_const_ps_color << "\n";
             }
-            if (!m_has_const_ps_color) return;
+            if (!m_has_const_ps_color) return true;
         }
         if (!already_cleared && !tsharp_ptr && !m_has_const_ps_color) {
             m_cleared_rts_this_submit.push_back(cb0_base);
@@ -1600,10 +1590,11 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 const uint32_t clear_rgba = 0xFF281C14U;
                 std::fill_n(fb, 1920ULL * 1080ULL, clear_rgba);
             }
-            return;
+            return true;
         }
-        if (!tsharp_ptr && !m_has_const_ps_color) return;
-    }
+        if (!tsharp_ptr && !m_has_const_ps_color) return true;
+        return false;
+    };
     if (m_state.primitive_type == 6 && index_count == 3 && !tsharp_ptr) {
         if (std::find(m_zbuf_needs_init_rts.begin(), m_zbuf_needs_init_rts.end(), cb0_base) == m_zbuf_needs_init_rts.end()) {
             m_zbuf_needs_init_rts.push_back(cb0_base);
@@ -2037,11 +2028,13 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
     uint8_t base_g = 80 + ((h >> 8) & 0x9F);
     uint8_t base_b = 80 + ((h >> 16) & 0x9F);
 
+    const uint32_t clip_cntl = m_state.context_regs[CTX_PA_CL_CLIP_CNTL];
+    const bool dx_clip = (clip_cntl & (1u << 19)) != 0;
     float zscale = 1.0f, zoffset = 0.0f;
     std::memcpy(&zscale,  &m_state.context_regs[CTX_PA_SC_VPORT_ZSCALE_0], 4);
     std::memcpy(&zoffset, &m_state.context_regs[CTX_PA_SC_VPORT_ZOFFSET_0], 4);
-    const bool gl_clip_z = (std::isfinite(zscale) && std::isfinite(zoffset) &&
-                            std::fabs(zscale - 0.5f) < 0.01f && std::fabs(zoffset - 0.5f) < 0.01f);
+    const bool gl_clip_z = !dx_clip && std::isfinite(zscale) && std::isfinite(zoffset) &&
+                           std::fabs(std::fabs(zscale) - 0.5f) < 0.05f && std::fabs(zoffset - 0.5f) < 0.05f;
 
     // Reconstruit les 4 coins (a, b, c, v3) d'un RECTLIST à partir de 3 sommets
     auto build_rect_quad = [](const SimpleVert& v0, const SimpleVert& v1, const SimpleVert& v2,
@@ -2122,7 +2115,8 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
         const uint64_t ps_pc = (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_HI_PS] & 0xFFU) << 40) |
                                (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_LO_PS]) << 8);
         GcnPsConfig cfg;
-        cfg.input_addr = m_state.context_regs[0x1B4] ? m_state.context_regs[0x1B4] : m_state.context_regs[0x1B3];
+        cfg.input_ena = m_state.context_regs[0x1B3];
+        cfg.input_addr = m_state.context_regs[0x1B4] ? m_state.context_regs[0x1B4] : cfg.input_ena;
         cfg.col_format = m_state.context_regs[0x1C5] & 0xFu;
         uint32_t attr_src[GCN_PS_MAX_ATTRS];
         for (uint32_t n = 0; n < GCN_PS_MAX_ATTRS; ++n) {
@@ -2142,10 +2136,14 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
             gp.prog = prog;
             gp.slots = s_slots.data();
             gp.num_slots = static_cast<uint32_t>(s_slots.size());
-            gp.num_tex = static_cast<uint32_t>(prog->tex.size());
+            gp.num_tex = static_cast<uint32_t>(std::min<size_t>(prog->tex.size(), GCN_PS_MAX_TEX));
             for (uint32_t t = 0; t < gp.num_tex; ++t) {
                 for (int d = 0; d < 8; ++d) { const int sl = prog->tex[t].ts_slot[d]; gp.tsharp[t][d] = (sl >= 0) ? s_slots[sl] : 0u; }
                 for (int d = 0; d < 4; ++d) { const int sl = prog->tex[t].ss_slot[d]; gp.ssharp[t][d] = (sl >= 0) ? s_slots[sl] : 0u; }
+            }
+            gp.num_ps_bufs = static_cast<uint32_t>(std::min<size_t>(prog->bufs.size(), GCN_PS_MAX_BUFS));
+            for (uint32_t b = 0; b < gp.num_ps_bufs; ++b) {
+                for (int d = 0; d < 4; ++d) { const int sl = prog->bufs[b].ts_slot[d]; gp.ps_bufs[b][d] = (sl >= 0) ? s_slots[sl] : 0u; }
             }
             int sc_rect[4]{};
             const int* sc_ptr = nullptr;
@@ -2170,10 +2168,36 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
             gp.z_write_en = z_write_en;
             gp.z_func = z_func;
             gp.color_write_mask = prog->exports_color ? color_write_mask : 0u;
+            gp.cb_target_mask = prog->exports_color ? m_state.context_regs[CTX_CB_TARGET_MASK] : 0u;
             gp.scissor_rect = sc_ptr;
             gp.blend0_reg = blend0;
+            for (uint32_t m = 0; m < 8; ++m) gp.mrt_blend_regs[m] = m_state.context_regs[CTX_CB_BLEND0_CONTROL + m];
+            for (uint32_t c = 0; c < 4; ++c) {
+                float fv = 1.0f;
+                std::memcpy(&fv, &m_state.context_regs[CTX_CB_BLEND_RED + c], 4);
+                gp.blend_factor[c] = std::isfinite(fv) ? fv : 1.0f;
+            }
             gp.cull_mode = m_state.context_regs[CTX_PA_SU_SC_MODE_CNTL] & 0x7U;
             gp.viewport_rect = is_disp ? nullptr : vp_rect;
+            if (std::isfinite(zscale) && std::isfinite(zoffset) && zscale != 0.0f) {
+                const float z0 = gl_clip_z ? (zoffset - zscale) : zoffset;
+                const float z1 = zoffset + zscale;
+                gp.vp_min_z = std::clamp(z0, 0.0f, 1.0f);
+                gp.vp_max_z = std::clamp(z1, 0.0f, 1.0f);
+            }
+            gp.depth_clip_en = ((clip_cntl & ((1u << 26) | (1u << 27))) == 0u);
+            {
+                const uint32_t su_ctl = m_state.context_regs[CTX_PA_SU_SC_MODE_CNTL];
+                if ((su_ctl & ((1u << 11) | (1u << 12))) != 0u) {
+                    float fscale = 0.0f, foff = 0.0f, pclamp = 0.0f;
+                    std::memcpy(&fscale, &m_state.context_regs[CTX_PA_SU_POLY_OFFSET_FRONT_SCALE], 4);
+                    std::memcpy(&foff,   &m_state.context_regs[CTX_PA_SU_POLY_OFFSET_FRONT_OFFSET], 4);
+                    std::memcpy(&pclamp, &m_state.context_regs[CTX_PA_SU_POLY_OFFSET_CLAMP], 4);
+                    gp.slope_depth_bias = std::isfinite(fscale) ? fscale : 0.0f;
+                    gp.depth_bias       = std::isfinite(foff) ? static_cast<int32_t>(std::lround(foff)) : 0;
+                    gp.depth_bias_clamp = std::isfinite(pclamp) ? pclamp : 0.0f;
+                }
+            }
             gp.db_depth_control = depth_ctl;
             gp.db_stencil_control = m_state.context_regs[CTX_DB_STENCIL_CONTROL];
             gp.db_stencil_ref_mask = m_state.context_regs[CTX_DB_STENCILREFMASK];
@@ -2185,6 +2209,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 vcfg.num_ps_attrs = std::min<uint32_t>(prog->num_attrs, GCN_VS_MAX_ATTRS);
                 for (uint32_t n = 0; n < vcfg.num_ps_attrs; ++n) vcfg.ps_attr_cntl[n] = attr_src[n];
                 vcfg.gl_clip_z = gl_clip_z;
+                vcfg.vgpr_comp_cnt = (m_state.sh_regs[SH_SPI_SHADER_PGM_RSRC1_VS] >> 24) & 0x3U;
                 uint32_t vs_ud[16];
                 for (int k = 0; k < 16; ++k) vs_ud[k] = m_state.sh_regs[SH_SPI_SHADER_USER_DATA_VS0 + k];
                 static thread_local std::vector<uint32_t> s_vs_slots;
@@ -2199,19 +2224,28 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                             vs_bufs[b][d] = (sl >= 0 && static_cast<size_t>(sl) < s_vs_slots.size()) ? s_vs_slots[sl] : 0u;
                         }
                     }
+                    gp.num_vs_tex = static_cast<uint32_t>(std::min<size_t>(vs_prog->tex.size(), GCN_VS_MAX_TEX));
+                    for (uint32_t vt = 0; vt < gp.num_vs_tex; ++vt) {
+                        for (int d = 0; d < 8; ++d) { const int sl = vs_prog->tex[vt].ts_slot[d]; gp.vs_tsharp[vt][d] = (sl >= 0 && static_cast<size_t>(sl) < s_vs_slots.size()) ? s_vs_slots[sl] : 0u; }
+                        for (int d = 0; d < 4; ++d) { const int sl = vs_prog->tex[vt].ss_slot[d]; gp.vs_ssharp[vt][d] = (sl >= 0 && static_cast<size_t>(sl) < s_vs_slots.size()) ? s_vs_slots[sl] : 0u; }
+                    }
                     static thread_local std::vector<uint32_t> s_gpu_idx;
                     const bool direct_auto = (auto_index && prim == 4 && fetch_index(0) == 0);
                     const uint32_t* idx_ptr = nullptr;
                     uint32_t idx_cnt = num_tris * 3U;
                     if (!direct_auto) {
-                        s_gpu_idx.clear();
-                        s_gpu_idx.reserve(idx_cnt);
-                        for (uint32_t t = 0; t < num_tris; ++t) {
-                            uint32_t i0 = 0, i1 = 0, i2 = 0;
-                            get_tri_indices(t, i0, i1, i2);
-                            s_gpu_idx.push_back(i0); s_gpu_idx.push_back(i1); s_gpu_idx.push_back(i2);
+                        if (!auto_index && prim == 4 && m_state.index_type == 1 && base_vtx == 0) {
+                            idx_ptr = reinterpret_cast<const uint32_t*>(index_addr);
+                        } else {
+                            s_gpu_idx.clear();
+                            s_gpu_idx.reserve(idx_cnt);
+                            for (uint32_t t = 0; t < num_tris; ++t) {
+                                uint32_t i0 = 0, i1 = 0, i2 = 0;
+                                get_tri_indices(t, i0, i1, i2);
+                                s_gpu_idx.push_back(i0); s_gpu_idx.push_back(i1); s_gpu_idx.push_back(i2);
+                            }
+                            idx_ptr = s_gpu_idx.data();
                         }
-                        idx_ptr = s_gpu_idx.data();
                     }
                     if (active_render_backend().draw_gcn_gpu_vs(idx_ptr, idx_cnt, inst_count,
                                                                 vs_prog, s_vs_slots.data(),
@@ -2368,6 +2402,11 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                         m_drawn_rts_this_submit.end()) {
                         m_drawn_rts_this_submit.push_back(cb0_base);
                     }
+                    if (prim == 17 && !tsharp_ptr && !z_write_en &&
+                        std::find(m_zbuf_needs_init_rts.begin(), m_zbuf_needs_init_rts.end(), cb0_base) ==
+                            m_zbuf_needs_init_rts.end()) {
+                        m_zbuf_needs_init_rts.push_back(cb0_base);
+                    }
                     ++s_rstats.draws_submitted;
                     s_rstats.verts_submitted += s_gidx.empty() ? s_gv.size() : s_gidx.size();
                     return;
@@ -2384,6 +2423,8 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
             }
         }
     }
+
+    if (rectlist_clear_or_drop_fallback()) return;
 
     // Fast-path GPU matériel Direct3D 12
     if (use_d3d) {

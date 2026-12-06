@@ -1,4 +1,5 @@
 #include "gpu/gcn/gcn_vs_translator.h"
+#include "gpu/gcn/gcn_isa_hlsl.h"
 #include "gpu/gcn/gcn_vm.h"
 #include "common/log.h"
 
@@ -34,6 +35,7 @@ struct VsWalker {
     std::map<uint32_t, std::map<uint32_t, int>> wl_slot;
     std::set<uint32_t> used_params;
     std::vector<GcnVsBufBinding> bufs;
+    std::vector<GcnVsTexBinding> tex;
     bool has_pos0 = false;
     std::string fail;
     GcnVsConfig cfg;
@@ -97,7 +99,7 @@ struct VsWalker {
     }
 
     int alloc_slot(uint32_t v) {
-        if (nslots >= GCN_VS_MAX_SLOTS) { fail = "trop de slots scalaires (> 512)"; return -1; }
+        if (nslots >= GCN_VS_MAX_SLOTS) { fail = "trop de slots scalaires (> 4096)"; return -1; }
         const int idx = static_cast<int>(nslots++);
         if (vals) (*vals)[idx] = v;
         return idx;
@@ -189,6 +191,25 @@ struct VsWalker {
         std::memcpy(b.vs_slot, slots, sizeof(slots));
         bufs.push_back(b);
         return static_cast<int>(bufs.size() - 1);
+    }
+
+    int register_tex(uint32_t srsrc, uint32_t ssamp, bool no_sampler, uint8_t dim) {
+        if (srsrc + 8 > 104) { fail = "T# VS hors limites"; return -1; }
+        GcnVsTexBinding b{};
+        for (int d = 0; d < 8; ++d) b.ts_slot[d] = cur[srsrc + d];
+        for (int d = 0; d < 4; ++d) b.ss_slot[d] = no_sampler ? -1 : ((ssamp + d < 104) ? cur[ssamp + d] : -1);
+        b.is_load = no_sampler;
+        b.dim = dim;
+        for (size_t i = 0; i < tex.size(); ++i) {
+            if (std::memcmp(tex[i].ts_slot, b.ts_slot, sizeof(b.ts_slot)) == 0 &&
+                std::memcmp(tex[i].ss_slot, b.ss_slot, sizeof(b.ss_slot)) == 0 &&
+                tex[i].is_load == no_sampler && tex[i].dim == dim) {
+                return static_cast<int>(i);
+            }
+        }
+        if (tex.size() >= GCN_VS_MAX_TEX) { fail = "trop de textures T# VS (> 8)"; return -1; }
+        tex.push_back(b);
+        return static_cast<int>(tex.size() - 1);
     }
 };
 
@@ -333,6 +354,26 @@ static std::string vop1_expr(uint32_t op, const std::string& a) {
     }
 }
 
+static uint32_t vs_inst_len(uint64_t pc) {
+    if (!gcn_is_valid_ptr(pc, 4)) return 1;
+    const uint32_t inst = *reinterpret_cast<const uint32_t*>(pc);
+    if ((inst & 0x80000000U) == 0) {
+        const uint32_t top7 = (inst >> 25) & 0x7FU;
+        const uint32_t s0 = inst & 0x1FFU;
+        if (top7 == 0x3FU || top7 == 0x3EU) return (s0 == 255) ? 2 : 1;
+        const uint32_t op = (inst >> 25) & 0x3FU;
+        return (s0 == 255 || op == 0x20 || op == 0x21) ? 2 : 1;
+    }
+    const uint32_t top9 = (inst >> 23) & 0x1FFU;
+    if (top9 == 0x17FU) return 1;
+    if (top9 == 0x17DU) return ((inst & 0xFFU) == 255) ? 2 : 1;
+    if (top9 == 0x17EU) return ((inst & 0xFFU) == 255 || ((inst >> 8) & 0xFFU) == 255) ? 2 : 1;
+    if (((inst >> 28) & 0xFU) == 0xBU) return 1;
+    if (((inst >> 30) & 0x3U) == 2U) return ((inst & 0xFFU) == 255 || ((inst >> 8) & 0xFFU) == 255) ? 2 : 1;
+    if (((inst >> 27) & 0x1FU) == 0x18U) return 1;
+    return 2;
+}
+
 static bool vs_step(VsWalker& w, uint64_t& pc) {
     if (!gcn_is_valid_ptr(pc, 8)) { w.fail = "pc invalide"; return false; }
     const uint32_t* code = reinterpret_cast<const uint32_t*>(pc);
@@ -343,12 +384,11 @@ static bool vs_step(VsWalker& w, uint64_t& pc) {
         const uint32_t top7 = (inst >> 25) & 0x7FU;
         if (top7 == 0x3FU) {
             const uint32_t s0 = inst & 0x1FFU, op = (inst >> 9) & 0xFFU, vd = (inst >> 17) & 0xFFU;
-            if (op == 0x37) {
-                if (w.emit) {
-                    const std::string sname = w.SV(vd);
-                    w.line(sname + " = " + w.ssrc(s0, lit) + ";");
+            if (op == 0x02 || op == 0x37) { // V_READFIRSTLANE_B32 (0x02) / V_MOV_FED / scalar dst
+                if (w.emit && vd < 104) {
+                    w.line(w.SV(vd) + " = " + w.ssrc(s0, lit) + ";");
                 }
-                if (vd < 104) { w.svec_sgpr.insert(vd); w.cur[vd] = -1; }
+                if (vd < 104) { w.svec_sgpr.insert(vd); w.vector_mask_sgpr.erase(vd); w.cur[vd] = -1; }
                 pc += (s0 == 255) ? 8 : 4;
                 return true;
             }
@@ -364,13 +404,35 @@ static bool vs_step(VsWalker& w, uint64_t& pc) {
             const std::string ce = cmp_expr(op, w.ssrc(s0, lit), w.V(vs1), is_x);
             if (ce.empty()) { w.fail = "VOPC op=" + std::to_string(op); return false; }
             w.used_mask.insert(106); w.vector_mask_sgpr.insert(106); w.cur[106] = -1;
-            w.line("m106 = " + ce + ";");
-            if (is_x) w.set_exec(w.exec_expr.empty() ? "m106" : "(" + w.exec_expr + " && m106)");
+            w.line("m106 = " + w.ex_and(ce) + ";");
+            if (is_x) w.set_exec("m106");
             pc += (s0 == 255) ? 8 : 4;
             return true;
         }
         const uint32_t s0 = inst & 0x1FFU, vs1 = (inst >> 9) & 0xFFU, vd = (inst >> 17) & 0xFFU;
         const uint32_t op = (inst >> 25) & 0x3FU;
+        if (op == 0x02) { // V_WRITELANE_B32
+            if (vs1 >= 128 && vs1 <= 192 && s0 < 104 && w.cur[s0] >= 0) {
+                w.wl_slot[vd][vs1 - 128] = w.cur[s0];
+            } else if (w.emit) {
+                w.assign_v(vd, w.ssrc(s0, lit));
+            }
+            pc += (s0 == 255) ? 8 : 4;
+            return true;
+        }
+        if (op == 0x01) { // V_READLANE_B32
+            const uint32_t vi = (s0 >= 256 && s0 < 512) ? (s0 - 256) : 0xFFFFFFFFu;
+            if (vd < 104 && vi != 0xFFFFFFFFu && vs1 >= 128 && vs1 <= 192 &&
+                w.wl_slot.count(vi) && w.wl_slot[vi].count(vs1 - 128)) {
+                w.cur[vd] = w.wl_slot[vi][vs1 - 128];
+                w.svec_sgpr.erase(vd); w.vector_mask_sgpr.erase(vd); w.saved_exec.erase(vd);
+            } else if (vd < 104) {
+                if (w.emit) w.line(w.SV(vd) + " = " + w.ssrc(s0, lit) + ";");
+                w.svec_sgpr.insert(vd); w.vector_mask_sgpr.erase(vd); w.cur[vd] = -1;
+            }
+            pc += (s0 == 255) ? 8 : 4;
+            return true;
+        }
         std::string vcc;
         const std::string mask = (op == 0x00 || op == 0x28) ? w.mask_src(106, lit) : "";
         const std::string expr = vop2_expr(op, w.ssrc(s0, lit), w.V(vs1), w.V(vd), mask, std::to_string(lit) + "u", vcc);
@@ -389,58 +451,83 @@ static bool vs_step(VsWalker& w, uint64_t& pc) {
     if (top9 == 0x17FU) {
         const uint32_t op = (inst >> 16) & 0x7FU;
         const int16_t simm = static_cast<int16_t>(inst & 0xFFFFU);
-        if (op == 1) { pc = 0; return true; }
+        if (op == 1) {
+            while (!w.vcc_ifs.empty()) {
+                w.line("}");
+                w.exec_expr = w.vcc_ifs.back().saved_exec;
+                w.vcc_ifs.pop_back();
+            }
+            pc = 0; return true;
+        }
         if (op == 0 || op == 12 || op == 14 || op == 15) { pc += 4; return true; }
         if (op == 2 || op == 4 || op == 5 || op == 6 || op == 7 || op == 8 || op == 9) {
-            if (simm < 0 && !w.loops.empty() && w.loops.back().back == pc) {
-                const auto ctx = w.loops.back();
-                if (op == 2) {
-                    w.line("if (!(" + (w.exec_expr.empty() ? std::string("true") : w.exec_expr) + ")) break;");
-                } else if (op == 9) {
-                    w.line("if (!(" + (w.exec_expr.empty() ? std::string("true") : w.exec_expr) + ")) break;");
-                } else if (op == 7) {
-                    w.line("if (!(m106)) break;");
-                } else if (op == 6) {
-                    w.line("if (m106) break;");
-                } else {
-                    const uint32_t taken = (op == 4) ? (w.scc == 0) : (w.scc != 0);
-                    w.line("if (" + std::string(taken ? "false" : "true") + ") break;");
-                }
-                if (w.emit) w.body << "    }\n";
+            const uint64_t target = pc + 4 + static_cast<int64_t>(simm) * 4;
+            if (!w.loops.empty() && target == w.loops.back().header && pc == w.loops.back().back && (op == 2 || op == 9)) {
+                const auto L = w.loops.back();
+                const std::string cur = w.exec_expr.empty() ? std::string("true") : w.exec_expr;
+                if (cur != L.var) w.line(L.var + " = " + cur + ";");
+                w.line("if (!" + L.var + ") break;");
+                w.line("}");
+                w.exec_expr = L.var;
                 w.loops.pop_back();
-                pc = ctx.exit;
+                pc = L.exit;
                 return true;
+            }
+            if (op == 8 && !w.loops.empty() && target >= w.loops.back().exit) {
+                const auto& L = w.loops.back();
+                const std::string cur = w.exec_expr.empty() ? std::string("true") : w.exec_expr;
+                if (cur != L.var) w.line(L.var + " = " + cur + ";");
+                w.line("if (!" + L.var + ") break;");
+                w.exec_expr = L.var;
+                pc += 4;
+                return true;
+            }
+            if (op == 2) {
+                if (!w.vcc_ifs.empty() && pc + 4 == w.vcc_ifs.back().end_pc && target > pc + 4 &&
+                    (w.loops.empty() || target <= w.loops.back().exit)) {
+                    w.line("} else {");
+                    w.vcc_ifs.back().end_pc = target;
+                    w.exec_expr = w.vcc_ifs.back().saved_exec;
+                    pc += 4;
+                    return true;
+                }
+                if (target <= pc) { w.fail = "boucle VS non reconnue"; return false; }
+                pc = target; return true;
             }
             if (simm >= 0 && op == 9 && w.exec_expr.empty()) {
                 if (w.emit) w.line("if (false) {}");
                 pc += 4;
                 return true;
             }
-            if (simm >= 0 && (op == 6 || op == 7)) {
-                const uint64_t target = pc + 4 + static_cast<int64_t>(simm) * 4;
-                if (w.emit && target > pc && target - pc <= 4096) {
-                    const std::string cond = (op == 6) ? "m106" : "!m106";
+            if ((op == 6 || op == 7) && (w.vector_mask_sgpr.count(106) || w.saved_exec.count(106))) {
+                if (!w.loops.empty() && target >= w.loops.back().exit) {
                     w.used_mask.insert(106);
-                    w.vcc_ifs.push_back({target, w.exec_expr});
-                    w.set_exec(w.exec_expr.empty() ? cond : "(" + w.exec_expr + " && (" + cond + "))");
+                    w.line(std::string("if (") + (op == 6 ? "!" : "") + "m106) break;");
+                    pc += 4; return true;
                 }
-                pc += 4;
-                return true;
+                if (target > pc && w.vcc_ifs.size() < 4 && (w.loops.empty() || target <= w.loops.back().exit)) {
+                    w.used_mask.insert(106);
+                    w.line(std::string("if (") + (op == 6 ? "" : "!") + "m106) {");
+                    w.vcc_ifs.push_back({target, w.exec_expr});
+                    pc += 4; return true;
+                }
             }
             if (simm >= 0 && op == 8) {
                 pc += 4;
                 return true;
             }
-            if (op == 2) { pc += 4 + static_cast<int64_t>(simm) * 4; return true; }
             uint32_t taken = 0;
             if (w.dec_in) {
                 if (w.dec_pos >= w.dec_in->size()) { w.fail = "desync branche"; return false; }
                 taken = (*w.dec_in)[w.dec_pos++];
             } else {
-                taken = (op == 4) ? (w.scc == 0) : (op == 5) ? (w.scc != 0) : 0u;
+                if (op == 4) taken = (w.scc == 0) ? 1u : 0u;
+                else if (op == 5) taken = (w.scc != 0) ? 1u : 0u;
+                else if (op == 6) taken = ((w.eval_s(106, 0) | w.eval_s(107, 0)) == 0) ? 1u : 0u;
+                else if (op == 7) taken = ((w.eval_s(106, 0) | w.eval_s(107, 0)) != 0) ? 1u : 0u;
                 if (w.dec_out) w.dec_out->push_back(static_cast<uint8_t>(taken));
             }
-            pc = taken ? (pc + 4 + static_cast<int64_t>(simm) * 4) : (pc + 4);
+            pc = taken ? target : (pc + 4);
             return true;
         }
         w.fail = "SOPP op=" + std::to_string(op);
@@ -472,26 +559,31 @@ static bool vs_step(VsWalker& w, uint64_t& pc) {
             pc = target;
             return true;
         }
-        if (op == 36 || op == 37 || op == 38 || op == 39 || op == 40) {
-            const std::string cur_ex = w.exec_expr;
-            w.saved_exec[sd] = cur_ex;
+        if (op == 31) { // S_GETPC_B64
+            if (!w.write_s64(sd, npc)) return false;
+            pc = npc;
+            return true;
+        }
+        if (op >= 36 && op <= 43) { // S_*_SAVEEXEC_B64
+            const std::string cur_ex = w.exec_expr.empty() ? std::string("true") : w.exec_expr;
+            w.saved_exec[sd] = w.exec_expr;
             const std::string src_m = w.mask_src(s0, lit);
             std::string nex;
-            if (op == 36) nex = cur_ex.empty() ? src_m : "(" + cur_ex + " && " + src_m + ")";
-            else if (op == 37) nex = cur_ex.empty() ? src_m : "(" + cur_ex + " || " + src_m + ")";
-            else if (op == 38) nex = cur_ex.empty() ? ("(" + src_m + " != true)") : "(" + cur_ex + " != " + src_m + ")";
-            else if (op == 39) nex = cur_ex.empty() ? ("(!" + src_m + ")") : "(" + cur_ex + " && !" + src_m + ")";
-            else nex = cur_ex.empty() ? ("(!" + src_m + ")") : "(" + cur_ex + " && !" + src_m + ")";
+            switch (op) {
+                case 36: nex = "(" + src_m + " && " + cur_ex + ")"; break;
+                case 37: nex = "(" + src_m + " || " + cur_ex + ")"; break;
+                case 38: nex = "(" + src_m + " != " + cur_ex + ")"; break;
+                case 39: nex = "(" + src_m + " && !" + cur_ex + ")"; break;
+                case 40: nex = "(" + src_m + " || !" + cur_ex + ")"; break;
+                case 41: nex = "!(" + src_m + " && " + cur_ex + ")"; break;
+                case 42: nex = "!(" + src_m + " || " + cur_ex + ")"; break;
+                default: nex = "(" + src_m + " == " + cur_ex + ")"; break;
+            }
             w.set_exec(nex);
             pc = npc;
             return true;
         }
-        if (op == 3 && sd == 126) {
-            w.set_exec(w.mask_src(s0, lit));
-            pc = npc;
-            return true;
-        }
-        if (op == 4 && sd == 126) {
+        if ((op == 3 || op == 4) && sd == 126) {
             w.set_exec(w.mask_src(s0, lit));
             pc = npc;
             return true;
@@ -504,9 +596,15 @@ static bool vs_step(VsWalker& w, uint64_t& pc) {
         }
         const uint32_t v = w.eval_s(s0, lit);
         uint32_t r = v;
-        if (op == 3) { r = v; }
-        else if (op == 4) {
-            const uint64_t v64 = static_cast<uint64_t>(v) | (static_cast<uint64_t>(w.eval_s(s0 + 1, 0)) << 32);
+        if (op == 3 || op == 9 || op == 10) {
+            if (op == 10) {
+                const uint64_t v64 = static_cast<uint64_t>(v) | (static_cast<uint64_t>(s0 < 104 ? w.eval_s(s0 + 1, 0) : 0u) << 32);
+                if (!w.write_s64(sd, v64)) return false;
+                pc = npc; return true;
+            }
+            r = v;
+        } else if (op == 4) {
+            const uint64_t v64 = static_cast<uint64_t>(v) | (static_cast<uint64_t>(s0 < 104 ? w.eval_s(s0 + 1, 0) : 0u) << 32);
             if (!w.write_s64(sd, v64)) return false;
             pc = npc; return true;
         } else if (op == 5) { r = ~v; w.scc = (r != 0); }
@@ -540,59 +638,61 @@ static bool vs_step(VsWalker& w, uint64_t& pc) {
     if (((inst >> 28) & 0xFU) == 0xBU) {
         const uint32_t op = (inst >> 23) & 0x1FU, sd = (inst >> 16) & 0x7FU;
         const int16_t simm = static_cast<int16_t>(inst & 0xFFFFU);
-        const uint32_t uimm = inst & 0xFFFFU;
-        if (op == 0) { if (!w.write_s(sd, static_cast<uint32_t>(static_cast<int32_t>(simm)))) return false; pc += 4; return true; }
-        if (op == 16) {
-            if (!w.write_s(sd, w.eval_s(sd, 0) + static_cast<uint32_t>(static_cast<int32_t>(simm)))) return false;
-            pc += 4; return true;
+        uint32_t out32 = 0; bool write_dst = false;
+        if (!GcnIsa::decode_sopk_scalar(op, w.eval_s(sd, 0), simm, w.scc, out32, write_dst)) {
+            w.fail = "SOPK op=" + std::to_string(op);
+            return false;
         }
-        if (op == 17) {
-            if (!w.write_s(sd, w.eval_s(sd, 0) * static_cast<uint32_t>(static_cast<int32_t>(simm)))) return false;
-            pc += 4; return true;
-        }
-        if (op >= 2 && op <= 13) {
-            const uint32_t a = w.eval_s(sd, 0);
-            const int32_t sa = static_cast<int32_t>(a), sb = static_cast<int32_t>(simm);
-            const uint32_t ub = uimm;
-            switch (op) {
-                case 2: w.scc = (sa == sb); break; case 3: w.scc = (sa != sb); break;
-                case 4: w.scc = (sa > sb); break;  case 5: w.scc = (sa >= sb); break;
-                case 6: w.scc = (sa < sb); break;  case 7: w.scc = (sa <= sb); break;
-                case 8: w.scc = (a == ub); break;  case 9: w.scc = (a != ub); break;
-                case 10: w.scc = (a > ub); break;  case 11: w.scc = (a >= ub); break;
-                case 12: w.scc = (a < ub); break;  case 13: w.scc = (a <= ub); break;
-            }
-            pc += 4; return true;
-        }
-        w.fail = "SOPK op=" + std::to_string(op);
-        return false;
+        if (write_dst && !w.write_s(sd, out32)) return false;
+        pc += 4;
+        return true;
     }
 
     // --- SOP2 ---
     if (((inst >> 30) & 0x3U) == 2U) {
         const uint32_t s0 = inst & 0xFFU, s1 = (inst >> 8) & 0xFFU, sd = (inst >> 16) & 0x7FU, op = (inst >> 23) & 0x7FU;
         const bool ul = (s0 == 255 || s1 == 255);
-        if (sd == 126 && (op == 15 || op == 17 || op == 19 || op == 21 || op == 23)) {
+        const bool logic64 = (op >= 15 && op <= 29 && (op & 1U));
+        if (logic64 && (sd == 126 || sd == 127 || sd == 106 || sd < 104) &&
+            (sd == 126 || w.is_mask(s0) || w.is_mask(s1))) {
+            if (sd == 127) { pc += ul ? 8 : 4; return true; }
             const std::string a = w.mask_src(s0, lit), b = w.mask_src(s1, lit);
-            if (op == 15) w.set_exec("(" + a + " && " + b + ")");
-            else if (op == 17) w.set_exec("(" + a + " || " + b + ")");
-            else if (op == 19) w.set_exec("(" + a + " != " + b + ")");
-            else if (op == 21) w.set_exec("(" + a + " && !" + b + ")");
-            else w.set_exec("(" + a + " || !" + b + ")");
+            std::string r;
+            switch (op) {
+                case 15: r = "(" + a + " && " + b + ")"; break;
+                case 17: r = "(" + a + " || " + b + ")"; break;
+                case 19: r = "(" + a + " != " + b + ")"; break;
+                case 21: r = "(" + a + " && !" + b + ")"; break;
+                case 23: r = "(" + a + " || !" + b + ")"; break;
+                case 25: r = "!(" + a + " && " + b + ")"; break;
+                case 27: r = "!(" + a + " || " + b + ")"; break;
+                default: r = "(" + a + " == " + b + ")"; break;
+            }
+            if (sd == 126) w.set_exec(r);
+            else {
+                w.saved_exec.erase(sd);
+                w.svec_sgpr.erase(sd);
+                if (sd < 104) { w.vector_mask_sgpr.insert(sd); w.vector_mask_sgpr.insert(sd + 1); w.cur[sd] = -1; }
+                else w.vector_mask_sgpr.insert(sd);
+                w.used_mask.insert(sd);
+                w.line("m" + std::to_string(sd) + " = " + r + ";");
+            }
+            w.scc = 1;
             pc += ul ? 8 : 4;
             return true;
         }
         if ((s0 < 104 && w.svec_sgpr.count(s0)) || (s1 < 104 && w.svec_sgpr.count(s1))) {
-            if (sd < 104 && (op == 0 || op == 2 || op == 4 || op == 14 || op == 16 || op == 30 || op == 32 || op == 36)) {
+            if (sd < 104 && (op == 0 || op == 1 || op == 2 || op == 3 || op == 14 || op == 16 || op == 18 || op == 30 || op == 32 || op == 38)) {
                 const std::string ea = w.ssrc(s0, lit), eb = w.ssrc(s1, lit);
                 std::string expr;
                 if (op == 0 || op == 2) expr = "(" + ea + " + " + eb + ")";
-                else if (op == 4) expr = "(" + ea + " - " + eb + ")";
+                else if (op == 1 || op == 3) expr = "(" + ea + " - " + eb + ")";
                 else if (op == 14) expr = "(" + ea + " & " + eb + ")";
                 else if (op == 16) expr = "(" + ea + " | " + eb + ")";
+                else if (op == 18) expr = "(" + ea + " ^ " + eb + ")";
                 else if (op == 30) expr = "(" + ea + " << (" + eb + " & 31u))";
                 else if (op == 32) expr = "(" + ea + " >> (" + eb + " & 31u))";
-                else if (op == 36) expr = "(" + ea + " * " + eb + ")";
+                else if (op == 38) expr = "(" + ea + " * " + eb + ")";
                 if (w.emit) w.line(w.SV(sd) + " = " + expr + ";");
                 w.svec_sgpr.insert(sd); w.cur[sd] = -1;
                 pc += ul ? 8 : 4;
@@ -600,36 +700,14 @@ static bool vs_step(VsWalker& w, uint64_t& pc) {
             }
         }
         const uint32_t a = w.eval_s(s0, lit), b = w.eval_s(s1, lit);
-        uint32_t r = 0;
-        switch (op) {
-            case 0: r = a + b; w.scc = (r < a); break;
-            case 1: r = static_cast<uint32_t>(static_cast<int32_t>(a) + static_cast<int32_t>(b)); break;
-            case 2: r = a + b; w.scc = (r < a); break;
-            case 3: r = a - b; w.scc = (a < b); break;
-            case 4: r = a + b + w.scc; w.scc = (r < a || (w.scc && r == a)); break;
-            case 5: r = a - b - w.scc; w.scc = (a < b); break;
-            case 14: case 15: r = a & b; w.scc = (r != 0); break;
-            case 16: case 17: r = a | b; w.scc = (r != 0); break;
-            case 18: case 19: r = a ^ b; w.scc = (r != 0); break;
-            case 20: case 21: r = a & ~b; w.scc = (r != 0); break;
-            case 30: r = a << (b & 31u); w.scc = (r != 0); break;
-            case 32: r = a >> (b & 31u); w.scc = (r != 0); break;
-            case 34: r = static_cast<uint32_t>(static_cast<int32_t>(a) >> (b & 31u)); w.scc = (r != 0); break;
-            case 36: r = a * b; break;
-            case 37: {
-                const uint32_t off = b & 31u, wid = (b >> 16) & 0x7Fu;
-                r = (wid == 0) ? 0u : ((wid >= 32) ? (a >> off) : ((a >> off) & ((1u << wid) - 1u)));
-                w.scc = (r != 0);
-                break;
-            }
-            case 40: if (!w.write_s(sd, b)) return false; pc += ul ? 8 : 4; return true;
-            default: w.fail = "SOP2 op=" + std::to_string(op); return false;
+        const uint64_t a64 = static_cast<uint64_t>(a) | (static_cast<uint64_t>(s0 < 104 ? w.eval_s(s0 + 1, 0) : 0u) << 32);
+        const uint64_t b64 = static_cast<uint64_t>(b) | (static_cast<uint64_t>(s1 < 104 ? w.eval_s(s1 + 1, 0) : 0u) << 32);
+        uint32_t r32 = 0; uint64_t r64 = 0; bool is64 = false;
+        if (!GcnIsa::decode_sop2_scalar(op, a, b, a64, b64, w.scc, r32, r64, is64)) {
+            w.fail = "SOP2 op=" + std::to_string(op);
+            return false;
         }
-        if (op == 15 || op == 17 || op == 19 || op == 21) {
-            if (!w.write_s64(sd, static_cast<uint64_t>(r) | (static_cast<uint64_t>(w.eval_s(s0 + 1, 0) & w.eval_s(s1 + 1, 0)) << 32))) return false;
-        } else {
-            if (!w.write_s(sd, r)) return false;
-        }
+        if (is64 ? !w.write_s64(sd, r64) : !w.write_s(sd, r32)) return false;
         pc += ul ? 8 : 4;
         return true;
     }
@@ -639,10 +717,14 @@ static bool vs_step(VsWalker& w, uint64_t& pc) {
         const uint32_t op = (inst >> 22) & 0x1FU, sd = (inst >> 15) & 0x7FU, sbase = ((inst >> 9) & 0x3FU) << 1;
         const bool imm = ((inst >> 8) & 1U) != 0;
         const uint32_t off_raw = inst & 0xFFU;
+        if (op == 0x1E || op == 0x1F) {
+            if (op == 0x1E) { if (!w.write_s64(sd, 0ULL)) return false; }
+            pc += 4;
+            return true;
+        }
         const uint32_t cnt = (op == 0 || op == 8) ? 1u : (op == 1 || op == 9) ? 2u : (op == 2 || op == 10) ? 4u : (op == 3 || op == 11) ? 8u : 16u;
         const bool is_buf = (op >= 8 && op <= 12);
 
-        // Si S_BUFFER_LOAD_DWORD* a un offset dynamique (svec_sgpr, ex: skinning bone matrix), lire depuis ByteAddressBuffer!
         if (is_buf && !imm && off_raw < 104 && w.svec_sgpr.count(off_raw)) {
             const uint32_t srsrc = sbase;
             const int bidx = w.register_buf(srsrc);
@@ -691,7 +773,7 @@ static bool vs_step(VsWalker& w, uint64_t& pc) {
         const uint32_t op = (inst >> 17) & 0x1FFU;
         const uint32_t inst1 = code[1];
         const uint32_t src0 = inst1 & 0x1FFU, src1 = (inst1 >> 9) & 0x1FFU, src2 = (inst1 >> 18) & 0x1FFU;
-        const uint32_t neg_m = (inst1 >> 29) & 0x7U;
+        const uint32_t omod = (inst1 >> 27) & 0x3U, neg_m = (inst1 >> 29) & 0x7U;
         auto mod = [&](std::string e, uint32_t i) -> std::string {
             const bool a = (abs_m >> i) & 1u, n = (neg_m >> i) & 1u;
             if (!a && !n) return e;
@@ -700,93 +782,95 @@ static bool vs_step(VsWalker& w, uint64_t& pc) {
             if (n) f = "(-" + f + ")";
             return "asuint(" + f + ")";
         };
-        auto fin = [&](const std::string& e) -> std::string {
-            return clamp ? ("asuint(saturate(asfloat(" + e + ")))") : e;
+        auto fin = [&](std::string e, bool is_float) -> std::string {
+            if (is_float && (omod || clamp)) {
+                std::string f = "asfloat(" + e + ")";
+                if (omod == 1) f = "(" + f + " * 2.0f)";
+                else if (omod == 2) f = "(" + f + " * 4.0f)";
+                else if (omod == 3) f = "(" + f + " * 0.5f)";
+                if (clamp) f = "saturate(" + f + ")";
+                return "asuint(" + f + ")";
+            }
+            return e;
         };
         if (op < 0x100U) {
             bool is_x = false;
-            const std::string ce = cmp_expr(op, mod(w.ssrc(src0, 0), 0), mod(w.ssrc(src1, 0), 1), is_x);
+            const bool is_int_cmp = (op >= 0x80 && op != 0x88 && op != 0x98);
+            const std::string ce = cmp_expr(op, is_int_cmp ? w.ssrc(src0, 0) : mod(w.ssrc(src0, 0), 0),
+                                            is_int_cmp ? w.ssrc(src1, 0) : mod(w.ssrc(src1, 0), 1), is_x);
             if (ce.empty()) { w.fail = "VOP3 cmp=" + std::to_string(op); return false; }
             w.used_mask.insert(vd); w.vector_mask_sgpr.insert(vd);
             if (vd < 104) w.cur[vd] = -1;
-            w.line("m" + std::to_string(vd) + " = " + ce + ";");
-            if (is_x) w.set_exec(w.exec_expr.empty() ? ("m" + std::to_string(vd)) : ("(" + w.exec_expr + " && m" + std::to_string(vd) + ")"));
+            w.line("m" + std::to_string(vd) + " = " + w.ex_and(ce) + ";");
+            if (is_x) w.set_exec("m" + std::to_string(vd));
             pc += 8; return true;
         }
         if (op >= 0x100U && op < 0x140U) {
             const uint32_t v2op = op - 0x100U;
+            if (v2op == 0x01 || v2op == 0x02) {
+                if (v2op == 0x02) {
+                    if (src1 >= 128 && src1 <= 192 && src0 < 104 && w.cur[src0] >= 0) w.wl_slot[vd][src1 - 128] = w.cur[src0];
+                    else if (w.emit) w.assign_v(vd, w.ssrc(src0, 0));
+                } else if (vd < 104) {
+                    if (w.emit) w.line(w.SV(vd) + " = " + w.ssrc(src0, 0) + ";");
+                    w.svec_sgpr.insert(vd); w.cur[vd] = -1;
+                }
+                pc += 8; return true;
+            }
             std::string vcc;
             const std::string mask = (v2op == 0x00 || v2op == 0x28) ? w.mask_src(src2, 0) : "";
-            const std::string e = vop2_expr(v2op, mod(w.ssrc(src0, 0), 0), mod(w.ssrc(src1, 0), 1), w.V(vd), mask, "0u", vcc);
+            const bool int_op = (v2op == 0 || (v2op >= 0x09 && v2op <= 0x0C) || (v2op >= 0x11 && v2op <= 0x1E) ||
+                                 (v2op >= 0x22 && v2op <= 0x2A) || v2op >= 0x2D);
+            const std::string e = vop2_expr(v2op, int_op ? w.ssrc(src0, 0) : mod(w.ssrc(src0, 0), 0),
+                                            int_op ? w.ssrc(src1, 0) : mod(w.ssrc(src1, 0), 1), w.V(vd), mask, "0u", vcc);
             if (e.empty()) { w.fail = "VOP3 vop2=" + std::to_string(v2op); return false; }
-            w.assign_v(vd, fin(e));
+            w.assign_v(vd, fin(e, !int_op));
             pc += 8; return true;
         }
         if (op >= 0x180U && op < 0x200U) {
             const uint32_t v1op = op - 0x180U;
-            if (v1op == 0x37) {
-                if (w.emit) w.line(w.SV(vd) + " = " + w.ssrc(src0, 0) + ";");
+            if (v1op == 0x02 || v1op == 0x37) {
+                if (w.emit && vd < 104) w.line(w.SV(vd) + " = " + w.ssrc(src0, 0) + ";");
                 if (vd < 104) { w.svec_sgpr.insert(vd); w.cur[vd] = -1; }
                 pc += 8; return true;
             }
-            const std::string e = vop1_expr(v1op, mod(w.ssrc(src0, 0), 0));
+            const bool is_float = (v1op >= 0x20 && v1op <= 0x36) || v1op == 5 || v1op == 6 || v1op == 0x0B || (v1op >= 0x11 && v1op <= 0x14);
+            const std::string e = vop1_expr(v1op, (v1op >= 0x20 && v1op <= 0x36) ? mod(w.ssrc(src0, 0), 0) : w.ssrc(src0, 0));
             if (e.empty()) { w.fail = "VOP3 vop1=" + std::to_string(v1op); return false; }
-            w.assign_v(vd, fin(e));
+            w.assign_v(vd, fin(e, is_float));
             pc += 8; return true;
         }
-        const std::string a = mod(w.ssrc(src0, 0), 0), b = mod(w.ssrc(src1, 0), 1), c = mod(w.ssrc(src2, 0), 2);
-        const std::string fa = "asfloat(" + a + ")", fb = "asfloat(" + b + ")", fc = "asfloat(" + c + ")";
-        const std::string ia = "asint(" + a + ")", ib = "asint(" + b + ")", ic = "asint(" + c + ")";
-        std::string e;
-        switch (op) {
-            case 0x140: e = "((" + a + ") * (" + b + ") + (" + c + "))"; break;
-            case 0x141: e = "asuint(" + fa + " * " + fb + " + " + fc + ")"; break;
-            case 0x142: e = "asuint(" + fa + " * " + fb + " + " + fc + ")"; break;
-            case 0x143: e = "asuint((" + fa + " == 0.0f || " + fb + " == 0.0f) ? " + fc + " : (" + fa + " * " + fb + " + " + fc + "))"; break;
-            case 0x144: e = "asuint(min(min(" + fa + ", " + fb + "), " + fc + "))"; break;
-            case 0x145: e = "asuint(max(max(" + fa + ", " + fb + "), " + fc + "))"; break;
-            case 0x146: e = "asuint(min(max(" + fa + ", " + fb + "), " + fc + "))"; break;
-            case 0x148: e = "min(min(" + a + ", " + b + "), " + c + ")"; break;
-            case 0x14B: e = "max(max(" + a + ", " + b + "), " + c + ")"; break;
-            case 0x14F: e = "((" + a + ") * (" + b + ") + (" + c + "))"; break;
-            case 0x151: e = "((" + a + " & " + b + ") | (" + c + " & ~" + b + "))"; break;
-            case 0x152: e = "(((" + b + ") == 0u) ? 0u : ((" + a + " >> (" + b + " & 31u)) & ((1u << (" + c + " & 31u)) - 1u)))"; break;
-            case 0x156: e = "asuint(" + fa + " * " + fb + " + " + fc + ")"; break;
-            case 0x157: e = "asuint(max(min(" + fa + ", " + fb + "), min(max(" + fa + ", " + fb + "), " + fc + ")))"; break;
-            case 0x159: e = "((" + a + ") + (" + b + ") + (" + c + "))"; break;
-            case 0x15A: e = "asuint(clamp(" + fa + ", min(" + fb + ", " + fc + "), max(" + fb + ", " + fc + ")))"; break;
-            case 0x168: e = "(((" + a + ") * (" + b + ")) + (" + c + "))"; break;
-            case 0x169: e = "(uint(asint(" + a + ") * asint(" + b + ") + asint(" + c + ")))"; break;
-            case 0x16B: e = "((" + b + " == 0u) ? " + a + " : (" + a + " << (" + b + " & 31u)))"; break;
-            case 0x16C: e = "((" + b + " == 0u) ? " + a + " : (" + a + " >> (" + b + " & 31u)))"; break;
-            case 0x16D: e = "((" + b + " == 0u) ? " + a + " : asuint(" + ia + " >> (" + b + " & 31u)))"; break;
-            case 0x170: {
-                if (w.emit) {
-                    const uint32_t lane = w.eval_s(src1, 0) & 63u;
-                    const int sl = w.alloc_slot(0);
-                    if (sl < 0) return false;
-                    w.wl_slot[vd][lane] = sl;
-                    w.line("// writelane");
-                }
-                pc += 8; return true;
+        if (op == 0x170) {
+            if (w.emit) {
+                const uint32_t lane = w.eval_s(src1, 0) & 63u;
+                const int sl = w.alloc_slot(0);
+                if (sl < 0) return false;
+                w.wl_slot[vd][lane] = sl;
+                w.line("// writelane");
             }
-            case 0x171: {
-                if (w.emit) {
-                    const uint32_t lane = w.eval_s(src1, 0) & 63u;
-                    auto it_v = w.wl_slot.find(src0 >= 256 ? src0 - 256 : src0);
-                    std::string expr = w.ssrc(src0, 0);
-                    if (it_v != w.wl_slot.end()) {
-                        auto it_l = it_v->second.find(lane);
-                        if (it_l != it_v->second.end()) expr = w.slot_expr(it_l->second);
-                    }
-                    w.line(w.SV(vd) + " = " + expr + ";");
-                }
-                if (vd < 104) { w.svec_sgpr.insert(vd); w.cur[vd] = -1; }
-                pc += 8; return true;
-            }
-            default: w.fail = "VOP3 op=" + std::to_string(op); return false;
+            pc += 8; return true;
         }
-        w.assign_v(vd, fin(e));
+        if (op == 0x171) {
+            if (w.emit) {
+                const uint32_t lane = w.eval_s(src1, 0) & 63u;
+                auto it_v = w.wl_slot.find(src0 >= 256 ? src0 - 256 : src0);
+                std::string expr = w.ssrc(src0, 0);
+                if (it_v != w.wl_slot.end()) {
+                    auto it_l = it_v->second.find(lane);
+                    if (it_l != it_v->second.end()) expr = w.slot_expr(it_l->second);
+                }
+                w.line(w.SV(vd) + " = " + expr + ";");
+            }
+            if (vd < 104) { w.svec_sgpr.insert(vd); w.cur[vd] = -1; }
+            pc += 8; return true;
+        }
+        bool is_float = true;
+        std::string e = GcnIsa::vop3_3src_hlsl(op, mod(w.ssrc(src0, 0), 0), mod(w.ssrc(src1, 0), 1), mod(w.ssrc(src2, 0), 2), is_float);
+        if (e.empty()) { w.fail = "VOP3 op=" + std::to_string(op); return false; }
+        if (!is_float) {
+            e = GcnIsa::vop3_3src_hlsl(op, w.ssrc(src0, 0), w.ssrc(src1, 0), w.ssrc(src2, 0), is_float);
+        }
+        w.assign_v(vd, fin(e, is_float));
         pc += 8;
         return true;
     }
@@ -806,6 +890,8 @@ static bool vs_step(VsWalker& w, uint64_t& pc) {
         bool is_store = false;
         uint32_t count = 4;
         bool raw_dword = false;
+        uint32_t fixed_dfmt = 0, fixed_nfmt = 0;
+        bool has_fixed_fmt = false;
         if (enc6 == 0x3AU) {
             if (op <= 3) count = op + 1;
             else if (op >= 4 && op <= 7) { count = op - 3; is_store = true; }
@@ -813,7 +899,11 @@ static bool vs_step(VsWalker& w, uint64_t& pc) {
         } else {
             if (op <= 3) count = op + 1;
             else if (op >= 4 && op <= 7) { count = op - 3; is_store = true; }
-            else if (op >= 12 && op <= 15) { count = op - 11; raw_dword = true; }
+            else if (op >= 8 && op <= 11) {
+                count = 1; has_fixed_fmt = true;
+                fixed_dfmt = (op <= 9) ? 1u : 2u;
+                fixed_nfmt = (op == 8 || op == 10) ? 4u : 5u;
+            } else if (op >= 12 && op <= 15) { count = op - 11; raw_dword = true; }
             else if (op >= 28 && op <= 31) { count = op - 27; is_store = true; }
             else { w.fail = "MUBUF op=" + std::to_string(op); return false; }
         }
@@ -833,6 +923,9 @@ static bool vs_step(VsWalker& w, uint64_t& pc) {
             if (enc6 == 0x3AU) {
                 dfmt_e = std::to_string((inst >> 19) & 0xFU) + "u";
                 nfmt_e = std::to_string((inst >> 23) & 0x7U) + "u";
+            } else if (has_fixed_fmt) {
+                dfmt_e = std::to_string(fixed_dfmt) + "u";
+                nfmt_e = std::to_string(fixed_nfmt) + "u";
             } else if (raw_dword) {
                 dfmt_e = "14u"; nfmt_e = "7u";
             } else {
@@ -845,6 +938,77 @@ static bool vs_step(VsWalker& w, uint64_t& pc) {
             static const char* comps[4] = {".x", ".y", ".z", ".w"};
             for (uint32_t c = 0; c < count && c < 4; ++c) {
                 w.assign_v((vdata + c) & 0xFFU, tmp + comps[c]);
+            }
+        }
+        pc += 8;
+        return true;
+    }
+
+    // --- MIMG (0x3C) en Vertex Shader (IMAGE_LOAD / IMAGE_GET_RESINFO / IMAGE_SAMPLE_L) ---
+    if (enc6 == 0x3CU) {
+        const uint32_t inst1 = code[1];
+        const uint32_t dmask = (inst >> 8) & 0xFU, op = (inst >> 18) & 0x7FU, da = (inst >> 14) & 1U;
+        const uint32_t vaddr = inst1 & 0xFFU, vdata = (inst1 >> 8) & 0xFFU;
+        const uint32_t srsrc = ((inst1 >> 16) & 0x1FU) << 2, ssamp = ((inst1 >> 21) & 0x1FU) << 2;
+        const bool is_load = (op == 0x00 || op == 0x01);
+        const bool is_resinfo = (op == 0x0E);
+        const bool is_sample = (op >= 0x20 && op <= 0x3F);
+        if (!(is_load || is_resinfo || is_sample)) { w.fail = "MIMG VS op=" + std::to_string(op); return false; }
+        const uint32_t t3 = (srsrc + 3 < 104) ? w.eval_s(srsrc + 3, 0) : 0u;
+        const uint32_t ttype = (t3 >> 28) & 0xFU;
+        uint8_t dim = da ? 1u : 0u;
+        if (ttype == 10u) dim = 3u;
+        else if (ttype == 11u || ttype == 12u || ttype == 13u || ttype == 14u) dim = 1u;
+        else if (ttype == 9u || ttype == 8u) dim = da ? 1u : 0u;
+        const int ti = w.register_tex(srsrc, ssamp, is_load || is_resinfo, dim);
+        if (ti < 0) return false;
+        if (w.emit) {
+            const std::string T = "VT" + std::to_string(ti), SS = "VS_S" + std::to_string(ti);
+            const std::string tv = "vt" + std::to_string(w.evar++);
+            auto fr = [&](uint32_t i) { return "asfloat(" + w.V((vaddr + i) & 0xFFU) + ")"; };
+            static const char* ch = "xyzw";
+            if (is_resinfo) {
+                if (dim == 1 || dim == 3) {
+                    w.line("uint " + tv + "w, " + tv + "h, " + tv + "e, " + tv + "m; " + T + ".GetDimensions(asuint(" + w.V(vaddr) + "), " + tv + "w, " + tv + "h, " + tv + "e, " + tv + "m);");
+                } else {
+                    w.line("uint " + tv + "w, " + tv + "h, " + tv + "m; " + T + ".GetDimensions(asuint(" + w.V(vaddr) + "), " + tv + "w, " + tv + "h, " + tv + "m);");
+                }
+                const std::string vals[4] = {tv + "w", tv + "h", (dim == 1 || dim == 3) ? (tv + "e") : std::string("1u"), tv + "m"};
+                uint32_t o = 0;
+                for (int c = 0; c < 4; ++c) if (dmask & (1u << c)) { w.assign_v((vdata + o) & 0xFFU, vals[c]); ++o; }
+            } else if (is_load) {
+                const std::string sample = (dim == 1 || dim == 3)
+                    ? (T + ".Load(int4(asint(" + w.V(vaddr) + "), asint(" + w.V((vaddr + 1) & 0xFFU) + "), asint(" + w.V((vaddr + 2) & 0xFFU) + "), " +
+                       (op == 0x01 ? "asint(" + w.V((vaddr + 3) & 0xFFU) + ")" : std::string("0")) + "))")
+                    : (T + ".Load(int3(asint(" + w.V(vaddr) + "), asint(" + w.V((vaddr + 1) & 0xFFU) + "), " +
+                       (op == 0x01 ? "asint(" + w.V((vaddr + 2) & 0xFFU) + ")" : std::string("0")) + "))");
+                w.line("float4 " + tv + " = " + sample + ";");
+                uint32_t o = 0;
+                for (int c = 0; c < 4; ++c) if (dmask & (1u << c)) { w.assign_v((vdata + o) & 0xFFU, "asuint(" + tv + "." + ch[c] + ")"); ++o; }
+            } else {
+                const uint32_t grp = op & 0x1F;
+                const bool has_o = (grp & 0x10) != 0, has_c = (grp & 0x08) != 0;
+                const uint32_t kind = grp & 0x7;
+                uint32_t a = 0;
+                if (has_o) ++a;
+                if (kind == 5 || kind == 6) ++a;
+                if (has_c) ++a;
+                if (kind == 2 || kind == 3) a += 4;
+                std::string coord;
+                if (dim == 2 || dim == 3) {
+                    coord = "float3(" + fr(a) + ", " + fr(a + 1) + ", " + fr(a + 2) + ")";
+                    a += 3;
+                } else if (dim == 1) {
+                    coord = "float3(" + fr(a) + ", " + fr(a + 1) + ", round(" + fr(a + 2) + "))";
+                    a += 3;
+                } else {
+                    coord = "float2(" + fr(a) + ", " + fr(a + 1) + ")";
+                    a += 2;
+                }
+                const std::string lod_e = (kind == 4) ? fr(a) : std::string("0.0f");
+                w.line("float4 " + tv + " = " + T + ".SampleLevel(" + SS + ", " + coord + ", " + lod_e + ");");
+                uint32_t o = 0;
+                for (int c = 0; c < 4; ++c) if (dmask & (1u << c)) { w.assign_v((vdata + o) & 0xFFU, "asuint(" + tv + "." + ch[c] + ")"); ++o; }
             }
         }
         pc += 8;
@@ -891,11 +1055,47 @@ static bool vs_step(VsWalker& w, uint64_t& pc) {
 }
 
 static bool vs_walk(VsWalker& w, uint64_t entry) {
+    {
+        uint64_t p = entry;
+        for (int i = 0; i < 4096 && gcn_is_valid_ptr(p, 8); ++i) {
+            const uint32_t inst = *reinterpret_cast<const uint32_t*>(p);
+            if (((inst >> 23) & 0x1FFU) == 0x17FU) {
+                const uint32_t op = (inst >> 16) & 0x7FU;
+                if (op == 1) break;
+                const int16_t simm = static_cast<int16_t>(inst & 0xFFFFU);
+                if ((op == 2 || op == 9) && simm < 0) {
+                    const uint64_t t = p + 4 + static_cast<int64_t>(simm) * 4;
+                    auto it = w.loop_back.find(t);
+                    if (it == w.loop_back.end() || it->second < p) w.loop_back[t] = p;
+                }
+            }
+            p += static_cast<uint64_t>(vs_inst_len(p)) * 4ULL;
+        }
+    }
     uint64_t pc = entry;
-    for (int step = 0; step < 2048 && pc != 0; ++step) {
+    for (int step = 0; step < 4096 && pc != 0; ++step) {
+        while (!w.vcc_ifs.empty() && pc >= w.vcc_ifs.back().end_pc) {
+            w.line("}");
+            w.exec_expr = w.vcc_ifs.back().saved_exec;
+            w.vcc_ifs.pop_back();
+        }
+        if (!w.loop_back.empty()) {
+            auto lb = w.loop_back.find(pc);
+            if (lb != w.loop_back.end() && (w.loops.empty() || w.loops.back().header != pc)) {
+                if (w.loops.size() >= 4) { w.fail = "boucles VS trop imbriquees"; return false; }
+                const int id = w.loop_count++;
+                const std::string cur = w.exec_expr.empty() ? std::string("true") : w.exec_expr;
+                const std::string var = "e" + std::to_string(w.evar++);
+                w.line(var + " = " + cur + ";");
+                w.exec_expr = var;
+                w.line("[loop] for (uint li" + std::to_string(id) + " = 0u; li" + std::to_string(id) + " < 128u; ++li" + std::to_string(id) + ") {");
+                w.loops.push_back({pc, lb->second, lb->second + 4, var, id});
+            }
+        }
         if (!vs_step(w, pc)) return false;
     }
-    if (pc != 0) { w.fail = "limite de 2048 pas depassee"; return false; }
+    if (pc != 0) { w.fail = "limite de 4096 pas depassee"; return false; }
+    if (!w.loops.empty()) { w.fail = "boucle VS non fermee"; return false; }
     return true;
 }
 
@@ -905,6 +1105,7 @@ static uint64_t hash_vs_key(uint64_t pc, const GcnVsConfig& cfg) {
     mix(pc);
     mix(cfg.num_ps_attrs);
     mix(cfg.gl_clip_z ? 1ULL : 0ULL);
+    mix(cfg.vgpr_comp_cnt);
     for (uint32_t i = 0; i < cfg.num_ps_attrs && i < GCN_VS_MAX_ATTRS; ++i) mix(cfg.ps_attr_cntl[i]);
     return h;
 }
@@ -931,9 +1132,16 @@ static GcnVsProgram translate_vs(uint64_t pc, const GcnVsConfig& cfg, const uint
     if (!w.has_pos0) { prog.fail_reason = "aucun export pos0"; return prog; }
 
     std::ostringstream out;
-    out << "cbuffer GcnVsCB : register(b0) { uint4 S[128]; };\n";
+    out << "cbuffer GcnVsCB : register(b0) { uint4 S[" << (GCN_VS_MAX_SLOTS / 4) << "]; };\n";
     for (size_t i = 0; i < w.bufs.size(); ++i) {
         out << "ByteAddressBuffer VB" << i << " : register(t" << i << ");\n";
+    }
+    for (size_t i = 0; i < w.tex.size(); ++i) {
+        const char* ttype = (w.tex[i].dim == 3) ? "Texture3D"
+                          : (w.tex[i].dim == 1 || w.tex[i].dim == 2) ? "Texture2DArray"
+                          : "Texture2D";
+        out << ttype << " VT" << i << " : register(t" << (8 + i) << ");\n";
+        out << "SamplerState VS_S" << i << " : register(s" << (8 + i) << ");\n";
     }
     out << "struct VSOut {\n    float4 pos : SV_Position;\n";
     for (uint32_t i = 0; i < GCN_VS_MAX_ATTRS; ++i) {
@@ -941,52 +1149,17 @@ static GcnVsProgram translate_vs(uint64_t pc, const GcnVsConfig& cfg, const uint
         out << "    " << interp << "float4 a" << i << " : ATTR" << i << ";\n";
     }
     out << "};\n";
-    out << "uint4 gcn_tbuf_load(ByteAddressBuffer buf, uint vidx, uint nrec, uint addr, uint dfmt, uint nfmt, uint cnt) {\n"
-           "    if (nrec > 0u && vidx >= nrec) return uint4(0u, 0u, 0u, 0u);\n"
-           "    uint4 r = uint4(0u, 0u, 0u, (nfmt == 4u || nfmt == 5u) ? 1u : asuint(1.0f));\n"
-           "    if (dfmt == 10u) {\n"
-           "        uint raw = buf.Load(addr);\n"
-           "        [unroll] for (uint c = 0u; c < 4u; ++c) {\n"
-           "            if (c >= cnt) break;\n"
-           "            uint b = (raw >> (c * 8u)) & 0xFFu;\n"
-           "            int sb = (b & 0x80u) ? int(b | 0xFFFFFF00u) : int(b);\n"
-           "            if (nfmt == 4u) r[c] = b;\n"
-           "            else if (nfmt == 5u) r[c] = asuint(sb);\n"
-           "            else if (nfmt == 1u) r[c] = asuint(max(-1.0f, float(sb) / 127.0f));\n"
-           "            else r[c] = asuint(float(b) / 255.0f);\n"
-           "        }\n"
-           "        return r;\n"
-           "    }\n"
-           "    if (dfmt == 12u || dfmt == 5u || dfmt == 2u) {\n"
-           "        uint ncomp = (dfmt == 12u) ? 4u : ((dfmt == 5u) ? 2u : 1u);\n"
-           "        uint2 raw = (ncomp > 2u) ? buf.Load2(addr) : uint2(buf.Load(addr), 0u);\n"
-           "        [unroll] for (uint c = 0u; c < 4u; ++c) {\n"
-           "            if (c >= cnt || c >= ncomp) break;\n"
-           "            uint h = (c < 2u) ? ((raw.x >> (c * 16u)) & 0xFFFFu) : ((raw.y >> ((c - 2u) * 16u)) & 0xFFFFu);\n"
-           "            int sh = (h & 0x8000u) ? int(h | 0xFFFF0000u) : int(h);\n"
-           "            if (nfmt == 4u) r[c] = h;\n"
-           "            else if (nfmt == 5u) r[c] = asuint(sh);\n"
-           "            else if (nfmt == 0u) r[c] = asuint(float(h) / 65535.0f);\n"
-           "            else if (nfmt == 1u) r[c] = asuint(max(-1.0f, float(sh) / 32767.0f));\n"
-           "            else r[c] = asuint(f16tof32(h));\n"
-           "        }\n"
-           "        return r;\n"
-           "    }\n"
-           "    uint ncomp = (dfmt == 13u) ? 3u : ((dfmt == 11u) ? 2u : ((dfmt == 4u) ? 1u : 4u));\n"
-           "    uint nread = min(cnt, ncomp);\n"
-           "    if (nread >= 4u) r = buf.Load4(addr);\n"
-           "    else if (nread == 3u) r.xyz = buf.Load3(addr);\n"
-           "    else if (nread == 2u) r.xy = buf.Load2(addr);\n"
-           "    else if (nread == 1u) r.x = buf.Load(addr);\n"
-           "    return r;\n"
-           "}\n";
+    out << GcnIsa::cube_hlsl_helpers();
+    out << GcnIsa::tbuf_load_hlsl_helper();
     out << "VSOut VSMain(uint vid : SV_VertexID, uint iid : SV_InstanceID) {\n"
            "    VSOut OUT = (VSOut)0;\n";
     w.used_vgpr.insert(0); w.used_vgpr.insert(1); w.used_vgpr.insert(2);
+    if (cfg.vgpr_comp_cnt >= 3u) w.used_vgpr.insert(3);
     for (uint32_t v : w.used_vgpr) {
         if (v == 0) out << "    uint v0 = vid;\n";
-        else if (v == 1) out << "    uint v1 = iid;\n";
+        else if (v == 1) out << "    uint v1 = " << ((cfg.vgpr_comp_cnt >= 1u) ? "iid" : "iid") << ";\n";
         else if (v == 2) out << "    uint v2 = iid;\n";
+        else if (v == 3) out << "    uint v3 = " << ((cfg.vgpr_comp_cnt >= 3u) ? "iid" : "0u") << ";\n";
         else out << "    uint v" << v << " = 0u;\n";
     }
     for (uint32_t m : w.used_mask) out << "    bool m" << m << " = false;\n";
@@ -1021,6 +1194,7 @@ static GcnVsProgram translate_vs(uint64_t pc, const GcnVsConfig& cfg, const uint
     prog.hlsl = out.str();
     prog.num_slots = w.nslots;
     prog.bufs = std::move(w.bufs);
+    prog.tex = std::move(w.tex);
     return prog;
 }
 

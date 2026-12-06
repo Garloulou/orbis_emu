@@ -27,18 +27,32 @@ struct GcnDrawParams {
     const GcnPsProgram* prog = nullptr;
     const uint32_t*     slots = nullptr;      // valeurs scalaires evaluees (prog->num_slots)
     uint32_t            num_slots = 0;
-    uint32_t            tsharp[8][8]{};       // T# de chaque texture
-    uint32_t            ssharp[8][4]{};       // S# de chaque texture (0 si absent)
+    uint32_t            tsharp[16][8]{};      // T# PS (max 16)
+    uint32_t            ssharp[16][4]{};      // S# PS (max 16)
     uint32_t            num_tex = 0;
+    uint32_t            ps_bufs[8][4]{};      // V# buffers PS (PB0..PB7)
+    uint32_t            num_ps_bufs = 0;
+    uint32_t            vs_tsharp[8][8]{};    // T# VS (VT0..VT7)
+    uint32_t            vs_ssharp[8][4]{};    // S# VS (VS_S0..VS_S7)
+    uint32_t            num_vs_tex = 0;
     bool     blend_en = false;
     bool     z_test_en = false;
     bool     z_write_en = false;
     uint32_t z_func = 7;
     uint32_t color_write_mask = 0xF;
+    uint32_t cb_target_mask = 0xFFFFFFFFu;
     const int*   scissor_rect = nullptr;
     uint32_t     blend0_reg = 0;
+    uint32_t     mrt_blend_regs[8]{};
+    float        blend_factor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
     uint32_t     cull_mode = 0;
     const float* viewport_rect = nullptr;
+    float        vp_min_z = 0.0f;
+    float        vp_max_z = 1.0f;
+    bool         depth_clip_en = true;
+    int32_t      depth_bias = 0;
+    float        slope_depth_bias = 0.0f;
+    float        depth_bias_clamp = 0.0f;
     uint32_t     db_depth_control = 0;
     uint32_t     db_stencil_control = 0;
     uint32_t     db_stencil_ref_mask = 0x00FFFF00u;

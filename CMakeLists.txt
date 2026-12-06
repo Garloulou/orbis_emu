@@ -44,6 +44,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # se lance sur un autre PC sans les DLL de MSYS2 (libstdc++-6.dll, libwinpthread-1.dll...).
 option(ORBIS_STATIC_RUNTIME "Lier le runtime C++ en statique (MinGW)" ON)
 option(ORBIS_STRIP_TRACE_LOGS "Compiler sans LOG_TRACE / LOG_DEBUG" OFF)
+option(ORBIS_BUILD_TESTS "Compiler les tests unitaires GPU" ON)
 if(ORBIS_STRIP_TRACE_LOGS)
     add_compile_definitions(ORBIS_STRIP_TRACE_LOGS=1)
 endif()
@@ -111,6 +112,23 @@ target_link_libraries(orbis_emu PRIVATE
 
 if(MINGW AND ORBIS_STATIC_RUNTIME)
     target_link_options(orbis_emu PRIVATE -static -static-libgcc -static-libstdc++)
+endif()
+
+if(ORBIS_BUILD_TESTS)
+    add_executable(orbis_gpu_tests
+        tests/gpu_pipeline_tests.cpp
+        src/common/log.cpp
+        src/common/emu_config.cpp
+        src/gpu/gcn/gcn_vm.cpp
+        src/gpu/gcn/gcn_ps_translator.cpp
+        src/gpu/gcn/gcn_vs_translator.cpp
+        src/gpu/gcn/gcn_cs_translator.cpp
+    )
+    target_include_directories(orbis_gpu_tests PRIVATE src)
+    target_link_libraries(orbis_gpu_tests PRIVATE d3dcompiler bcrypt)
+    if(MINGW AND ORBIS_STATIC_RUNTIME)
+        target_link_options(orbis_gpu_tests PRIVATE -static -static-libgcc -static-libstdc++)
+    endif()
 endif()
 
 message(STATUS "orbis_emu : ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}, "
