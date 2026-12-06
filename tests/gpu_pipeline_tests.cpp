@@ -1,5 +1,6 @@
 #include "gpu/gcn/gcn_isa_hlsl.h"
 #include "gpu/gcn/gcn_vs_translator.h"
+#include "gpu/gcn/gcn_ps_translator.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -277,6 +278,122 @@ static void test_vs_readfirstlane_and_loops() {
     }
 }
 
+static void push_exp_mrt0(std::vector<uint32_t>& code, uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3) {
+    code.push_back((0x3Eu << 26) | (0u << 4) | 0xFu);
+    code.push_back((v0 & 0xFFu) | ((v1 & 0xFFu) << 8) | ((v2 & 0xFFu) << 16) | ((v3 & 0xFFu) << 24));
+}
+
+static void test_ps_slots_and_sopk_scc() {
+    using namespace Kernel;
+    std::vector<uint32_t> code;
+    code.push_back(enc_sopk(0, 16, 42));
+    code.push_back(enc_sopk(3, 16, 42)); // S_CMPK_EQ_I32 -> scc=1
+    code.push_back(enc_sopp(5, 1));      // S_CBRANCH_SCC1 +1 (skip next)
+    code.push_back(enc_sopk(0, 17, 999));
+    for (int i = 0; i < 530; ++i) {
+        code.push_back(enc_sopk(15, 16, 1));
+    }
+    push_exp_mrt0(code, 0, 0, 0, 0);
+    code.push_back(enc_sopp(1, 0));
+
+    uint32_t ud[16]{};
+    GcnPsConfig cfg{};
+    const GcnPsProgram* prog = gcn_get_ps_program(reinterpret_cast<uint64_t>(code.data()), cfg, ud);
+    CHECK(prog && prog->ok);
+    if (prog && prog->ok) {
+        CHECK(prog->hlsl.find("uint4 S[1024]") != std::string::npos);
+        std::vector<uint32_t> slots;
+        CHECK(gcn_ps_eval_scalars(*prog, reinterpret_cast<uint64_t>(code.data()), ud, slots));
+        bool found_999 = false;
+        for (uint32_t v : slots) if (v == 999u) found_999 = true;
+        CHECK(!found_999);
+        compile_hlsl_check(prog->hlsl, "PSMain", "ps_5_0");
+    }
+}
+
+static void test_ps_mubuf_buffer_load() {
+    using namespace Kernel;
+    std::vector<uint32_t> code;
+    // MUBUF BUFFER_LOAD_DWORDX4 (op=15): vdata=v4, vaddr=v0, srsrc=s0 (0), soff=0 (128)
+    code.push_back((0x38u << 26) | (15u << 18) | (1u << 13));
+    code.push_back(0u | (4u << 8) | (0u << 16) | (128u << 24));
+    push_exp_mrt0(code, 4, 5, 6, 7);
+    code.push_back(enc_sopp(1, 0));
+
+    uint32_t ud[16]{};
+    ud[0] = 0x10000000u; ud[1] = 0x00100000u; ud[2] = 64u; ud[3] = 0u;
+    GcnPsConfig cfg{};
+    const GcnPsProgram* prog = gcn_get_ps_program(reinterpret_cast<uint64_t>(code.data()), cfg, ud);
+    CHECK(prog && prog->ok);
+    if (prog && prog->ok) {
+        CHECK(prog->bufs.size() == 1);
+        CHECK(prog->hlsl.find("ByteAddressBuffer PB0") != std::string::npos);
+        compile_hlsl_check(prog->hlsl, "PSMain", "ps_5_0");
+    }
+}
+
+static void test_ps_tex_dims_and_16_tex() {
+    using namespace Kernel;
+    // Place 10 distinct T# descriptors in guest-accessible memory and load them via SMRD from s0:1
+    alignas(16) uint32_t tsharps[10][8]{};
+    for (int i = 0; i < 10; ++i) {
+        tsharps[i][0] = 0x1000u + static_cast<uint32_t>(i) * 0x100u;
+        tsharps[i][1] = (10u << 20);
+        tsharps[i][2] = 63u | (63u << 14);
+        // i=0 -> TYPE=10 (3D), i=1 -> TYPE=13 (Cube -> 2DArray 6 slices), others -> TYPE=9 (2D)
+        uint32_t ttype = (i == 0) ? 10u : ((i == 1) ? 13u : 9u);
+        tsharps[i][3] = (ttype << 28) | 0xFACu;
+    }
+    std::vector<uint32_t> code;
+    for (int i = 0; i < 10; ++i) {
+        // S_LOAD_DWORDX8 s[16..23], s[0:1], offset=(i*8)
+        code.push_back((0x18u << 27) | (3u << 22) | (16u << 15) | (0u << 9) | (1u << 8) | static_cast<uint32_t>(i * 8));
+        // MIMG SAMPLE (op=0x20), da=1 for i<=1, srsrc=s16 (4), ssamp=s4 (1)
+        const uint32_t da = (i <= 1) ? 1u : 0u;
+        code.push_back((0x3Cu << 26) | (0x20u << 18) | (da << 14) | (0xFu << 8));
+        code.push_back(0u | (static_cast<uint32_t>(4 + i) << 8) | (4u << 16) | (1u << 21));
+    }
+    push_exp_mrt0(code, 4, 5, 6, 7);
+    code.push_back(enc_sopp(1, 0));
+
+    uint32_t ud[16]{};
+    uint64_t p = reinterpret_cast<uint64_t>(tsharps);
+    ud[0] = static_cast<uint32_t>(p);
+    ud[1] = static_cast<uint32_t>(p >> 32);
+    ud[4] = 0u; ud[5] = 0u; ud[6] = 0u; ud[7] = 0u;
+    GcnPsConfig cfg{};
+    const GcnPsProgram* prog = gcn_get_ps_program(reinterpret_cast<uint64_t>(code.data()), cfg, ud);
+    CHECK(prog && prog->ok);
+    if (prog && prog->ok) {
+        CHECK(prog->tex.size() == 10);
+        CHECK(prog->tex[0].dim == GcnTexDim::Tex3D);
+        CHECK(prog->tex[1].dim == GcnTexDim::Tex2DArray);
+        CHECK(prog->hlsl.find("Texture3D T0") != std::string::npos);
+        CHECK(prog->hlsl.find("Texture2DArray T1") != std::string::npos);
+        CHECK(prog->hlsl.find("Texture2D T9") != std::string::npos);
+        compile_hlsl_check(prog->hlsl, "PSMain", "ps_5_0");
+    }
+}
+
+static void test_ps_front_face_and_vpos() {
+    using namespace Kernel;
+    std::vector<uint32_t> code;
+    // input_ena: POS_X_FLOAT (bit 8 -> r0), FRONT_FACE (bit 12 -> r1)
+    push_exp_mrt0(code, 0, 1, 0, 1);
+    code.push_back(enc_sopp(1, 0));
+
+    uint32_t ud[16]{};
+    GcnPsConfig cfg{};
+    cfg.input_addr = (1u << 8) | (1u << 12);
+    cfg.input_ena = cfg.input_addr;
+    const GcnPsProgram* prog = gcn_get_ps_program(reinterpret_cast<uint64_t>(code.data()), cfg, ud);
+    CHECK(prog && prog->ok);
+    if (prog && prog->ok) {
+        CHECK(prog->hlsl.find("SV_IsFrontFace") != std::string::npos);
+        compile_hlsl_check(prog->hlsl, "PSMain", "ps_5_0");
+    }
+}
+
 int main() {
     test_sop2_scalar();
     test_sopk_scalar();
@@ -285,6 +402,10 @@ int main() {
     test_vs_slots_over_512();
     test_vs_mimg_and_vgpr_comp_cnt();
     test_vs_readfirstlane_and_loops();
+    test_ps_slots_and_sopk_scc();
+    test_ps_mubuf_buffer_load();
+    test_ps_tex_dims_and_16_tex();
+    test_ps_front_face_and_vpos();
     if (g_failures == 0) {
         std::printf("ALL GPU PIPELINE TESTS PASSED\n");
         return 0;

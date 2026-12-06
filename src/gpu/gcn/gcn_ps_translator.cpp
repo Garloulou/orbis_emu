@@ -1,4 +1,5 @@
 #include "gpu/gcn/gcn_ps_translator.h"
+#include "gpu/gcn/gcn_isa_hlsl.h"
 #include "gpu/gcn/gcn_vm.h"
 #include "common/log.h"
 
@@ -38,6 +39,8 @@ struct Walker {
     std::set<uint32_t> used_svec;
     std::map<uint32_t, std::map<uint32_t, int>> wl_slot; // VGPR -> (lane -> slot S[]) pour writelane/readlane
     std::vector<GcnPsTexBinding> tex;
+    std::vector<GcnTexDim> tex_dims_hint;
+    std::vector<GcnPsBufBinding> bufs;
     uint32_t num_attrs = 0;
     bool has_mrt0 = false;
     uint32_t max_mrt = 0;
@@ -192,6 +195,17 @@ struct Walker {
         return m.empty() ? std::string("false") : m;
     }
     void line(const std::string& l) { if (emit) body << "    " << l << "\n"; }
+    int register_buf(uint32_t srsrc) {
+        if (srsrc + 4 > 104) { fail = "V# PS hors limites"; return -1; }
+        GcnPsBufBinding b{};
+        for (int i = 0; i < 4; ++i) b.ts_slot[i] = cur[srsrc + i];
+        for (size_t k = 0; k < bufs.size(); ++k) {
+            if (std::memcmp(bufs[k].ts_slot, b.ts_slot, sizeof(b.ts_slot)) == 0) return static_cast<int>(k);
+        }
+        if (bufs.size() >= GCN_PS_MAX_BUFS) { fail = "plus de 8 buffers V# PS"; return -1; }
+        bufs.push_back(b);
+        return static_cast<int>(bufs.size() - 1);
+    }
 };
 
 // Lecture memoire invitee (evaluation des SMRD)
@@ -641,12 +655,15 @@ static bool walk(uint64_t pc, Walker& w) {
                 }
             } else if (((inst >> 28) & 0xFU) == 0xBU) {            // ---- SOPK
                 const uint32_t op = (inst >> 23) & 0x1FU, sdst = (inst >> 16) & 0x7FU;
-                const int32_t imm = static_cast<int16_t>(inst & 0xFFFFU);
-                if (op == 0) { if (!w.swrite(sdst, static_cast<uint32_t>(imm))) return false; }
-                else if (op == 15) { if (!w.sread_ok(sdst)) return false; if (!w.swrite(sdst, w.sval(sdst) + imm)) return false; }
-                else if (op == 16) { if (!w.sread_ok(sdst)) return false; if (!w.swrite(sdst, w.sval(sdst) * imm)) return false; }
-                else if (op >= 3 && op <= 14) { /* S_CMPK : SCC */ }
-                else { w.fail = "SOPK op " + std::to_string(op); return false; }
+                const int16_t imm = static_cast<int16_t>(inst & 0xFFFFU);
+                if (op != 0 && op != 2 && !w.sread_ok(sdst)) return false;
+                uint32_t out32 = 0;
+                bool write_dst = false;
+                if (!GcnIsa::decode_sopk_scalar(op, w.sval(sdst), imm, w.scc, out32, write_dst)) {
+                    w.fail = "SOPK op " + std::to_string(op);
+                    return false;
+                }
+                if (write_dst && !w.swrite(sdst, out32)) return false;
             } else if (((inst >> 30) & 0x3U) == 2U) {              // ---- SOP2
                 const uint32_t op = (inst >> 23) & 0x7FU, sdst = (inst >> 16) & 0x7FU;
                 const uint32_t s1 = (inst >> 8) & 0xFFU, s0 = inst & 0xFFU;
@@ -686,36 +703,9 @@ static bool walk(uint64_t pc, Walker& w) {
                 const uint64_t a64 = static_cast<uint64_t>(a) | (static_cast<uint64_t>(s0 < 104 ? w.sval(s0 + 1) : 0) << 32);
                 const uint64_t b64 = static_cast<uint64_t>(b) | (static_cast<uint64_t>(s1 < 104 ? w.sval(s1 + 1) : 0) << 32);
                 uint32_t r = 0; bool is64 = false; uint64_t r64 = 0;
-                switch (op) {
-                    case 0: r = a + b; w.scc = r < a; break;
-                    case 1: r = a - b; w.scc = b > a; break;
-                    case 2: r = a + b; break;
-                    case 3: r = a - b; break;
-                    case 4: { uint64_t s = static_cast<uint64_t>(a) + b + w.scc; r = static_cast<uint32_t>(s); w.scc = s >> 32; break; }
-                    case 5: { r = a - b - w.scc; break; }
-                    case 6: r = static_cast<uint32_t>(std::min(static_cast<int32_t>(a), static_cast<int32_t>(b))); break;
-                    case 7: r = std::min(a, b); break;
-                    case 8: r = static_cast<uint32_t>(std::max(static_cast<int32_t>(a), static_cast<int32_t>(b))); break;
-                    case 9: r = std::max(a, b); break;
-                    case 10: r = w.scc ? a : b; break;
-                    case 11: is64 = true; r64 = w.scc ? a64 : b64; break;
-                    case 14: r = a & b; w.scc = r != 0; break;
-                    case 15: is64 = true; r64 = a64 & b64; w.scc = r64 != 0; break;
-                    case 16: r = a | b; w.scc = r != 0; break;
-                    case 17: is64 = true; r64 = a64 | b64; w.scc = r64 != 0; break;
-                    case 18: r = a ^ b; w.scc = r != 0; break;
-                    case 19: is64 = true; r64 = a64 ^ b64; break;
-                    case 20: r = a & ~b; break;
-                    case 21: is64 = true; r64 = a64 & ~b64; break;
-                    case 30: r = a << (b & 31); break;
-                    case 31: is64 = true; r64 = a64 << (b & 63); break;
-                    case 32: r = a >> (b & 31); break;
-                    case 33: is64 = true; r64 = a64 >> (b & 63); break;
-                    case 34: r = static_cast<uint32_t>(static_cast<int32_t>(a) >> (b & 31)); break;
-                    case 36: r = ((1u << (a & 31)) - 1u) << (b & 31); break;
-                    case 38: r = a * b; break;
-                    case 39: { uint32_t off = b & 31, wid = (b >> 16) & 0x7F; r = wid ? ((a >> off) & ((wid >= 32) ? ~0u : ((1u << wid) - 1u))) : 0; break; }
-                    default: w.fail = "SOP2 op " + std::to_string(op); return false;
+                if (!GcnIsa::decode_sop2_scalar(op, a, b, a64, b64, w.scc, r, r64, is64)) {
+                    w.fail = "SOP2 op " + std::to_string(op);
+                    return false;
                 }
                 if (is64 ? !w.swrite64(sdst, r64) : !w.swrite(sdst, r)) return false;
             } else if (((inst >> 27) & 0x1FU) == 0x18U) {          // ---- SMRD
@@ -783,7 +773,6 @@ static bool walk(uint64_t pc, Walker& w) {
                 std::string e;
                 const std::string a = fop(s0, 0), b = fop(s1, 1), c = fop(s2, 2);
                 const std::string ia = w.vsrc(s0, 0), ib = w.vsrc(s1, 0), ic = w.vsrc(s2, 0);
-                auto F = [](const std::string& x) { return "asfloat(" + x + ")"; };
                 bool is_float = true;
                 if (op >= 256 && op < 320) {                        // VOP2 en VOP3
                     const uint32_t o2 = op - 256;
@@ -797,33 +786,9 @@ static bool walk(uint64_t pc, Walker& w) {
                     e = vop1_expr(o1, (o1 >= 0x20 && o1 <= 0x36) ? a : ia);
                     is_float = (o1 >= 0x20 && o1 <= 0x36) || o1 == 5 || o1 == 6 || o1 == 0x0B || (o1 >= 0x11 && o1 <= 0x14);
                 } else {
-                    switch (op) {
-                        case 320: case 321: e = "asuint(" + F(a) + " * " + F(b) + " + " + F(c) + ")"; break;
-                        case 331: e = "asuint(mad(" + F(a) + ", " + F(b) + ", " + F(c) + "))"; break;
-                        case 322: e = "asuint(((asint(" + ia + ") << 8) >> 8) * ((asint(" + ib + ") << 8) >> 8) + asint(" + ic + "))"; is_float = false; break;
-                        case 323: e = "((" + ia + " & 0xFFFFFFu) * (" + ib + " & 0xFFFFFFu) + " + ic + ")"; is_float = false; break;
-                        case 324: e = "asuint(gcn_cubeid(" + F(a) + ", " + F(b) + ", " + F(c) + "))"; break;
-                        case 325: e = "asuint(gcn_cubesc(" + F(a) + ", " + F(b) + ", " + F(c) + "))"; break;
-                        case 326: e = "asuint(gcn_cubetc(" + F(a) + ", " + F(b) + ", " + F(c) + "))"; break;
-                        case 327: e = "asuint(2.0f * max(abs(" + F(a) + "), max(abs(" + F(b) + "), abs(" + F(c) + "))))"; break;
-                        case 328: e = "((" + ib + " & 31u) == 0u && (" + ic + " & 31u) == 0u ? 0u : (" + ia + " >> (" + ib + " & 31u)) & (((" + ic + " & 31u) == 0u) ? 0u : ((1u << (" + ic + " & 31u)) - 1u)))"; is_float = false; break;
-                        case 329: e = "((" + ic + " & 31u) == 0u ? 0u : asuint((asint(" + ia + ") << (32u - (" + ib + " & 31u) - (" + ic + " & 31u))) >> (32u - (" + ic + " & 31u))))"; is_float = false; break;
-                        case 330: e = "((" + ia + " & " + ib + ") | (~" + ia + " & " + ic + "))"; is_float = false; break;
-                        case 334: e = "((" + ic + " & 31u) == 0u ? " + ib + " : ((" + ib + " >> (" + ic + " & 31u)) | (" + ia + " << (32u - (" + ic + " & 31u)))))"; is_float = false; break;
-                        case 337: e = "asuint(min(min(" + F(a) + ", " + F(b) + "), " + F(c) + "))"; break;
-                        case 340: e = "asuint(max(max(" + F(a) + ", " + F(b) + "), " + F(c) + "))"; break;
-                        case 343: e = "asuint(max(min(" + F(a) + ", " + F(b) + "), min(max(" + F(a) + ", " + F(b) + "), " + F(c) + ")))"; break;
-                        case 338: e = "asuint(min(min(asint(" + ia + "), asint(" + ib + ")), asint(" + ic + ")))"; is_float = false; break;
-                        case 341: e = "asuint(max(max(asint(" + ia + "), asint(" + ib + ")), asint(" + ic + ")))"; is_float = false; break;
-                        case 339: e = "min(min(" + ia + ", " + ib + "), " + ic + ")"; is_float = false; break;
-                        case 342: e = "max(max(" + ia + ", " + ib + "), " + ic + ")"; is_float = false; break;
-                        case 349: e = "((max(" + ia + ", " + ib + ") - min(" + ia + ", " + ib + ")) + " + ic + ")"; is_float = false; break; // SAD_U32
-                        case 351: e = a; break;                                   // DIV_FIXUP ~ quotient
-                        case 361: e = "(" + ia + " * " + ib + ")"; is_float = false; break;
-                        case 363: e = "asuint(asint(" + ia + ") * asint(" + ib + "))"; is_float = false; break;
-                        case 365: e = a; break;                                   // DIV_SCALE ~ identite
-                        case 367: e = "asuint(mad(" + F(a) + ", " + F(b) + ", " + F(c) + "))"; break; // DIV_FMAS
-                        default: break;
+                    e = GcnIsa::vop3_3src_hlsl(op, a, b, c, is_float);
+                    if (!e.empty() && !is_float) {
+                        e = GcnIsa::vop3_3src_hlsl(op, ia, ib, ic, is_float);
                     }
                 }
                 if (e.empty()) { w.fail = "VOP3 op " + std::to_string(op); return false; }
@@ -859,8 +824,22 @@ static bool walk(uint64_t pc, Walker& w) {
                         std::memcmp(w.tex[k].ss_slot, b.ss_slot, sizeof(b.ss_slot)) == 0 &&
                         w.tex[k].is_load == no_sampler && w.tex[k].is_array == is_array) { ti = static_cast<int>(k); break; }
                 }
-                if (ti < 0) {
-                    if (w.tex.size() >= GCN_PS_MAX_TEX) { w.fail = "plus de 8 textures"; return false; }
+                if (ti >= 0) {
+                    b.dim = w.tex[ti].dim;
+                } else {
+                    if (w.tex.size() >= GCN_PS_MAX_TEX) { w.fail = "plus de 16 textures"; return false; }
+                    if (w.vals) {
+                        const uint32_t ttype = (w.sval(srsrc + 3) >> 28) & 0xFu;
+                        if (ttype == 8u) b.dim = GcnTexDim::Tex1D;
+                        else if (ttype == 10u) b.dim = GcnTexDim::Tex3D;
+                        else if (ttype == 12u || ttype == 13u || ttype == 14u) b.dim = GcnTexDim::Tex2DArray;
+                        else if (ttype == 9u) b.dim = GcnTexDim::Tex2D;
+                        else b.dim = is_array ? GcnTexDim::Tex2DArray : GcnTexDim::Tex2D;
+                    } else if (w.tex.size() < w.tex_dims_hint.size()) {
+                        b.dim = w.tex_dims_hint[w.tex.size()];
+                    } else {
+                        b.dim = is_array ? GcnTexDim::Tex2DArray : GcnTexDim::Tex2D;
+                    }
                     w.tex.push_back(b);
                     ti = static_cast<int>(w.tex.size()) - 1;
                 }
@@ -872,55 +851,97 @@ static bool walk(uint64_t pc, Walker& w) {
                     static const char* ch = "xyzw";
                     if (is_resinfo) {
                         // IMAGE_GET_RESINFO : largeur, hauteur, profondeur/elements, nombre de mips
-                        if (is_array) {
-                            w.line("uint " + tv + "w, " + tv + "h, " + tv + "e, " + tv + "m; " + T + ".GetDimensions(asuint(" + w.vreg(vaddr) + "), " + tv + "w, " + tv + "h, " + tv + "e, " + tv + "m);");
-                        } else {
+                        if (b.dim == GcnTexDim::Tex1D) {
+                            w.line("uint " + tv + "w, " + tv + "m; " + T + ".GetDimensions(asuint(" + w.vreg(vaddr) + "), " + tv + "w, " + tv + "m);");
+                        } else if (b.dim == GcnTexDim::Tex2D) {
                             w.line("uint " + tv + "w, " + tv + "h, " + tv + "m; " + T + ".GetDimensions(asuint(" + w.vreg(vaddr) + "), " + tv + "w, " + tv + "h, " + tv + "m);");
+                        } else {
+                            w.line("uint " + tv + "w, " + tv + "h, " + tv + "e, " + tv + "m; " + T + ".GetDimensions(asuint(" + w.vreg(vaddr) + "), " + tv + "w, " + tv + "h, " + tv + "e, " + tv + "m);");
                         }
-                        const std::string vals[4] = {tv + "w", tv + "h", is_array ? (tv + "e") : std::string("1u"), tv + "m"};
+                        const std::string vals[4] = {
+                            tv + "w",
+                            (b.dim == GcnTexDim::Tex1D) ? std::string("1u") : (tv + "h"),
+                            (b.dim == GcnTexDim::Tex2DArray || b.dim == GcnTexDim::Tex3D) ? (tv + "e") : std::string("1u"),
+                            tv + "m"
+                        };
                         uint32_t o = 0;
                         for (int c = 0; c < 4; ++c) if (dmask & (1u << c)) { w.vset(vdata + o, vals[c]); ++o; }
                     } else if (is_load) {
-                        const std::string sample = is_array
-                            ? (T + ".Load(int4(asint(" + w.vreg(vaddr) + "), asint(" + w.vreg(vaddr + 1) + "), asint(" + w.vreg(vaddr + 2) + "), " +
-                               (op == 0x01 ? "asint(" + w.vreg(vaddr + 3) + ")" : std::string("0")) + "))")
-                            : (T + ".Load(int3(asint(" + w.vreg(vaddr) + "), asint(" + w.vreg(vaddr + 1) + "), " +
-                               (op == 0x01 ? "asint(" + w.vreg(vaddr + 2) + ")" : std::string("0")) + "))");
+                        std::string sample;
+                        if (b.dim == GcnTexDim::Tex1D) {
+                            sample = T + ".Load(int2(asint(" + w.vreg(vaddr) + "), " +
+                                     (op == 0x01 ? "asint(" + w.vreg(vaddr + 1) + ")" : std::string("0")) + "))";
+                        } else if (b.dim == GcnTexDim::Tex2DArray || b.dim == GcnTexDim::Tex3D) {
+                            sample = T + ".Load(int4(asint(" + w.vreg(vaddr) + "), asint(" + w.vreg(vaddr + 1) + "), asint(" + w.vreg(vaddr + 2) + "), " +
+                                     (op == 0x01 ? "asint(" + w.vreg(vaddr + 3) + ")" : std::string("0")) + "))";
+                        } else {
+                            sample = T + ".Load(int3(asint(" + w.vreg(vaddr) + "), asint(" + w.vreg(vaddr + 1) + "), " +
+                                     (op == 0x01 ? "asint(" + w.vreg(vaddr + 2) + ")" : std::string("0")) + "))";
+                        }
                         w.line("float4 " + tv + " = gcn_swz(" + sample + ", " + swz + ");");
                         uint32_t o = 0;
                         for (int c = 0; c < 4; ++c) if (dmask & (1u << c)) { w.vset(vdata + o, "asuint(" + tv + "." + ch[c] + ")"); ++o; }
                     } else {
+                        if (is_gather && (b.dim == GcnTexDim::Tex1D || b.dim == GcnTexDim::Tex3D)) {
+                            w.fail = "Gather sur 1D/3D non supporte"; return false;
+                        }
                         // Echantillonnage generique. Ordre des VGPR d'adresse (ISA SI) :
-                        // [offset] [biais] [z de comparaison] [derivees] s t [slice] [lod | clamp]
-                        const uint32_t grp = op & 0x1F;             // variante dans le groupe SAMPLE / GATHER4
-                        const bool has_o = (grp & 0x10) != 0;       // _O
-                        const bool has_c = (grp & 0x08) != 0;       // _C
-                        const uint32_t kind = grp & 0x7;            // 0 -,1 CL,2 D,3 D_CL,4 L,5 B,6 B_CL,7 LZ
+                        // [offset] [biais] [z de comparaison] [derivees] s [t] [r/slice] [lod | clamp]
+                        const uint32_t grp = op & 0x1F;
+                        const bool has_o = (grp & 0x10) != 0;
+                        const bool has_c = (grp & 0x08) != 0;
+                        const uint32_t kind = grp & 0x7;
                         uint32_t a = vaddr;
-                        std::string off_expr, bias_expr, ref_expr, ddx, ddy, lod_expr, slice_expr;
+                        std::string off_expr, bias_expr, ref_expr, ddx, ddy, lod_expr;
                         if (has_o) off_expr = w.vreg(a++);
                         if (kind == 5 || kind == 6) bias_expr = fr(a++ - vaddr);
                         if (has_c) ref_expr = fr(a++ - vaddr);
                         if (kind == 2 || kind == 3) {
-                            const std::string d0 = fr(a - vaddr), d1 = fr(a + 1 - vaddr), d2 = fr(a + 2 - vaddr), d3 = fr(a + 3 - vaddr);
-                            ddx = "float2(" + d0 + ", " + d1 + ")"; ddy = "float2(" + d2 + ", " + d3 + ")";
-                            a += 4;
-                        }
-                        std::string uv = "float2(" + fr(a - vaddr) + ", " + fr(a + 1 - vaddr) + ")";
-                        a += 2;
-                        if (is_array) slice_expr = "round(" + fr(a++ - vaddr) + ")";
-                        if (kind == 4) lod_expr = fr(a - vaddr);
-                        if (has_o) {
-                            // Offset texel signe (6 bits par axe) : converti en UV (les offsets HLSL doivent etre constants)
-                            if (is_array) {
-                                w.line("uint " + tv + "w, " + tv + "h, " + tv + "e; " + T + ".GetDimensions(" + tv + "w, " + tv + "h, " + tv + "e);");
+                            if (b.dim == GcnTexDim::Tex1D) {
+                                ddx = fr(a - vaddr); ddy = fr(a + 1 - vaddr); a += 2;
+                            } else if (b.dim == GcnTexDim::Tex3D) {
+                                ddx = "float3(" + fr(a - vaddr) + ", " + fr(a + 1 - vaddr) + ", " + fr(a + 2 - vaddr) + ")";
+                                ddy = "float3(" + fr(a + 3 - vaddr) + ", " + fr(a + 4 - vaddr) + ", " + fr(a + 5 - vaddr) + ")";
+                                a += 6;
                             } else {
-                                w.line("uint " + tv + "w, " + tv + "h; " + T + ".GetDimensions(" + tv + "w, " + tv + "h);");
+                                ddx = "float2(" + fr(a - vaddr) + ", " + fr(a + 1 - vaddr) + ")";
+                                ddy = "float2(" + fr(a + 2 - vaddr) + ", " + fr(a + 3 - vaddr) + ")";
+                                a += 4;
                             }
-                            w.line("float2 " + tv + "o = float2(float(asint(" + off_expr + " << 26) >> 26), float(asint(" + off_expr + " << 18) >> 26)) / float2(max(" + tv + "w, 1u), max(" + tv + "h, 1u));");
-                            uv = "(" + uv + " + " + tv + "o)";
                         }
-                        if (is_array) uv = "float3(" + uv + ", " + slice_expr + ")";
+                        std::string uv;
+                        if (b.dim == GcnTexDim::Tex1D) {
+                            uv = fr(a++ - vaddr);
+                            if (has_o) {
+                                w.line("uint " + tv + "w; " + T + ".GetDimensions(" + tv + "w);");
+                                w.line("float " + tv + "o = float(asint(" + off_expr + " << 26) >> 26) / float(max(" + tv + "w, 1u));");
+                                uv = "(" + uv + " + " + tv + "o)";
+                            }
+                        } else if (b.dim == GcnTexDim::Tex3D) {
+                            uv = "float3(" + fr(a - vaddr) + ", " + fr(a + 1 - vaddr) + ", " + fr(a + 2 - vaddr) + ")";
+                            a += 3;
+                            if (has_o) {
+                                w.line("uint " + tv + "w, " + tv + "h, " + tv + "d; " + T + ".GetDimensions(" + tv + "w, " + tv + "h, " + tv + "d);");
+                                w.line("float3 " + tv + "o = float3(float(asint(" + off_expr + " << 26) >> 26), float(asint(" + off_expr + " << 18) >> 26), float(asint(" + off_expr + " << 10) >> 26)) / float3(max(" + tv + "w, 1u), max(" + tv + "h, 1u), max(" + tv + "d, 1u));");
+                                uv = "(" + uv + " + " + tv + "o)";
+                            }
+                        } else {
+                            uv = "float2(" + fr(a - vaddr) + ", " + fr(a + 1 - vaddr) + ")";
+                            a += 2;
+                            std::string slice_expr;
+                            if (b.dim == GcnTexDim::Tex2DArray) slice_expr = "round(" + fr(a++ - vaddr) + ")";
+                            if (has_o) {
+                                if (b.dim == GcnTexDim::Tex2DArray) {
+                                    w.line("uint " + tv + "w, " + tv + "h, " + tv + "e; " + T + ".GetDimensions(" + tv + "w, " + tv + "h, " + tv + "e);");
+                                } else {
+                                    w.line("uint " + tv + "w, " + tv + "h; " + T + ".GetDimensions(" + tv + "w, " + tv + "h);");
+                                }
+                                w.line("float2 " + tv + "o = float2(float(asint(" + off_expr + " << 26) >> 26), float(asint(" + off_expr + " << 18) >> 26)) / float2(max(" + tv + "w, 1u), max(" + tv + "h, 1u));");
+                                uv = "(" + uv + " + " + tv + "o)";
+                            }
+                            if (b.dim == GcnTexDim::Tex2DArray) uv = "float3(" + uv + ", " + slice_expr + ")";
+                        }
+                        if (kind == 4) lod_expr = fr(a - vaddr);
                         std::string sample;
                         if (is_gather) {
                             int comp = 0;
@@ -1003,8 +1024,71 @@ static bool walk(uint64_t pc, Walker& w) {
                     }
                     if (target == 0) w.has_mrt0 = true;
                 }
-            } else if (enc6 == 0x38U || enc6 == 0x3AU || enc6 == 0x36U) { // MUBUF / MTBUF / DS
-                w.fail = (enc6 == 0x36U) ? "LDS (DS)" : "lecture/ecriture buffer vectorielle";
+            } else if (enc6 == 0x38U || enc6 == 0x3AU) {          // ---- MUBUF / MTBUF
+                len = 2;
+                const uint32_t offset = inst & 0xFFFU;
+                const bool offen = (inst >> 12) & 1U;
+                const bool idxen = (inst >> 13) & 1U;
+                const uint32_t vaddr = inst1 & 0xFFU;
+                const uint32_t vdata = (inst1 >> 8) & 0xFFU;
+                const uint32_t srsrc = ((inst1 >> 16) & 0x1FU) << 2;
+                const uint32_t soff = (inst1 >> 24) & 0xFFU;
+
+                const uint32_t op = (enc6 == 0x3AU) ? ((inst >> 16) & 0x7U) : ((inst >> 18) & 0x7FU);
+                bool is_store = false;
+                uint32_t count = 4;
+                bool raw_dword = false;
+                uint32_t fixed_dfmt = 0, fixed_nfmt = 0;
+                bool has_fixed_fmt = false;
+                if (enc6 == 0x3AU) {
+                    if (op <= 3) count = op + 1;
+                    else if (op >= 4 && op <= 7) { count = op - 3; is_store = true; }
+                    else count = 4;
+                } else {
+                    if (op <= 3) count = op + 1;
+                    else if (op >= 4 && op <= 7) { count = op - 3; is_store = true; }
+                    else if (op >= 8 && op <= 11) {
+                        count = 1; has_fixed_fmt = true;
+                        fixed_dfmt = (op <= 9) ? 1u : 2u;
+                        fixed_nfmt = (op == 8 || op == 10) ? 4u : 5u;
+                    } else if (op >= 12 && op <= 15) { count = op - 11; raw_dword = true; }
+                    else if (op >= 28 && op <= 31) { count = op - 27; is_store = true; }
+                    else { w.fail = "MUBUF op " + std::to_string(op); return false; }
+                }
+                if (is_store) { w.fail = "MUBUF/MTBUF store en PS"; return false; }
+
+                const int bidx = w.register_buf(srsrc);
+                if (bidx < 0) return false;
+                if (w.emit) {
+                    const std::string vindex = idxen ? w.vreg(vaddr) : "0u";
+                    const std::string voff   = offen ? w.vreg((vaddr + (idxen ? 1u : 0u)) & 0xFFU) : "0u";
+                    const std::string s_off  = w.vsrc(soff, 0);
+                    const std::string stride_e = "((" + w.vsrc(srsrc + 1, 0) + " >> 16) & 0x3FFFu)";
+                    const std::string nrec_e   = w.vsrc(srsrc + 2, 0);
+                    const std::string addr_e   = "(" + vindex + " * " + stride_e + " + " + std::to_string(offset) + "u + " + voff + " + " + s_off + ")";
+                    std::string dfmt_e, nfmt_e;
+                    if (enc6 == 0x3AU) {
+                        dfmt_e = std::to_string((inst >> 19) & 0xFU) + "u";
+                        nfmt_e = std::to_string((inst >> 23) & 0x7U) + "u";
+                    } else if (has_fixed_fmt) {
+                        dfmt_e = std::to_string(fixed_dfmt) + "u";
+                        nfmt_e = std::to_string(fixed_nfmt) + "u";
+                    } else if (raw_dword) {
+                        dfmt_e = "14u"; nfmt_e = "7u";
+                    } else {
+                        const std::string r3 = w.vsrc(srsrc + 3, 0);
+                        dfmt_e = "((" + r3 + " >> 15) & 0xFu)";
+                        nfmt_e = "((" + r3 + " >> 12) & 0x7u)";
+                    }
+                    const std::string tmp = "pb" + std::to_string(step);
+                    w.line("uint4 " + tmp + " = gcn_tbuf_load(PB" + std::to_string(bidx) + ", " + vindex + ", " + nrec_e + ", " + addr_e + ", " + dfmt_e + ", " + nfmt_e + ", " + std::to_string(count) + "u);");
+                    static const char* comps[4] = {".x", ".y", ".z", ".w"};
+                    for (uint32_t c = 0; c < count && c < 4; ++c) {
+                        w.vset((vdata + c) & 0xFFU, tmp + comps[c]);
+                    }
+                }
+            } else if (enc6 == 0x36U) {                            // ---- DS
+                w.fail = "LDS (DS)";
                 return false;
             } else {
                 w.fail = "encodage inconnu 0x" + std::to_string(enc6);
@@ -1038,16 +1122,21 @@ const GcnPsProgram* gcn_get_ps_program(uint64_t pc, const GcnPsConfig& cfg, cons
     const uint64_t h = code_hash(pc);
     // Decisions des branches scalaires (uniformes) pour ces user data
     std::vector<uint8_t> dec;
+    std::vector<GcnTexDim> dims;
     {
         std::vector<uint32_t> tmp(user_data, user_data + 16);
         Walker ew;
         ew.vals = &tmp;
         ew.dec_out = &dec;
         walk(pc, ew);
+        for (const auto& t : ew.tex) dims.push_back(t.dim);
     }
     uint64_t dh = 0x84222325CBF29CE4ULL;
     for (uint8_t d : dec) dh = (dh ^ d) * 1099511628211ULL;
-    const uint64_t key = h ^ (dec.empty() ? 0 : dh) ^ (static_cast<uint64_t>(cfg.input_addr) * 0x9E3779B97F4A7C15ULL) ^
+    for (GcnTexDim td : dims) dh = (dh ^ static_cast<uint8_t>(td)) * 1099511628211ULL;
+    const uint64_t key = h ^ (dec.empty() && dims.empty() ? 0 : dh) ^
+                         (static_cast<uint64_t>(cfg.input_addr) * 0x9E3779B97F4A7C15ULL) ^
+                         (static_cast<uint64_t>(cfg.input_ena) * 0xBF58476D1CE4E5B9ULL) ^
                          (static_cast<uint64_t>(cfg.col_format & 0xF) << 52) ^ (static_cast<uint64_t>(cfg.flat_mask) << 40);
     std::lock_guard<std::mutex> lk(g_prog_mutex);
     auto it = g_progs.find(key);
@@ -1061,6 +1150,7 @@ const GcnPsProgram* gcn_get_ps_program(uint64_t pc, const GcnPsConfig& cfg, cons
     w.emit = true;
     w.cfg = cfg;
     w.dec_in = &dec;
+    w.tex_dims_hint = dims;
     GcnPsProgram prog;
     prog.key = key;
     prog.branch_dec = dec;
@@ -1073,10 +1163,17 @@ const GcnPsProgram* gcn_get_ps_program(uint64_t pc, const GcnPsConfig& cfg, cons
     } else {
         std::ostringstream s;
         s << "// PS GCN traduit @0x" << std::hex << pc << " hash=0x" << h << std::dec << "\n";
-        s << "cbuffer GcnCB : register(b0) { uint4 S[" << (GCN_PS_MAX_SLOTS / 4) << "]; uint4 SWZ[2]; };\n";
+        s << "cbuffer GcnCB : register(b0) { uint4 S[" << (GCN_PS_MAX_SLOTS / 4) << "]; uint4 SWZ[" << ((GCN_PS_MAX_TEX + 3) / 4) << "]; };\n";
         for (size_t k = 0; k < w.tex.size(); ++k) {
-            s << (w.tex[k].is_array ? "Texture2DArray T" : "Texture2D T") << k << " : register(t" << k << ");\n";
+            const char* ttype = "Texture2D";
+            if (w.tex[k].dim == GcnTexDim::Tex1D) ttype = "Texture1D";
+            else if (w.tex[k].dim == GcnTexDim::Tex2DArray) ttype = "Texture2DArray";
+            else if (w.tex[k].dim == GcnTexDim::Tex3D) ttype = "Texture3D";
+            s << ttype << " T" << k << " : register(t" << k << ");\n";
             s << "SamplerState SS" << k << " : register(s" << k << ");\n";
+        }
+        for (size_t k = 0; k < w.bufs.size(); ++k) {
+            s << "ByteAddressBuffer PB" << k << " : register(t" << (16 + k) << ");\n";
         }
         s << "struct PSIn {\n    float4 pos : SV_Position;\n";
         for (uint32_t a = 0; a < GCN_PS_MAX_ATTRS; ++a) {
@@ -1093,21 +1190,11 @@ const GcnPsProgram* gcn_get_ps_program(uint64_t pc, const GcnPsConfig& cfg, cons
              "  else if (f == 0.0f) r = r || ((m & ((v >> 31) != 0u ? 32u : 64u)) != 0u);\n"
              "  else r = r || ((m & (f < 0 ? 8u : 256u)) != 0u);\n"
              "  return r; }\n";
-        s << "float gcn_cubeid(float x, float y, float z) {\n"
-             "  float ax = abs(x), ay = abs(y), az = abs(z);\n"
-             "  if (az >= ax && az >= ay) return z < 0.0f ? 5.0f : 4.0f;\n"
-             "  if (ay >= ax) return y < 0.0f ? 3.0f : 2.0f;\n"
-             "  return x < 0.0f ? 1.0f : 0.0f; }\n";
-        s << "float gcn_cubesc(float x, float y, float z) {\n"
-             "  float ax = abs(x), ay = abs(y), az = abs(z);\n"
-             "  if (az >= ax && az >= ay) return z < 0.0f ? -x : x;\n"
-             "  if (ay >= ax) return x;\n"
-             "  return x < 0.0f ? z : -z; }\n";
-        s << "float gcn_cubetc(float x, float y, float z) {\n"
-             "  float ax = abs(x), ay = abs(y), az = abs(z);\n"
-             "  if (az >= ax && az >= ay) return -y;\n"
-             "  if (ay >= ax) return y < 0.0f ? -z : z;\n"
-             "  return -y; }\n";
+        s << GcnIsa::cube_hlsl_helpers();
+        if (!w.bufs.empty()) s << GcnIsa::tbuf_load_hlsl_helper();
+        const uint32_t ps_in_mask = cfg.input_addr | cfg.input_ena;
+        const bool need_front_face = ((ps_in_mask & (1u << 12)) != 0u);
+        const char* ff_param = need_front_face ? ", bool front_face : SV_IsFrontFace" : "";
         const bool multi_out = w.has_mrtz || w.max_mrt > 0;
         if (multi_out) {
             s << "struct PSOut {\n";
@@ -1115,9 +1202,9 @@ const GcnPsProgram* gcn_get_ps_program(uint64_t pc, const GcnPsConfig& cfg, cons
                 s << "    float4 c" << m << " : SV_Target" << m << ";\n";
             }
             if (w.has_mrtz) s << "    float z : SV_Depth;\n";
-            s << "};\nPSOut PSMain(PSIn IN) {\n";
+            s << "};\nPSOut PSMain(PSIn IN" << ff_param << ") {\n";
         } else {
-            s << "float4 PSMain(PSIn IN) : SV_Target {\n";
+            s << "float4 PSMain(PSIn IN" << ff_param << ") : SV_Target {\n";
         }
         for (uint32_t v : w.used_vgpr) s << "    uint r" << v << " = 0u;\n";
         for (uint32_t m : w.used_mask) s << "    bool m" << m << " = false;\n";
@@ -1127,19 +1214,17 @@ const GcnPsProgram* gcn_get_ps_program(uint64_t pc, const GcnPsConfig& cfg, cons
             s << "    float4 mrt" << m << " = float4(0.0f, 0.0f, 0.0f, 1.0f);\n";
         }
         s << "    bool xp = false;\n    float oz = IN.pos.z;\n";
-        // VGPR d'entree (SPI_PS_INPUT_ADDR) : barycentriques (inutiles : on lit les attributs
-        // interpoles par le materiel) puis position ecran
+        // VGPR d'entree (SPI_PS_INPUT_ADDR / SPI_PS_INPUT_ENA) : barycentriques puis position ecran / face
         {
             uint32_t vg = 0;
             static const uint32_t sizes[16] = {2, 2, 2, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1};
-            const uint32_t addr = cfg.input_addr;
             for (uint32_t bit = 0; bit < 16; ++bit) {
-                if (!((addr >> bit) & 1u)) continue;
+                if (!((ps_in_mask >> bit) & 1u)) continue;
                 const char* comp = nullptr;
                 if (bit == 8) comp = "IN.pos.x"; else if (bit == 9) comp = "IN.pos.y";
                 else if (bit == 10) comp = "IN.pos.z"; else if (bit == 11) comp = "IN.pos.w";
                 if (comp && w.used_vgpr.count(vg)) s << "    r" << vg << " = asuint(" << comp << ");\n";
-                if (bit == 12 && w.used_vgpr.count(vg)) s << "    r" << vg << " = 1u;\n"; // FRONT_FACE
+                if (bit == 12 && w.used_vgpr.count(vg)) s << "    r" << vg << " = (front_face ? 1u : 0u);\n";
                 vg += sizes[bit];
             }
         }
@@ -1159,6 +1244,7 @@ const GcnPsProgram* gcn_get_ps_program(uint64_t pc, const GcnPsConfig& cfg, cons
         prog.num_slots = w.nslots;
         prog.num_attrs = w.num_attrs;
         prog.tex = w.tex;
+        prog.bufs = w.bufs;
     }
     if (!prog.ok) {
         OrbisLog::log_unimplemented("GCN_INST", prog.fail_reason.c_str(), "GCN PS translation failed");

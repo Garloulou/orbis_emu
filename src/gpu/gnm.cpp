@@ -2122,7 +2122,8 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
         const uint64_t ps_pc = (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_HI_PS] & 0xFFU) << 40) |
                                (static_cast<uint64_t>(m_state.sh_regs[SH_SPI_SHADER_PGM_LO_PS]) << 8);
         GcnPsConfig cfg;
-        cfg.input_addr = m_state.context_regs[0x1B4] ? m_state.context_regs[0x1B4] : m_state.context_regs[0x1B3];
+        cfg.input_ena = m_state.context_regs[0x1B3];
+        cfg.input_addr = m_state.context_regs[0x1B4] ? m_state.context_regs[0x1B4] : cfg.input_ena;
         cfg.col_format = m_state.context_regs[0x1C5] & 0xFu;
         uint32_t attr_src[GCN_PS_MAX_ATTRS];
         for (uint32_t n = 0; n < GCN_PS_MAX_ATTRS; ++n) {
@@ -2136,7 +2137,8 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
         auto pt0 = std::chrono::steady_clock::now();
         const GcnPsProgram* prog = (ps_pc != 0 && gcn_is_valid_ptr(ps_pc, 8)) ? gcn_get_ps_program(ps_pc, cfg, ud) : nullptr;
         g_gnm_prof.ps_us += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - pt0).count());
-        if (prog && prog->ok && gcn_ps_eval_scalars(*prog, ps_pc, ud, s_slots)) {
+        if (prog && prog->ok && prog->tex.size() <= 8 && prog->bufs.empty() &&
+            gcn_ps_eval_scalars(*prog, ps_pc, ud, s_slots)) {
             ++g_gnm_prof.ps_ok;
             GcnDrawParams gp;
             gp.prog = prog;

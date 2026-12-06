@@ -67,7 +67,7 @@ constexpr UINT     kCpuSrvHeap       = 65536;
 constexpr UINT     kCpuSamplerHeap   = 1024;
 constexpr UINT     kRtvHeap          = 4096;
 constexpr UINT     kDsvHeap          = 4096;
-constexpr UINT     kTableSize        = 8;             // t0..t7 / s0..s7 (GCN_PS_MAX_TEX)
+constexpr UINT     kTableSize        = 16;            // t0..t15 / s0..s15 (GCN_PS_MAX_TEX)
 constexpr uint32_t kMaxMrts          = 8;             // PS4 CB_COLOR0..CB_COLOR7
 constexpr UINT     kInvalid          = 0xFFFFFFFFu;
 static_assert(GCN_PS_MAX_TEX <= kTableSize, "table de descripteurs trop petite");
@@ -2138,7 +2138,8 @@ bool D3D12Backend::draw_gcn(const GcnVertex* verts, uint32_t vert_count, const G
 bool D3D12Backend::draw_gcn_indexed(const GcnVertex* verts, uint32_t vert_count,
                                     const uint32_t* indices, uint32_t index_count, const GcnDrawParams& p) {
     std::lock_guard<std::mutex> lock(m_mtx);
-    if (!m_initialized.load(std::memory_order_relaxed) || !m_impl || !verts || vert_count < 3 || !p.prog || !p.prog->ok) return false;
+    if (!m_initialized.load(std::memory_order_relaxed) || !m_impl || !verts || vert_count < 3 ||
+        !p.prog || !p.prog->ok || !p.prog->bufs.empty() || p.num_tex > 8) return false;
     Impl& I = *m_impl;
 
     // VS passe-plat GCN (initialisation paresseuse)
@@ -2199,8 +2200,8 @@ bool D3D12Backend::draw_gcn_indexed(const GcnVertex* verts, uint32_t vert_count,
     Tex12* srvs[kTableSize] = {};
     UINT samps[kTableSize];
     for (UINT i = 0; i < kTableSize; ++i) samps[i] = I.samp_clamp;
-    uint32_t swz[8] = {};
-    for (uint32_t t = 0; t < p.num_tex && t < GCN_PS_MAX_TEX; ++t) {
+    uint32_t swz[GCN_PS_MAX_TEX] = {};
+    for (uint32_t t = 0; t < p.num_tex && t < 8u; ++t) {
         bool is_rt = false, is_bc4 = false;
         srvs[t] = I.resolve_tsharp(p.tsharp[t], nullptr, &is_rt, &is_bc4, true);
         {
@@ -2235,7 +2236,7 @@ bool D3D12Backend::draw_gcn_indexed(const GcnVertex* verts, uint32_t vert_count,
     }
 
     // Constantes (slots scalaires + swizzles)
-    constexpr UINT kCbBytes = (GCN_PS_MAX_SLOTS / 4 + 2) * 16;
+    constexpr UINT kCbBytes = (GCN_PS_MAX_SLOTS / 4 + 4) * 16;
     uint8_t cb[kCbBytes];
     std::memset(cb, 0, sizeof(cb));
     std::memcpy(cb, p.slots, std::min<uint32_t>(p.num_slots, GCN_PS_MAX_SLOTS) * 4u);
@@ -2281,7 +2282,7 @@ bool D3D12Backend::draw_gcn_gpu_vs(const uint32_t* indices, uint32_t index_count
                                    const uint32_t vs_bufs[8][4], uint32_t num_vs_bufs, const GcnDrawParams& p) {
     std::lock_guard<std::mutex> lock(m_mtx);
     if (!m_initialized.load(std::memory_order_relaxed) || !m_impl || index_count < 3 ||
-        !vs_prog || !vs_prog->ok || !vs_prog->tex.empty() || !p.prog || !p.prog->ok) return false;
+        !vs_prog || !vs_prog->ok || !vs_prog->tex.empty() || !p.prog || !p.prog->ok || !p.prog->bufs.empty() || p.num_tex > 8) return false;
     Impl& I = *m_impl;
 
     auto vit = I.gcn_vs_cache.find(vs_prog->key);
@@ -2339,8 +2340,8 @@ bool D3D12Backend::draw_gcn_gpu_vs(const uint32_t* indices, uint32_t index_count
     Tex12* srvs[kTableSize] = {};
     UINT samps[kTableSize];
     for (UINT i = 0; i < kTableSize; ++i) samps[i] = I.samp_clamp;
-    uint32_t swz[8] = {};
-    for (uint32_t t = 0; t < p.num_tex && t < GCN_PS_MAX_TEX; ++t) {
+    uint32_t swz[GCN_PS_MAX_TEX] = {};
+    for (uint32_t t = 0; t < p.num_tex && t < 8u; ++t) {
         bool is_rt = false, is_bc4 = false;
         srvs[t] = I.resolve_tsharp(p.tsharp[t], nullptr, &is_rt, &is_bc4, true);
         const uint32_t df = (p.tsharp[t][1] >> 20) & 0x3Fu;
@@ -2371,7 +2372,7 @@ bool D3D12Backend::draw_gcn_gpu_vs(const uint32_t* indices, uint32_t index_count
         samps[t] = (sit->second != kInvalid) ? sit->second : I.samp_clamp;
     }
 
-    constexpr UINT kPsCbBytes = (GCN_PS_MAX_SLOTS / 4 + 2) * 16;
+    constexpr UINT kPsCbBytes = (GCN_PS_MAX_SLOTS / 4 + 4) * 16;
     uint8_t ps_cb[kPsCbBytes];
     std::memset(ps_cb, 0, sizeof(ps_cb));
     std::memcpy(ps_cb, p.slots, std::min<uint32_t>(p.num_slots, GCN_PS_MAX_SLOTS) * 4u);
