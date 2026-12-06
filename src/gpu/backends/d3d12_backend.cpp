@@ -2281,7 +2281,7 @@ bool D3D12Backend::draw_gcn_gpu_vs(const uint32_t* indices, uint32_t index_count
                                    const uint32_t vs_bufs[8][4], uint32_t num_vs_bufs, const GcnDrawParams& p) {
     std::lock_guard<std::mutex> lock(m_mtx);
     if (!m_initialized.load(std::memory_order_relaxed) || !m_impl || index_count < 3 ||
-        !vs_prog || !vs_prog->ok || !p.prog || !p.prog->ok) return false;
+        !vs_prog || !vs_prog->ok || !vs_prog->tex.empty() || !p.prog || !p.prog->ok) return false;
     Impl& I = *m_impl;
 
     auto vit = I.gcn_vs_cache.find(vs_prog->key);

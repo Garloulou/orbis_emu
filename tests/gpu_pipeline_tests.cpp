@@ -1,9 +1,11 @@
 #include "gpu/gcn/gcn_isa_hlsl.h"
+#include "gpu/gcn/gcn_vs_translator.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 #include <d3dcompiler.h>
 
 static int g_failures = 0;
@@ -128,10 +130,161 @@ static void test_vop3_3src_and_tbuf() {
     if (err) err->Release();
 }
 
+static void compile_hlsl_check(const std::string& hlsl, const char* entry, const char* target) {
+    ID3DBlob* blob = nullptr;
+    ID3DBlob* err = nullptr;
+    HRESULT hr = D3DCompile(hlsl.data(), hlsl.size(), nullptr, nullptr, nullptr, entry, target, 0, 0, &blob, &err);
+    if (FAILED(hr)) {
+        std::fprintf(stderr, "D3DCompile (%s) err: %s\n", target, err ? static_cast<const char*>(err->GetBufferPointer()) : "unknown");
+    }
+    CHECK(SUCCEEDED(hr));
+    if (blob) blob->Release();
+    if (err) err->Release();
+}
+
+static uint32_t enc_sop1(uint32_t op, uint32_t sd, uint32_t s0) {
+    return 0xBE800000u | ((sd & 0x7Fu) << 16) | ((op & 0xFFu) << 8) | (s0 & 0xFFu);
+}
+static uint32_t enc_sop2(uint32_t op, uint32_t sd, uint32_t s1, uint32_t s0) {
+    return 0x80000000u | ((op & 0x7Fu) << 23) | ((sd & 0x7Fu) << 16) | ((s1 & 0xFFu) << 8) | (s0 & 0xFFu);
+}
+static uint32_t enc_sopk(uint32_t op, uint32_t sd, int16_t simm) {
+    return 0xB0000000u | ((op & 0x1Fu) << 23) | ((sd & 0x7Fu) << 16) | (static_cast<uint16_t>(simm));
+}
+static uint32_t enc_sopp(uint32_t op, int16_t simm) {
+    return 0xBF800000u | ((op & 0x7Fu) << 16) | (static_cast<uint16_t>(simm));
+}
+static uint32_t enc_vop1(uint32_t op, uint32_t vd, uint32_t s0) {
+    return (0x3Fu << 25) | ((vd & 0xFFu) << 17) | ((op & 0xFFu) << 9) | (s0 & 0x1FFu);
+}
+static uint32_t enc_vopc(uint32_t op, uint32_t vs1, uint32_t s0) {
+    return (0x3Eu << 25) | ((op & 0xFFu) << 17) | ((vs1 & 0xFFu) << 9) | (s0 & 0x1FFu);
+}
+static void push_vop3(std::vector<uint32_t>& code, uint32_t op, uint32_t vd, uint32_t s0, uint32_t s1, uint32_t s2) {
+    code.push_back((0x34u << 26) | ((op & 0x1FFu) << 17) | (vd & 0xFFu));
+    code.push_back((s0 & 0x1FFu) | ((s1 & 0x1FFu) << 9) | ((s2 & 0x1FFu) << 18));
+}
+static void push_exp_pos0(std::vector<uint32_t>& code, uint32_t v0, uint32_t v1, uint32_t v2, uint32_t v3) {
+    code.push_back((0x3Eu << 26) | (12u << 4) | 0xFu);
+    code.push_back((v0 & 0xFFu) | ((v1 & 0xFFu) << 8) | ((v2 & 0xFFu) << 16) | ((v3 & 0xFFu) << 24));
+}
+
+static void test_vs_vop3_sop2_sopk() {
+    using namespace Kernel;
+    std::vector<uint32_t> code;
+    // s16 = 10 - 15 (S_SUB_U32 op=1) -> 0xFFFFFFFB
+    code.push_back(enc_sop2(1, 16, 128 + 15, 128 + 10));
+    // s17 = 6 * 7 (S_MUL_I32 op=38) -> 42
+    code.push_back(enc_sop2(38, 17, 128 + 7, 128 + 6));
+    // s18:19 = s0:1 | s2:3 (S_OR_B64 op=17) -> upper dword ORed
+    code.push_back(enc_sop2(17, 18, 2, 0));
+    // s20 = 100; s20 += -25 (S_ADDK_I32 op=15); s20 *= 3 (S_MULK_I32 op=16) -> 225
+    code.push_back(enc_sopk(0, 20, 100));
+    code.push_back(enc_sopk(15, 20, -25));
+    code.push_back(enc_sopk(16, 20, 3));
+    // V_MAD_F32 (321), V_FMA_F32 (331), V_BFE_U32 (328)
+    push_vop3(code, 321, 4, 256, 242, 240); // v4 = v0 * 1.0 + 0.5
+    push_vop3(code, 331, 5, 256 + 4, 242, 242);
+    push_vop3(code, 328, 6, 256, 128, 128 + 4);
+    push_exp_pos0(code, 4, 5, 6, 4);
+    code.push_back(enc_sopp(1, 0)); // S_ENDPGM
+
+    uint32_t ud[16]{};
+    ud[0] = 0x1u; ud[1] = 0x80u;
+    ud[2] = 0x2u; ud[3] = 0x40u;
+
+    GcnVsConfig cfg{};
+    const GcnVsProgram* prog = gcn_get_vs_program(reinterpret_cast<uint64_t>(code.data()), cfg, ud);
+    CHECK(prog && prog->ok);
+    if (prog && prog->ok) {
+        std::vector<uint32_t> slots;
+        CHECK(gcn_vs_eval_scalars(*prog, reinterpret_cast<uint64_t>(code.data()), ud, slots));
+        bool found_sub = false, found_mul = false, found_or_hi = false, found_mulk = false;
+        for (uint32_t v : slots) {
+            if (v == 0xFFFFFFFBu) found_sub = true;
+            if (v == 42u) found_mul = true;
+            if (v == 0xC0u) found_or_hi = true;
+            if (v == 225u) found_mulk = true;
+        }
+        CHECK(found_sub && found_mul && found_or_hi && found_mulk);
+        CHECK(prog->hlsl.find("mad(") != std::string::npos);
+        compile_hlsl_check(prog->hlsl, "VSMain", "vs_5_0");
+    }
+}
+
+static void test_vs_slots_over_512() {
+    using namespace Kernel;
+    std::vector<uint32_t> code;
+    for (int i = 0; i < 530; ++i) {
+        code.push_back(enc_sopk(15, 16, 1)); // S_ADDK_I32 s16, 1
+    }
+    push_exp_pos0(code, 0, 0, 0, 0);
+    code.push_back(enc_sopp(1, 0));
+    uint32_t ud[16]{};
+    GcnVsConfig cfg{};
+    const GcnVsProgram* prog = gcn_get_vs_program(reinterpret_cast<uint64_t>(code.data()), cfg, ud);
+    CHECK(prog && prog->ok);
+    if (prog && prog->ok) {
+        CHECK(prog->hlsl.find("uint4 S[1024]") != std::string::npos);
+        compile_hlsl_check(prog->hlsl, "VSMain", "vs_5_0");
+    }
+}
+
+static void test_vs_mimg_and_vgpr_comp_cnt() {
+    using namespace Kernel;
+    std::vector<uint32_t> code;
+    // MIMG IMAGE_SAMPLE_L (op=0x24): enc6=0x3C, vaddr=v4, vdata=v8, srsrc=s0 (0), ssamp=s8 (2)
+    code.push_back((0x3Cu << 26) | (0x24u << 18) | (0xFu << 8));
+    code.push_back(4u | (8u << 8) | (0u << 16) | (2u << 21));
+    push_exp_pos0(code, 8, 9, 10, 11);
+    code.push_back(enc_sopp(1, 0));
+
+    uint32_t ud[16]{};
+    ud[0] = 0x1000u; ud[1] = 0x100u; ud[2] = 0x3FFu;
+    GcnVsConfig cfg{};
+    cfg.vgpr_comp_cnt = 2;
+    const GcnVsProgram* prog = gcn_get_vs_program(reinterpret_cast<uint64_t>(code.data()), cfg, ud);
+    CHECK(prog && prog->ok);
+    if (prog && prog->ok) {
+        CHECK(prog->tex.size() == 1);
+        compile_hlsl_check(prog->hlsl, "VSMain", "vs_5_0");
+    }
+}
+
+static void test_vs_readfirstlane_and_loops() {
+    using namespace Kernel;
+    std::vector<uint32_t> code;
+    // S_GETPC_B64 (SOP1 op=31) -> s20:21
+    code.push_back(enc_sop1(31, 20, 0));
+    // V_READFIRSTLANE_B32 (VOP1 op=2) s22, v0
+    code.push_back(enc_vop1(2, 22, 256 + 0));
+    // MUBUF BUFFER_LOAD_UBYTE (enc6=0x38, op=8) v7, v0, s[0..3], 0 idxen
+    code.push_back((0x38u << 26) | (8u << 18) | (1u << 13));
+    code.push_back(0u | (7u << 8) | (0u << 16) | (128u << 24));
+    // Simple structured loop: s_mov exec, ...; header: v_cmp_gt_i32 vcc, 4, v0; s_cbranch_execnz -2
+    code.push_back(enc_vopc(0x84u, 0, 128 + 4)); // V_CMP_GT_I32 vcc, 4, v0
+    code.push_back(enc_sopp(9, -2)); // S_CBRANCH_EXECNZ back 1 inst
+    push_exp_pos0(code, 7, 7, 7, 7);
+    code.push_back(enc_sopp(1, 0));
+
+    uint32_t ud[16]{};
+    ud[0] = 0x10000000u; ud[1] = 0x00040000u; ud[2] = 16u;
+    GcnVsConfig cfg{};
+    const GcnVsProgram* prog = gcn_get_vs_program(reinterpret_cast<uint64_t>(code.data()), cfg, ud);
+    CHECK(prog && prog->ok);
+    if (prog && prog->ok) {
+        compile_hlsl_check(prog->hlsl, "VSMain", "vs_5_0");
+    }
+}
+
 int main() {
     test_sop2_scalar();
     test_sopk_scalar();
     test_vop3_3src_and_tbuf();
+    test_vs_vop3_sop2_sopk();
+    test_vs_slots_over_512();
+    test_vs_mimg_and_vgpr_comp_cnt();
+    test_vs_readfirstlane_and_loops();
     if (g_failures == 0) {
         std::printf("ALL GPU PIPELINE TESTS PASSED\n");
         return 0;

@@ -2185,6 +2185,7 @@ void GnmProcessor::exec_draw_index(uint32_t index_count, uint64_t index_addr, bo
                 vcfg.num_ps_attrs = std::min<uint32_t>(prog->num_attrs, GCN_VS_MAX_ATTRS);
                 for (uint32_t n = 0; n < vcfg.num_ps_attrs; ++n) vcfg.ps_attr_cntl[n] = attr_src[n];
                 vcfg.gl_clip_z = gl_clip_z;
+                vcfg.vgpr_comp_cnt = (m_state.sh_regs[SH_SPI_SHADER_PGM_RSRC1_VS] >> 24) & 0x3U;
                 uint32_t vs_ud[16];
                 for (int k = 0; k < 16; ++k) vs_ud[k] = m_state.sh_regs[SH_SPI_SHADER_USER_DATA_VS0 + k];
                 static thread_local std::vector<uint32_t> s_vs_slots;
